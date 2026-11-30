@@ -869,21 +869,19 @@ app.use((req, res) => {
 // ERREURS GLOBALES
 // =====================================
 
-app.use((error, req, res, next) => {
-  console.error("Erreur serveur:", error);
 
-  if (res.headersSent) {
-    return next(error);
-  }
-
-  res.status(500).json({
-    status: "ERROR",
-    message: "Erreur interne du serveur"
-  });
+app.listen(PORT, "0.0.0.0", () => {
+  console.log("--------------------------------");
+  console.log("DRABO73 VIP PRONOS V4.0.0");
+  console.log("LA CONFIANCE RESTE");
+  console.log(`Serveur actif sur le port ${PORT}`);
+  console.log(`Football API: ${Boolean(FOOTBALL_TOKEN)}`);
+  console.log(
+    `Owner configured: ${Boolean(
+      OWNER_ACCESS_CODE && OWNER_TOKEN_SECRET
+    )}`
+  );
+  console.log("Analysis route: /api/analyses/:matchId");
+  console.log("History: 5 derniers matchs terminés");
+  console.log("--------------------------------");
 });
-
-// =====================================
-// DEMARRAGE
-// =====================================
-
-app.listen(PORT, "0.0.0.0", (
