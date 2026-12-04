@@ -1,0 +1,222 @@
+
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+
+dotenv.config();
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+
+const API_BASE = "https://api.football-data.org/v4";
+const TIMEZONE = "Africa/Ouagadougou";
+
+const FOOTBALL_TOKEN = (
+  process.env.FOOTBALL_DATA_API_KEY ||
+  process.env.FOOTBALL_TOKEN ||
+  ""
+).trim();
+
+app.use(cors());
+app.use(express.json());
+
+function getDate(offset = 0): string {
+  const date = new Date();
+  date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
+
+function addDays(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+async function footballRequest(
+  endpoint: string
+): Promise<any> {
+  if (!FOOTBALL_TOKEN) {
+    throw new Error("FOOTBALL_DATA_API_KEY non configuree");
+  }
+
+  const response = await fetch(`${API_BASE}${endpoint}`, {
+    method: "GET",
+    headers: {
+      "X-Auth-Token": FOOTBALL_TOKEN,
+      "Accept": "application/json"
+    }
+  });
+
+  if (!response.ok) {
+    const message = await response.text();
+    throw new Error(
+      `Football-data API ${response.status}: ${message}`
+    );
+  }
+
+  return response.json();
+}
+
+function sendError(res: express.Response, error: unknown) {
+  const message =
+    error instanceof Error ? error.message : "Erreur inconnue";
+
+  console.error("[DRABO73 API]", message);
+
+  res.status(502).json({
+    success: false,
+    error: message
+  });
+}
+
+// HEALTH
+app.get("/api/health", (_req, res) => {
+  res.json({
+    success: true,
+    app: "DRABO73 VIP PRONOS",
+    version: "4.0.0",
+    status: "ONLINE",
+    backendEntry: "server/server.ts",
+    timezone: TIMEZONE,
+    date: getDate()
+  });
+});
+
+// STATUS
+app.get("/api/status", (_req, res) => {
+  res.json({
+    success: true,
+    app: "DRABO73 VIP PRONOS",
+    version: "4.0.0",
+    backendEntry: "server/server.ts",
+    inclusiveDates: true,
+    footballTokenConfigured: Boolean(FOOTBALL_TOKEN),
+    timezone: TIMEZONE,
+    ownerConfigured: Boolean(process.env.OWNER_EMAIL),
+    status: "ONLINE"
+  });
+});
+
+// FOOTBALL API DIAGNOSTIC
+app.get("/api/football-diagnostic", async (_req, res) => {
+  try {
+    if (!FOOTBALL_TOKEN) {
+      return res.status(503).json({
+        success: false,
+        footballTokenConfigured: false,
+        error: "Cle API absente"
+      });
+    }
+
+    const data = await footballRequest("/competitions");
+
+    res.json({
+      success: true,
+      footballTokenConfigured: true,
+      apiConnected: true,
+      competitionsAvailable: data.count ?? 0,
+      backendEntry: "server/server.ts"
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// MATCHES REELS
+app.get("/api/matches", async (req, res) => {
+  try {
+    const from = String(req.query.dateFrom || getDate());
+    const to = String(req.query.dateTo || from);
+
+    const data = await footballRequest(
+      `/matches?dateFrom=${encodeURIComponent(from)}` +
+      `&dateTo=${encodeURIComponent(addDays(to, 1))}`
+    );
+
+    res.json({
+      success: true,
+      status: "OK",
+      dateFrom: from,
+      dateTo: to,
+      inclusiveDates: true,
+      total: data.matches?.length ?? 0,
+      matches: data.matches ?? []
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// MATCHS A VENIR
+app.get("/api/matches/upcoming", async (req, res) => {
+  try {
+    const from = String(req.query.dateFrom || getDate());
+    const to = String(req.query.dateTo || getDate(7));
+
+    const data = await footballRequest(
+      `/matches?dateFrom=${encodeURIComponent(from)}` +
+      `&dateTo=${encodeURIComponent(addDays(to, 1))}`
+    );
+
+    const matches = (data.matches ?? []).filter(
+      (match: any) =>
+        match.status === "SCHEDULED" ||
+        match.status === "TIMED" ||
+        match.status === "IN_PLAY" ||
+        match.status === "PAUSED"
+    );
+
+    res.json({
+      success: true,
+      total: matches.length,
+      matches
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// HISTORIQUE DES MATCHS TERMINES
+app.get("/api/matches/history", async (req, res) => {
+  try {
+    const from = String(req.query.dateFrom || getDate(-30));
+    const to = String(req.query.dateTo || getDate());
+
+    const data = await footballRequest(
+      `/matches?dateFrom=${encodeURIComponent(from)}` +
+      `&dateTo=${encodeURIComponent(addDays(to, 1))}`
+    );
+
+    const matches = (data.matches ?? []).filter(
+      (match: any) =>
+        match.status === "FINISHED"
+    );
+
+    res.json({
+      success: true,
+      total: matches.length,
+      matches
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// ERREURS 404
+app.use("/api", (_req, res) => {
+  res.status(404).json({
+    success: false,
+    error: "Route API introuvable"
+  });
+});
+
+// DEMARRAGE
+app.listen(PORT, "0.0.0.0", () => {
+  console.log("--------------------------------");
+  console.log("DRABO73 VIP PRONOS V4.0.0");
+  console.log("LA CONFIANCE RESTE");
+  console.log("Backend: server/server.ts");
+  console.log(`Port: ${PORT}`);
+  console.log(`Football API: ${Boolean(FOOTBALL_TOKEN)}`);
+  console.log("--------------------------------");
+});
