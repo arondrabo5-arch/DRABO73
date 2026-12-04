@@ -1,1 +1,553 @@
-ff
+
+import express, { Request, Response } from "express";
+import crypto from "crypto";
+import dotenv from "dotenv";
+import cors from "cors";
+
+dotenv.config();
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+
+const API_BASE = "https://api.football-data.org/v4";
+const TIMEZONE = "Africa/Ouagadougou";
+
+const FOOTBALL_TOKEN = (
+  process.env.FOOTBALL_DATA_API_KEY ||
+  process.env.FOOTBALL_TOKEN ||
+  ""
+).trim();
+
+const OWNER_ACCESS_CODE = (
+  process.env.OWNER_ACCESS_CODE ||
+  process.env.ADMIN_SECRET_KEY ||
+  ""
+).trim();
+
+const OWNER_TOKEN_SECRET =
+  process.env.OWNER_TOKEN_SECRET ||
+  process.env.ADMIN_TOKEN_SECRET ||
+  "";
+
+const OWNER_EMAIL = (process.env.OWNER_EMAIL || "").trim().toLowerCase();
+
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+
+type AnyObject = Record<string, any>;
+
+function localDate(date = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(date);
+}
+
+function addDays(date: string, days: number): string {
+  const d = new Date(`${date}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function validId(value: string): boolean {
+  return /^\d+$/.test(value);
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const aa = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+}
+
+function ownerConfigured(): boolean {
+  return Boolean(OWNER_ACCESS_CODE && OWNER_TOKEN_SECRET);
+}
+
+function handleError(res: Response, error: unknown): void {
+  const message =
+    error instanceof Error ? error.message : "Erreur serveur inconnue";
+  console.error("[DRABO73]", message);
+  res.status(502).json({
+    status: "ERROR",
+    message
+  });
+}
+
+function createOwnerToken(payload: AnyObject): string {
+  const header = Buffer.from(
+    JSON.stringify({ alg: "HS256", typ: "JWT" })
+  ).toString("base64url");
+
+  const body = Buffer.from(
+    JSON.stringify({
+      ...payload,
+      exp: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60
+    })
+  ).toString("base64url");
+
+  const signature = crypto
+    .createHmac("sha256", OWNER_TOKEN_SECRET)
+    .update(`${header}.${body}`)
+    .digest("base64url");
+
+  return `${header}.${body}.${signature}`;
+}
+
+function verifyOwnerToken(token: string): boolean {
+  if (!ownerConfigured()) return false;
+
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+
+  const [header, body, signature] = parts;
+
+  const expected = crypto
+    .createHmac("sha256", OWNER_TOKEN_SECRET)
+    .update(`${header}.${body}`)
+    .digest("base64url");
+
+  if (!safeEqual(signature, expected)) return false;
+
+  try {
+    const payload = JSON.parse(
+      Buffer.from(body, "base64url").toString("utf8")
+    );
+    return payload.role === "owner" &&
+      Number(payload.exp) > Math.floor(Date.now() / 1000);
+  } catch {
+    return false;
+  }
+}
+
+function isOwner(req: Request): boolean {
+  const authorization = req.headers.authorization || "";
+  if (!authorization.startsWith("Bearer ")) return false;
+  return verifyOwnerToken(authorization.slice(7).trim());
+}
+
+function requireOwner(req: Request, res: Response, next: () => void): void {
+  if (!isOwner(req)) {
+    res.status(401).json({
+      status: "ERROR",
+      message: "Accès ADMIN refusé"
+    });
+    return;
+  }
+  next();
+}
+
+app.get("/", (_req, res) => {
+  res.json({
+    app: "DRABO73 VIP PRONOS",
+    version: "4.0.0",
+    slogan: "LA CONFIANCE RESTE",
+    status: "ONLINE"
+  });
+});
+
+app.get("/health", (_req, res) => {
+  res.json({ status: "OK" });
+});
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    status: "OK",
+    backendEntry: "server.ts",
+    inclusiveDates: true,
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get("/api/status", (_req, res) => {
+  res.json({
+    status: "OK",
+    app: "DRABO73 VIP PRONOS",
+    version: "4.0.0",
+    backendEntry: "server.ts",
+    inclusiveDates: true,
+    timezone: TIMEZONE,
+    date: localDate(),
+    footballTokenConfigured: Boolean(FOOTBALL_TOKEN),
+    ownerConfigured: ownerConfigured()
+  });
+});
+
+async function footballRequest(
+  path: string,
+  query: Record<string, string> = {}
+): Promise<AnyObject> {
+  if (!FOOTBALL_TOKEN) {
+    throw new Error("Clé football-data.org absente dans les variables Render");
+  }
+
+  const url = new URL(`${API_BASE}${path}`);
+  for (const [key, value] of Object.entries(query)) {
+    url.searchParams.set(key, value);
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const response = await fetch(url, {
+      headers: { "X-Auth-Token": FOOTBALL_TOKEN },
+      signal: controller.signal
+    });
+
+    const text = await response.text();
+    let data: AnyObject;
+
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { message: text };
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        `football-data.org HTTP ${response.status}: ${
+          data.message || response.statusText
+        }`
+      );
+    }
+
+    return data;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+app.get("/api/football-diagnostic", async (_req, res) => {
+  try {
+    const data = await footballRequest("/competitions");
+    res.json({
+      status: "OK",
+      source: "football-data.org API V4",
+      tokenConfigured: true,
+      competitionsReturned: Array.isArray(data.competitions)
+        ? data.competitions.length
+        : 0
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/matches", async (req, res) => {
+  try {
+    const date = String(req.query.date || localDate());
+    const data = await footballRequest("/matches", {
+      dateFrom: date,
+      dateTo: addDays(date, 1)
+    });
+
+    res.json({
+      status: "OK",
+      source: "football-data.org API V4",
+      date,
+      dateFrom: date,
+      dateTo: addDays(date, 1),
+      total: data.resultSet?.count ?? data.matches?.length ?? 0,
+      matches: data.matches || []
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/matches/upcoming", async (_req, res) => {
+  try {
+    const from = localDate();
+    const to = addDays(from, 7);
+
+    const data = await footballRequest("/matches", {
+      dateFrom: from,
+      dateTo: to
+    });
+
+    res.json({
+      status: "OK",
+      source: "football-data.org API V4",
+      dateFrom: from,
+      dateTo: to,
+      total: data.matches?.length || 0,
+      matches: data.matches || []
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/matches/history", async (_req, res) => {
+  try {
+    const to = localDate();
+    const from = addDays(to, -7);
+
+    const data = await footballRequest("/matches", {
+      dateFrom: from,
+      dateTo: addDays(to, 1),
+      status: "FINISHED"
+    });
+
+    res.json({
+      status: "OK",
+      source: "football-data.org API V4",
+      dateFrom: from,
+      dateTo: to,
+      total: data.matches?.length || 0,
+      matches: data.matches || []
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/matches/period", async (req, res) => {
+  try {
+    const from = String(req.query.from || "");
+    const to = String(req.query.to || "");
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(to) ||
+        from > to) {
+      res.status(400).json({
+        status: "ERROR",
+        message: "Dates from et to invalides"
+      });
+      return;
+    }
+
+    const data = await footballRequest("/matches", {
+      dateFrom: from,
+      dateTo: addDays(to, 1)
+    });
+
+    res.json({
+      status: "OK",
+      source: "football-data.org API V4",
+      dateFrom: from,
+      dateTo: to,
+      total: data.matches?.length || 0,
+      matches: data.matches || []
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/matches/:id", async (req, res) => {
+  try {
+    if (!validId(req.params.id)) {
+      res.status(400).json({ status: "ERROR", message: "ID invalide" });
+      return;
+    }
+
+    const data = await footballRequest(`/matches/${req.params.id}`);
+    res.json({ status: "OK", match: data });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/teams/:id/matches", async (req, res) => {
+  try {
+    if (!validId(req.params.id)) {
+      res.status(400).json({ status: "ERROR", message: "ID invalide" });
+      return;
+    }
+
+    const data = await footballRequest(
+      `/teams/${req.params.id}/matches`,
+      { status: "FINISHED", limit: "20" }
+    );
+
+    res.json({
+      status: "OK",
+      total: data.matches?.length || 0,
+      matches: data.matches || []
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/teams/:id", async (req, res) => {
+  try {
+    if (!validId(req.params.id)) {
+      res.status(400).json({ status: "ERROR", message: "ID invalide" });
+      return;
+    }
+
+    const data = await footballRequest(`/teams/${req.params.id}`);
+    res.json({ status: "OK", team: data });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/competitions", async (_req, res) => {
+  try {
+    const data = await footballRequest("/competitions");
+    res.json({
+      status: "OK",
+      competitions: data.competitions || []
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/competitions/:id/standings", async (req, res) => {
+  try {
+    const data = await footballRequest(
+      `/competitions/${encodeURIComponent(req.params.id)}/standings`
+    );
+    res.json({ status: "OK", ...data });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.get("/api/competitions/:id/matches", async (req, res) => {
+  try {
+    const data = await footballRequest(
+      `/competitions/${encodeURIComponent(req.params.id)}/matches`
+    );
+    res.json({ status: "OK", ...data });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.post("/api/owner/verify", (req, res) => {
+  const code = String(req.body?.code || "");
+
+  if (!ownerConfigured()) {
+    res.status(503).json({
+      status: "ERROR",
+      message: "Configuration ADMIN absente dans Render"
+    });
+    return;
+  }
+
+  if (!safeEqual(code, OWNER_ACCESS_CODE)) {
+    res.status(401).json({
+      status: "ERROR",
+      message: "Code ADMIN incorrect"
+    });
+    return;
+  }
+
+  const token = createOwnerToken({
+    role: "owner",
+    owner: true,
+    email: OWNER_EMAIL || undefined,
+    vip: true,
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    analysis: true,
+    couponsUnlocked: true,
+    paymentRequired: false
+  });
+
+  res.json({
+    status: "OK",
+    role: "ADMIN",
+    owner: true,
+    vip: true,
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    paymentRequired: false,
+    token
+  });
+});
+
+app.post("/api/owner/access", (req, res) => {
+  const code = String(req.body?.code || "");
+
+  if (!ownerConfigured() || !safeEqual(code, OWNER_ACCESS_CODE)) {
+    res.status(401).json({
+      status: "ERROR",
+      message: "Accès propriétaire refusé"
+    });
+    return;
+  }
+
+  const token = createOwnerToken({
+    role: "owner",
+    owner: true,
+    vip: true,
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    analysis: true,
+    couponsUnlocked: true,
+    paymentRequired: false
+  });
+
+  res.json({
+    status: "OK",
+    role: "ADMIN",
+    owner: true,
+    vip: true,
+    vipLifetime: true,
+    paymentRequired: false,
+    token
+  });
+});
+
+app.get("/api/owner/access", requireOwner, (_req, res) => {
+  res.json({
+    status: "OK",
+    role: "ADMIN",
+    owner: true,
+    vip: true,
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    paymentRequired: false
+  });
+});
+
+app.get("/api/owner/verify", requireOwner, (_req, res) => {
+  res.json({
+    status: "OK",
+    verified: true,
+    role: "ADMIN",
+    vipLifetime: true
+  });
+});
+
+app.get("/api/analyses", async (_req, res) => {
+  try {
+    const from = localDate();
+    const to = addDays(from, 7);
+
+    const data = await footballRequest("/matches", {
+      dateFrom: from,
+      dateTo: to
+    });
+
+    res.json({
+      status: "OK",
+      source: "football-data.org API V4",
+      total: data.matches?.length || 0,
+      matches: data.matches || []
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
+app.use((_req, res) => {
+  res.status(404).json({
+    status: "ERROR",
+    message: "Route introuvable"
+  });
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`DRABO73 VIP PRONOS V4.0.0 démarré sur le port ${PORT}`);
+  console.log("Backend: server.ts");
+  console.log(`Football token configured: ${Boolean(FOOTBALL_TOKEN)}`);
+});
