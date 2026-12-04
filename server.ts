@@ -1,5 +1,5 @@
 
-import express, { Request, Response } from "express";
+import express, { Request, Response, NextFunction } from "express";
 import crypto from "crypto";
 import dotenv from "dotenv";
 import cors from "cors";
@@ -24,18 +24,22 @@ const OWNER_ACCESS_CODE = (
   ""
 ).trim();
 
-const OWNER_TOKEN_SECRET =
+const OWNER_TOKEN_SECRET = (
   process.env.OWNER_TOKEN_SECRET ||
   process.env.ADMIN_TOKEN_SECRET ||
-  "";
+  ""
+).trim();
 
-const OWNER_EMAIL = (process.env.OWNER_EMAIL || "").trim().toLowerCase();
+const OWNER_EMAIL = (process.env.OWNER_EMAIL || "")
+  .trim()
+  .toLowerCase();
+
+type AnyObject = Record<string, any>;
 
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
-type AnyObject = Record<string, any>;
-
+// DATE OFFICIELLE BURKINA FASO
 function localDate(date = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: TIMEZONE,
@@ -45,45 +49,63 @@ function localDate(date = new Date()): string {
   }).format(date);
 }
 
+// AJOUT DE JOURS
 function addDays(date: string, days: number): string {
   const d = new Date(`${date}T12:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);
 }
 
+// VALIDATION ID
 function validId(value: string): boolean {
   return /^\d+$/.test(value);
 }
 
+// COMPARAISON SECURISEE
 function safeEqual(a: string, b: string): boolean {
   const aa = Buffer.from(a);
   const bb = Buffer.from(b);
-  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+
+  return (
+    aa.length === bb.length &&
+    crypto.timingSafeEqual(aa, bb)
+  );
 }
 
+// CONFIGURATION ADMIN
 function ownerConfigured(): boolean {
   return Boolean(OWNER_ACCESS_CODE && OWNER_TOKEN_SECRET);
 }
 
+// GESTION ERREURS
 function handleError(res: Response, error: unknown): void {
   const message =
-    error instanceof Error ? error.message : "Erreur serveur inconnue";
+    error instanceof Error
+      ? error.message
+      : "Erreur serveur inconnue";
+
   console.error("[DRABO73]", message);
+
   res.status(502).json({
     status: "ERROR",
     message
   });
 }
 
+// CREATION TOKEN ADMIN
 function createOwnerToken(payload: AnyObject): string {
   const header = Buffer.from(
-    JSON.stringify({ alg: "HS256", typ: "JWT" })
+    JSON.stringify({
+      alg: "HS256",
+      typ: "JWT"
+    })
   ).toString("base64url");
 
   const body = Buffer.from(
     JSON.stringify({
       ...payload,
-      exp: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60
+      exp: Math.floor(Date.now() / 1000) +
+        30 * 24 * 60 * 60
     })
   ).toString("base64url");
 
@@ -95,6 +117,7 @@ function createOwnerToken(payload: AnyObject): string {
   return `${header}.${body}.${signature}`;
 }
 
+// VERIFICATION TOKEN ADMIN
 function verifyOwnerToken(token: string): boolean {
   if (!ownerConfigured()) return false;
 
@@ -114,20 +137,35 @@ function verifyOwnerToken(token: string): boolean {
     const payload = JSON.parse(
       Buffer.from(body, "base64url").toString("utf8")
     );
-    return payload.role === "owner" &&
-      Number(payload.exp) > Math.floor(Date.now() / 1000);
+
+    return (
+      payload.role === "owner" &&
+      Number(payload.exp) > Math.floor(Date.now() / 1000)
+    );
   } catch {
     return false;
   }
 }
 
+// VERIFICATION ADMIN
 function isOwner(req: Request): boolean {
   const authorization = req.headers.authorization || "";
-  if (!authorization.startsWith("Bearer ")) return false;
-  return verifyOwnerToken(authorization.slice(7).trim());
+
+  if (!authorization.startsWith("Bearer ")) {
+    return false;
+  }
+
+  return verifyOwnerToken(
+    authorization.slice(7).trim()
+  );
 }
 
-function requireOwner(req: Request, res: Response, next: () => void): void {
+// PROTECTION ADMIN
+function requireOwner(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
   if (!isOwner(req)) {
     res.status(401).json({
       status: "ERROR",
@@ -135,9 +173,11 @@ function requireOwner(req: Request, res: Response, next: () => void): void {
     });
     return;
   }
+
   next();
 }
 
+// ACCUEIL
 app.get("/", (_req, res) => {
   res.json({
     app: "DRABO73 VIP PRONOS",
@@ -147,6 +187,7 @@ app.get("/", (_req, res) => {
   });
 });
 
+// HEALTH
 app.get("/health", (_req, res) => {
   res.json({ status: "OK" });
 });
@@ -160,6 +201,7 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+// STATUT
 app.get("/api/status", (_req, res) => {
   res.json({
     status: "OK",
@@ -174,29 +216,40 @@ app.get("/api/status", (_req, res) => {
   });
 });
 
+// REQUETE FOOTBALL-DATA.ORG
 async function footballRequest(
   path: string,
   query: Record<string, string> = {}
 ): Promise<AnyObject> {
   if (!FOOTBALL_TOKEN) {
-    throw new Error("Clé football-data.org absente dans les variables Render");
+    throw new Error(
+      "Clé football-data.org absente dans les variables Render"
+    );
   }
 
   const url = new URL(`${API_BASE}${path}`);
+
   for (const [key, value] of Object.entries(query)) {
     url.searchParams.set(key, value);
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  const timeout = setTimeout(
+    () => controller.abort(),
+    15000
+  );
 
   try {
     const response = await fetch(url, {
-      headers: { "X-Auth-Token": FOOTBALL_TOKEN },
+      headers: {
+        "X-Auth-Token": FOOTBALL_TOKEN
+      },
       signal: controller.signal
     });
 
     const text = await response.text();
+
     let data: AnyObject;
 
     try {
@@ -219,28 +272,43 @@ async function footballRequest(
   }
 }
 
+// DIAGNOSTIC FOOTBALL
 app.get("/api/football-diagnostic", async (_req, res) => {
   try {
     const data = await footballRequest("/competitions");
+
     res.json({
       status: "OK",
       source: "football-data.org API V4",
       tokenConfigured: true,
-      competitionsReturned: Array.isArray(data.competitions)
-        ? data.competitions.length
-        : 0
+      competitionsReturned:
+        Array.isArray(data.competitions)
+          ? data.competitions.length
+          : 0
     });
   } catch (error) {
     handleError(res, error);
   }
 });
 
+// MATCHS DU JOUR
 app.get("/api/matches", async (req, res) => {
   try {
     const date = String(req.query.date || localDate());
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      res.status(400).json({
+        status: "ERROR",
+        message: "Date invalide. Format attendu YYYY-MM-DD"
+      });
+      return;
+    }
+
+    const to = addDays(date, 1);
+
     const data = await footballRequest("/matches", {
       dateFrom: date,
-      dateTo: addDays(date, 1)
+      dateTo: to
     });
 
     res.json({
@@ -248,8 +316,11 @@ app.get("/api/matches", async (req, res) => {
       source: "football-data.org API V4",
       date,
       dateFrom: date,
-      dateTo: addDays(date, 1),
-      total: data.resultSet?.count ?? data.matches?.length ?? 0,
+      dateTo: to,
+      total:
+        data.resultSet?.count ??
+        data.matches?.length ??
+        0,
       matches: data.matches || []
     });
   } catch (error) {
@@ -257,6 +328,7 @@ app.get("/api/matches", async (req, res) => {
   }
 });
 
+// MATCHS A VENIR
 app.get("/api/matches/upcoming", async (_req, res) => {
   try {
     const from = localDate();
@@ -280,6 +352,7 @@ app.get("/api/matches/upcoming", async (_req, res) => {
   }
 });
 
+// HISTORIQUE MATCHS TERMINES
 app.get("/api/matches/history", async (_req, res) => {
   try {
     const to = localDate();
@@ -304,14 +377,17 @@ app.get("/api/matches/history", async (_req, res) => {
   }
 });
 
+// MATCHS PAR PERIODE
 app.get("/api/matches/period", async (req, res) => {
   try {
     const from = String(req.query.from || "");
     const to = String(req.query.to || "");
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) ||
-        !/^\d{4}-\d{2}-\d{2}$/.test(to) ||
-        from > to) {
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(to) ||
+      from > to
+    ) {
       res.status(400).json({
         status: "ERROR",
         message: "Dates from et to invalides"
@@ -337,30 +413,47 @@ app.get("/api/matches/period", async (req, res) => {
   }
 });
 
+// MATCH PAR ID
 app.get("/api/matches/:id", async (req, res) => {
   try {
     if (!validId(req.params.id)) {
-      res.status(400).json({ status: "ERROR", message: "ID invalide" });
+      res.status(400).json({
+        status: "ERROR",
+        message: "ID invalide"
+      });
       return;
     }
 
-    const data = await footballRequest(`/matches/${req.params.id}`);
-    res.json({ status: "OK", match: data });
+    const data = await footballRequest(
+      `/matches/${req.params.id}`
+    );
+
+    res.json({
+      status: "OK",
+      match: data
+    });
   } catch (error) {
     handleError(res, error);
   }
 });
 
+// MATCHS D'UNE EQUIPE
 app.get("/api/teams/:id/matches", async (req, res) => {
   try {
     if (!validId(req.params.id)) {
-      res.status(400).json({ status: "ERROR", message: "ID invalide" });
+      res.status(400).json({
+        status: "ERROR",
+        message: "ID invalide"
+      });
       return;
     }
 
     const data = await footballRequest(
       `/teams/${req.params.id}/matches`,
-      { status: "FINISHED", limit: "20" }
+      {
+        status: "FINISHED",
+        limit: "20"
+      }
     );
 
     res.json({
@@ -373,23 +466,35 @@ app.get("/api/teams/:id/matches", async (req, res) => {
   }
 });
 
+// INFORMATIONS EQUIPE
 app.get("/api/teams/:id", async (req, res) => {
   try {
     if (!validId(req.params.id)) {
-      res.status(400).json({ status: "ERROR", message: "ID invalide" });
+      res.status(400).json({
+        status: "ERROR",
+        message: "ID invalide"
+      });
       return;
     }
 
-    const data = await footballRequest(`/teams/${req.params.id}`);
-    res.json({ status: "OK", team: data });
+    const data = await footballRequest(
+      `/teams/${req.params.id}`
+    );
+
+    res.json({
+      status: "OK",
+      team: data
+    });
   } catch (error) {
     handleError(res, error);
   }
 });
 
+// COMPETITIONS
 app.get("/api/competitions", async (_req, res) => {
   try {
     const data = await footballRequest("/competitions");
+
     res.json({
       status: "OK",
       competitions: data.competitions || []
@@ -399,37 +504,55 @@ app.get("/api/competitions", async (_req, res) => {
   }
 });
 
-app.get("/api/competitions/:id/standings", async (req, res) => {
-  try {
-    const data = await footballRequest(
-      `/competitions/${encodeURIComponent(req.params.id)}/standings`
-    );
-    res.json({ status: "OK", ...data });
-  } catch (error) {
-    handleError(res, error);
+// CLASSEMENTS
+app.get(
+  "/api/competitions/:id/standings",
+  async (req, res) => {
+    try {
+      const data = await footballRequest(
+        `/competitions/${encodeURIComponent(req.params.id)}/standings`
+      );
+
+      res.json({
+        status: "OK",
+        ...data
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
   }
-});
+);
 
-app.get("/api/competitions/:id/matches", async (req, res) => {
-  try {
-    const data = await footballRequest(
-      `/competitions/${encodeURIComponent(req.params.id)}/matches`
-    );
-    res.json({ status: "OK", ...data });
-  } catch (error) {
-    handleError(res, error);
+// MATCHS D'UNE COMPETITION
+app.get(
+  "/api/competitions/:id/matches",
+  async (req, res) => {
+    try {
+      const data = await footballRequest(
+        `/competitions/${encodeURIComponent(req.params.id)}/matches`
+      );
+
+      res.json({
+        status: "OK",
+        ...data
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
   }
-});
+);
 
-app.post("/api/owner/verify", (req, res) => {
-  const code = String(req.body?.code || "");
-
+// VERIFICATION ADMIN
+function verifyOwnerCode(
+  code: string,
+  res: Response
+): boolean {
   if (!ownerConfigured()) {
     res.status(503).json({
       status: "ERROR",
       message: "Configuration ADMIN absente dans Render"
     });
-    return;
+    return false;
   }
 
   if (!safeEqual(code, OWNER_ACCESS_CODE)) {
@@ -437,8 +560,17 @@ app.post("/api/owner/verify", (req, res) => {
       status: "ERROR",
       message: "Code ADMIN incorrect"
     });
-    return;
+    return false;
   }
+
+  return true;
+}
+
+// CONNEXION ADMIN
+app.post("/api/owner/verify", (req, res) => {
+  const code = String(req.body?.code || "");
+
+  if (!verifyOwnerCode(code, res)) return;
 
   const token = createOwnerToken({
     role: "owner",
@@ -464,16 +596,11 @@ app.post("/api/owner/verify", (req, res) => {
   });
 });
 
+// ACCES PROPRIETAIRE
 app.post("/api/owner/access", (req, res) => {
   const code = String(req.body?.code || "");
 
-  if (!ownerConfigured() || !safeEqual(code, OWNER_ACCESS_CODE)) {
-    res.status(401).json({
-      status: "ERROR",
-      message: "Accès propriétaire refusé"
-    });
-    return;
-  }
+  if (!verifyOwnerCode(code, res)) return;
 
   const token = createOwnerToken({
     role: "owner",
@@ -491,33 +618,44 @@ app.post("/api/owner/access", (req, res) => {
     role: "ADMIN",
     owner: true,
     vip: true,
+    vipPlan: "ADMIN_LIFETIME",
     vipLifetime: true,
     paymentRequired: false,
     token
   });
 });
 
-app.get("/api/owner/access", requireOwner, (_req, res) => {
-  res.json({
-    status: "OK",
-    role: "ADMIN",
-    owner: true,
-    vip: true,
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    paymentRequired: false
-  });
-});
+// VERIFICATION ACCES PROPRIETAIRE
+app.get(
+  "/api/owner/access",
+  requireOwner,
+  (_req, res) => {
+    res.json({
+      status: "OK",
+      role: "ADMIN",
+      owner: true,
+      vip: true,
+      vipPlan: "ADMIN_LIFETIME",
+      vipLifetime: true,
+      paymentRequired: false
+    });
+  }
+);
 
-app.get("/api/owner/verify", requireOwner, (_req, res) => {
-  res.json({
-    status: "OK",
-    verified: true,
-    role: "ADMIN",
-    vipLifetime: true
-  });
-});
+app.get(
+  "/api/owner/verify",
+  requireOwner,
+  (_req, res) => {
+    res.json({
+      status: "OK",
+      verified: true,
+      role: "ADMIN",
+      vipLifetime: true
+    });
+  }
+);
 
+// ANALYSES
 app.get("/api/analyses", async (_req, res) => {
   try {
     const from = localDate();
@@ -539,6 +677,7 @@ app.get("/api/analyses", async (_req, res) => {
   }
 });
 
+// ROUTE INCONNUE
 app.use((_req, res) => {
   res.status(404).json({
     status: "ERROR",
@@ -546,8 +685,19 @@ app.use((_req, res) => {
   });
 });
 
+// DEMARRAGE SERVEUR
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`DRABO73 VIP PRONOS V4.0.0 démarré sur le port ${PORT}`);
+  console.log(
+    `DRABO73 VIP PRONOS V4.0.0 démarré sur le port ${PORT}`
+  );
+
   console.log("Backend: server.ts");
-  console.log(`Football token configured: ${Boolean(FOOTBALL_TOKEN)}`);
+
+  console.log(
+    `Football token configured: ${Boolean(FOOTBALL_TOKEN)}`
+  );
+
+  console.log(
+    `Owner configured: ${ownerConfigured()}`
+  );
 });
