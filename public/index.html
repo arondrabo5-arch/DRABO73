@@ -123,7 +123,7 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 </footer>
 
 <script>
-const API_BASE="https://drabo73-vip-pronos-2026-bf.onrender.com";
+const API_BASE="https://drabo73-we6c.onrender.com";
 
 let matches=[];
 let historyMatches=[];
@@ -138,8 +138,11 @@ function showPage(page){
  if(page==="settings")checkServer();
 }
 
-async function apiRequest(endpoint){
- const response=await fetch(API_BASE+endpoint);
+async function apiRequest(endpoint,options={}){
+ const token=localStorage.getItem("drabo73_owner_token")||"";
+ const headers={...(options.headers||{})};
+ if(token)headers.Authorization="Bearer "+token;
+ const response=await fetch(API_BASE+endpoint,{...options,headers});
  let data;
 
  try{
@@ -178,7 +181,7 @@ function validMatches(data){
   m.homeTeam?.name &&
   m.awayTeam?.name &&
   m.utcDate &&
-  ["TIMED","SCHEDULED"].includes(m.status)
+  ["TIMED","SCHEDULED","IN_PLAY","PAUSED","HALFTIME","FINISHED"].includes(m.status)
  ).sort((a,b)=>
   new Date(a.utcDate)-new Date(b.utcDate)
  );
@@ -307,6 +310,14 @@ function createMatchCard(m,i){
  const state=document.createElement("p");
  state.className="small";
  state.textContent="Statut : "+(m.status||"Inconnu");
+ const homeScore=m.score?.fullTime?.home??m.score?.regularTime?.home??m.score?.halfTime?.home;
+ const awayScore=m.score?.fullTime?.away??m.score?.regularTime?.away??m.score?.halfTime?.away;
+ if(Number.isInteger(homeScore)&&Number.isInteger(awayScore)){
+  const score=document.createElement("p");
+  score.className="gold";
+  score.textContent="Score réel : "+homeScore+" - "+awayScore;
+  card.appendChild(score);
+ }
 
  const b=document.createElement("button");
  b.className="action";
@@ -435,104 +446,72 @@ function pct(v){
  return (v*100).toFixed(1)+" %";
 }
 
-function showAnalysis(index){
+async function showAnalysis(index){
  const m=matches[index];
-
  if(!m)return;
-
  const box=document.getElementById("analysisContent");
  box.innerHTML="";
-
  const title=document.createElement("h3");
  title.className="gold";
  title.textContent=m.homeTeam.name+" VS "+m.awayTeam.name;
  box.appendChild(title);
-
  const info=document.createElement("p");
  info.textContent="Compétition : "+(m.competition?.name||"Inconnue");
  box.appendChild(info);
-
- const prediction=calculatePrediction(m);
-
- const heading=document.createElement("h3");
- heading.className="gold";
- heading.textContent="ANALYSE ET PRONOSTICS";
- box.appendChild(heading);
-
- if(!prediction.available){
-  const warning=document.createElement("p");
-  warning.className="error";
-  warning.textContent=prediction.message;
-  box.appendChild(warning);
-
-  const note=document.createElement("p");
-  note.textContent="Les pronostics automatiques ne sont pas affichés sans données historiques suffisantes.";
-  box.appendChild(note);
- }else{
-  addText(box,"Buts estimés domicile",prediction.lambdaHome.toFixed(2));
-  addText(box,"Buts estimés extérieur",prediction.lambdaAway.toFixed(2));
-
-  addText(box,"Attaque domicile",prediction.homeAttack.toFixed(2)+" buts par match");
-  addText(box,"Défense domicile",prediction.homeDefense.toFixed(2)+" buts encaissés par match");
-
-  addText(box,"Attaque extérieur",prediction.awayAttack.toFixed(2)+" buts par match");
-  addText(box,"Défense extérieur",prediction.awayDefense.toFixed(2)+" buts encaissés par match");
-
-  box.appendChild(document.createElement("hr"));
-
-  addText(box,"Victoire domicile",pct(prediction.home));
-  addText(box,"Match nul",pct(prediction.draw));
-  addText(box,"Victoire extérieur",pct(prediction.away));
-
-  addText(box,"Double chance 1X",pct(prediction.home+prediction.draw));
-  addText(box,"Double chance X2",pct(prediction.away+prediction.draw));
-  addText(box,"Double chance 12",pct(prediction.home+prediction.away));
-
-  addText(box,"Plus de 2,5 buts",pct(prediction.over25));
-  addText(box,"Moins de 2,5 buts",pct(1-prediction.over25));
-
-  const scores=document.createElement("h3");
-  scores.className="gold";
-  scores.textContent="TROIS SCORES EXACTS ESTIMÉS";
-  box.appendChild(scores);
-
-  prediction.scores.forEach(s=>{
+ const status=document.createElement("p");
+ status.textContent="Statut : "+(m.status||"Inconnu");
+ box.appendChild(status);
+ const realScore=m.score?.fullTime;
+ if(Number.isInteger(realScore?.home)&&Number.isInteger(realScore?.away)){
+  addText(box,"Score réel",realScore.home+" - "+realScore.away);
+ }
+ const loading=document.createElement("p");
+ loading.textContent="Chargement de l'analyse depuis le serveur...";
+ box.appendChild(loading);
+ showPage("analysis");
+ try{
+  const data=await apiRequest("/api/analyses/"+encodeURIComponent(m.id));
+  loading.remove();
+  if(data.status==="UNAVAILABLE"||data.predictionAvailable===false){
+   addText(box,"Analyse","Non disponible");
+   addText(box,"Motif",data.message||"Données historiques insuffisantes.");
+   return;
+  }
+  addText(box,"Source",data.source||"football-data.org API V4");
+  addText(box,"Méthode",data.method||"Poisson");
+  if(data.expectedGoals){
+   addText(box,"Buts estimés domicile",data.expectedGoals.home);
+   addText(box,"Buts estimés extérieur",data.expectedGoals.away);
+  }
+  const probs=data.probabilities||{};
+  if(Object.keys(probs).length){
+   addText(box,"1 / N / 2",String(probs["1"])+" % / "+String(probs.N)+" % / "+String(probs["2"])+" %");
+   addText(box,"Double chance 1X",String(probs["1X"])+" %");
+   addText(box,"Double chance X2",String(probs.X2)+" %");
+   addText(box,"Double chance 12",String(probs["12"])+" %");
+   addText(box,"Plus de 1,5 buts",String(probs.over15)+" %");
+   addText(box,"Plus de 2,5 buts",String(probs.over25)+" %");
+   addText(box,"Les deux équipes marquent",String(probs.btts)+" %");
+  }
+  const scoreTitle=document.createElement("h3");
+  scoreTitle.className="gold";
+  scoreTitle.textContent="TROIS SCORES EXACTS ESTIMÉS";
+  box.appendChild(scoreTitle);
+  (data.exactScores||[]).forEach(item=>{
    const span=document.createElement("span");
    span.className="scorebox";
-   span.textContent=s.home+" - "+s.away+" ("+pct(s.p)+")";
+   span.textContent=item.score+" ("+item.probability+" %)";
    box.appendChild(span);
   });
-
-  addText(box,"Historique domicile",prediction.homeSample+" matchs");
-  addText(box,"Historique extérieur",prediction.awaySample+" matchs");
-
-  addText(box,"Corners","Données indisponibles dans la source utilisée");
-  addText(box,"Possession et tirs","Données indisponibles dans la source utilisée");
-
-  const caution=document.createElement("p");
-  caution.className="small";
-  caution.textContent="Estimations Poisson calculées à partir des derniers résultats disponibles. Les statistiques manquantes ne sont pas inventées. Ces estimations ne sont pas des garanties.";
-  box.appendChild(caution);
+  addText(box,"Historique domicile",(data.history?.home?.stats?.played??0)+" matchs");
+  addText(box,"Historique extérieur",(data.history?.away?.stats?.played??0)+" matchs");
+  addText(box,"Première mi-temps",data.firstHalf?.message||"Données insuffisantes pour une estimation fiable de la première mi-temps.");
+  addText(box,"Note","Estimations statistiques, jamais des garanties.");
+ }catch(error){
+  loading.textContent="Analyse indisponible : "+error.message;
+  loading.className="error";
  }
-
- const result=document.createElement("h3");
- result.className="gold";
- result.textContent="RÉSULTAT RÉEL";
- box.appendChild(result);
-
- const score=m.score?.fullTime;
-
- addText(
-  box,
-  "Score",
-  score?.home!=null&&score?.away!=null?
-   score.home+" - "+score.away:
-   "Pas encore disponible"
- );
-
- showPage("analysis");
 }
-
 function addText(box,label,value){
  const p=document.createElement("p");
  p.textContent=label+" : "+value;
@@ -571,15 +550,26 @@ function loadHistory(){
   });
 }
 
-function checkVIP(){
+async function checkVIP(){
  const code=document.getElementById("vipCode").value.trim();
  const msg=document.getElementById("vipMessage");
-
- msg.textContent=code?
-  "Validation administrative nécessaire.":
-  "Entre ton code VIP.";
-
- msg.className=code?"gold":"error";
+ if(!code){msg.textContent="Entre ton code ADMIN.";msg.className="error";return;}
+ msg.textContent="Vérification sécurisée en cours...";
+ msg.className="small";
+ try{
+  const data=await apiRequest("/api/owner/access",{
+   method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({code})
+  });
+  if(!data.token)throw new Error("Jeton ADMIN absent de la réponse.");
+  localStorage.setItem("drabo73_owner_token",data.token);
+  msg.textContent="Accès ADMIN confirmé • VIP à vie activé.";
+  msg.className="success";
+ }catch(error){
+  msg.textContent=error.message;
+  msg.className="error";
+ }
 }
 
 /* Démarrage de l'application */
