@@ -681,6 +681,82 @@ app.post("/api/owner/access", (req, res) => {
   });
 });
 
+// COMPATIBILITE ANDROID : anciennes routes VIP proprietaire.
+// Elles reutilisent exactement la meme verification securisee que /api/owner/verify.
+app.post("/api/vip/owner-verify", (req, res) => {
+  const code = String(
+    req.body?.code ||
+    req.body?.accessCode ||
+    req.body?.ownerAccessCode ||
+    req.body?.password ||
+    ""
+  );
+
+  if (!verifyOwnerCode(code, res)) return;
+
+  const token = createOwnerToken({
+    role: "owner",
+    owner: true,
+    email: OWNER_EMAIL || undefined,
+    vip: true,
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    analysis: true,
+    couponsUnlocked: true,
+    paymentRequired: false
+  });
+
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    status: "OK",
+    verified: true,
+    role: "ADMIN",
+    owner: true,
+    vip: true,
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    paymentRequired: false,
+    token
+  });
+});
+
+app.get("/api/vip/owner-status", requireOwner, (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    status: "OK",
+    verified: true,
+    role: "ADMIN",
+    owner: true,
+    memberType: "OWNER",
+    vip: true,
+    vipStatus: "ACTIVE",
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    paymentRequired: false,
+    analysis: true,
+    couponsUnlocked: true
+  });
+});
+
+// Variante POST pour les clients Android qui interrogent le statut en POST.
+app.post("/api/vip/owner-status", requireOwner, (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    status: "OK",
+    verified: true,
+    role: "ADMIN",
+    owner: true,
+    memberType: "OWNER",
+    vip: true,
+    vipStatus: "ACTIVE",
+    vipPlan: "ADMIN_LIFETIME",
+    vipLifetime: true,
+    paymentRequired: false,
+    analysis: true,
+    couponsUnlocked: true
+  });
+});
+
 // VERIFICATION ACCES PROPRIETAIRE
 app.get(
   "/api/owner/access",
