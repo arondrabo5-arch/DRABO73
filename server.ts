@@ -656,6 +656,7 @@ app.post("/api/owner/verify", (req, res) => {
     req.body?.accessCode ||
     req.body?.ownerAccessCode ||
     req.body?.ownerCode ||
+    req.body?.passcode ||
     req.body?.password ||
     ""
   ).trim();
@@ -678,6 +679,7 @@ app.post("/api/owner/verify", (req, res) => {
     status: "OK",
     role: "ADMIN",
     owner: true,
+    isOwner: true,
     vip: true,
     vipPlan: "ADMIN_LIFETIME",
     vipLifetime: true,
@@ -702,6 +704,7 @@ app.post("/api/owner/access", (req, res) => {
   const token = createOwnerToken({
     role: "owner",
     owner: true,
+    isOwner: true,
     vip: true,
     vipPlan: "ADMIN_LIFETIME",
     vipLifetime: true,
@@ -714,6 +717,7 @@ app.post("/api/owner/access", (req, res) => {
     status: "OK",
     role: "ADMIN",
     owner: true,
+    isOwner: true,
     vip: true,
     vipPlan: "ADMIN_LIFETIME",
     vipLifetime: true,
@@ -729,6 +733,7 @@ app.post("/api/vip/owner-verify", (req, res) => {
     req.body?.code ||
     req.body?.accessCode ||
     req.body?.ownerAccessCode ||
+    req.body?.passcode ||
     req.body?.password ||
     ""
   );
@@ -753,6 +758,7 @@ app.post("/api/vip/owner-verify", (req, res) => {
     verified: true,
     role: "ADMIN",
     owner: true,
+    isOwner: true,
     vip: true,
     vipPlan: "ADMIN_LIFETIME",
     vipLifetime: true,
@@ -768,6 +774,7 @@ app.get("/api/vip/owner-status", requireOwner, (_req, res) => {
     verified: true,
     role: "ADMIN",
     owner: true,
+    isOwner: true,
     memberType: "OWNER",
     vip: true,
     vipStatus: "ACTIVE",
@@ -787,6 +794,7 @@ app.post("/api/vip/owner-status", requireOwner, (_req, res) => {
     verified: true,
     role: "ADMIN",
     owner: true,
+    isOwner: true,
     memberType: "OWNER",
     vip: true,
     vipStatus: "ACTIVE",
@@ -807,6 +815,7 @@ app.get(
       status: "OK",
       role: "ADMIN",
       owner: true,
+      isOwner: true,
       vip: true,
       vipPlan: "ADMIN_LIFETIME",
       vipLifetime: true,
@@ -822,6 +831,7 @@ app.get(
     res.json({
       status: "OK",
       verified: true,
+      isOwner: true,
       role: "ADMIN",
       vipLifetime: true
     });
