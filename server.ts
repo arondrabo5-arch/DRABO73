@@ -100,9 +100,15 @@ function handleError(res: Response, error: unknown): void {
 
   console.error("[DRABO73]", message);
 
-  res.status(502).json({
+  const upstream429 = /football-data\\.org HTTP 429/i.test(message);
+  const retryMatch = message.match(/retry(?:-after)?[^0-9]*(\\d+)/i);
+  const retrySeconds = retryMatch ? Number(retryMatch[1]) : 60;
+  res.status(upstream429 ? 429 : 502).json({
     status: "ERROR",
-    message
+    message: upstream429
+      ? `Limite football-data.org atteinte. Réessayez dans environ ${retrySeconds} secondes. Les données officielles déjà en cache restent utilisables.`
+      : message,
+    retryAfterSeconds: upstream429 ? retrySeconds : undefined
   });
 }
 
@@ -243,6 +249,26 @@ function footballCacheTtl(path: string): number {
   return 30 * 1000;
 }
 
+// LIMITEUR GLOBAL : une seule requête externe à la fois, au maximum 9 par minute.
+let footballQueue: Promise<void> = Promise.resolve();
+let nextFootballRequestAt = 0;
+let footballBlockedUntil = 0;
+
+async function waitForFootballSlot(): Promise<void> {
+  let release!: () => void;
+  const previous = footballQueue;
+  footballQueue = new Promise<void>(resolve => { release = resolve; });
+  await previous;
+  try {
+    const allowedAt = Math.max(nextFootballRequestAt, footballBlockedUntil);
+    const delay = Math.max(0, allowedAt - Date.now());
+    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+    nextFootballRequestAt = Date.now() + 6500;
+  } finally {
+    release();
+  }
+}
+
 // REQUETE FOOTBALL-DATA.ORG AVEC CACHE ET REUTILISATION DES REQUETES SIMULTANEES
 async function footballRequest(
   path: string,
@@ -263,8 +289,9 @@ async function footballRequest(
   if (pending) return pending;
 
   const request = (async (): Promise<AnyObject> => {
+    await waitForFootballSlot();
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), 20000);
     try {
       const response = await fetch(url, {
         headers: { "X-Auth-Token": FOOTBALL_TOKEN },
@@ -276,10 +303,15 @@ async function footballRequest(
       catch { data = { message: text }; }
 
       if (!response.ok) {
-        // En cas de limite temporaire, reutiliser les donnees precedemment validees.
-        if (response.status === 429 && cached) {
-          console.warn("[DRABO73] HTTP 429 football-data.org : cache precedent reutilise.");
-          return cached.data;
+        if (response.status === 429) {
+          const retryAfter = Number(response.headers.get("retry-after") || 60);
+          footballBlockedUntil = Date.now() + Math.max(1, retryAfter) * 1000;
+          // Le cache périmé n'est utilisé qu'en secours pendant une limitation explicite.
+          if (cached) {
+            console.warn("[DRABO73] HTTP 429 : réutilisation du dernier résultat officiel en cache.");
+            return cached.data;
+          }
+          throw new Error(`football-data.org HTTP 429: limite atteinte. Réessayez dans ${Math.max(1, retryAfter)} secondes.`);
         }
         throw new Error(`football-data.org HTTP ${response.status}: ${data.message || response.statusText}`);
       }
@@ -749,18 +781,27 @@ async function buildMatchAnalysis(match: AnyObject): Promise<AnyObject> {
   return { matchId: match.id, available: true, source: 'football-data.org API V4', method: 'Poisson — 5 derniers matchs FINISHED par équipe', sample: { home: 5, away: 5 }, form: { home: homeForm, away: awayForm }, expectedGoals: { home: Math.round(lambdaHome * 100) / 100, away: Math.round(lambdaAway * 100) / 100 }, probabilities: { '1': p1, 'N': pn, '2': p2, '1X': p1 + pn, 'X2': pn + p2, '12': p1 + p2, over15: Math.round(over15 * 100), over25: Math.round(over25 * 100), bothTeamsToScore: Math.round(btts * 100) }, exactScores, warning: 'Estimations statistiques, jamais des garanties.' };
 }
 
-// ANALYSES DES MATCHS A VENIR
+// LISTE DES MATCHS REELS A ANALYSER (aucun calcul massif au chargement)
 app.get('/api/analyses', async (req, res) => {
   try {
     const from = localDate();
     const to = addDays(from, 7);
     const data = await footballRequest('/matches', { dateFrom: from, dateTo: to });
-    const matches = Array.isArray(data.matches) ? data.matches : [];
-    const requestedLimit = Number(req.query.limit || 20);
-    const limit = Number.isInteger(requestedLimit) ? Math.min(50, Math.max(1, requestedLimit)) : 20;
-    const selected = matches.slice(0, limit);
-    const analyses = await Promise.all(selected.map(buildMatchAnalysis));
-    res.json({ status: 'OK', source: 'football-data.org API V4', dateFrom: from, dateTo: to, total: matches.length, analyzed: analyses.filter(x => x.available).length, matches: selected.map((match, index) => ({ ...sanitizeScheduledMatch(match), analysis: analyses[index] })) });
+    const matches = (Array.isArray(data.matches) ? data.matches : [])
+      .filter((match: AnyObject) => match.homeTeam?.id && match.awayTeam?.id)
+      .map((match: AnyObject) => ({
+        ...sanitizeScheduledMatch(match),
+        analysisUrl: `/api/analyses/${match.id}`
+      }));
+    res.json({
+      status: 'OK',
+      source: 'football-data.org API V4',
+      dateFrom: from,
+      dateTo: to,
+      total: matches.length,
+      matches,
+      note: 'Liste officielle uniquement. Le calcul Poisson est lancé uniquement pour le match sélectionné.'
+    });
   } catch (error) { handleError(res, error); }
 });
 
