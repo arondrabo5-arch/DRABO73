@@ -503,8 +503,8 @@ async function showAnalysis(index){
    span.textContent=item.score+" ("+item.probability+" %)";
    box.appendChild(span);
   });
-  addText(box,"Historique domicile",data.history?.home?.stats?.played||0+" matchs");
-  addText(box,"Historique extérieur",data.history?.away?.stats?.played||0+" matchs");
+  addText(box,"Historique domicile",(data.history?.home?.stats?.played??0)+" matchs");
+  addText(box,"Historique extérieur",(data.history?.away?.stats?.played??0)+" matchs");
   addText(box,"Première mi-temps",data.firstHalf?.message||"Données insuffisantes pour une estimation fiable de la première mi-temps.");
   addText(box,"Note","Estimations statistiques, jamais des garanties.");
  }catch(error){
