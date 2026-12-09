@@ -230,60 +230,69 @@ app.get("/api/status", (_req, res) => {
   });
 });
 
-// REQUETE FOOTBALL-DATA.ORG
+// CACHE EN MEMOIRE POUR LIMITER LES APPELS ET EVITER HTTP 429
+const footballCache = new Map<string, { data: AnyObject; expiresAt: number }>();
+const footballInFlight = new Map<string, Promise<AnyObject>>();
+
+function footballCacheTtl(path: string): number {
+  if (/^\\/teams\\/\\d+\\/matches$/.test(path)) return 6 * 60 * 60 * 1000;
+  if (path === "/competitions") return 6 * 60 * 60 * 1000;
+  if (path.startsWith("/matches/")) return 60 * 1000;
+  if (path === "/matches") return 60 * 1000;
+  return 30 * 1000;
+}
+
+// REQUETE FOOTBALL-DATA.ORG AVEC CACHE ET REUTILISATION DES REQUETES SIMULTANEES
 async function footballRequest(
   path: string,
   query: Record<string, string> = {}
 ): Promise<AnyObject> {
   if (!FOOTBALL_TOKEN) {
-    throw new Error(
-      "Clé football-data.org absente dans les variables Render"
-    );
+    throw new Error("Clé football-data.org absente dans les variables Render");
   }
 
   const url = new URL(`${API_BASE}${path}`);
+  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+  const cacheKey = url.toString();
+  const now = Date.now();
+  const cached = footballCache.get(cacheKey);
 
-  for (const [key, value] of Object.entries(query)) {
-    url.searchParams.set(key, value);
-  }
+  if (cached && cached.expiresAt > now) return cached.data;
+  const pending = footballInFlight.get(cacheKey);
+  if (pending) return pending;
 
-  const controller = new AbortController();
-
-  const timeout = setTimeout(
-    () => controller.abort(),
-    15000
-  );
-
-  try {
-    const response = await fetch(url, {
-      headers: {
-        "X-Auth-Token": FOOTBALL_TOKEN
-      },
-      signal: controller.signal
-    });
-
-    const text = await response.text();
-
-    let data: AnyObject;
-
+  const request = (async (): Promise<AnyObject> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      data = { message: text };
-    }
+      const response = await fetch(url, {
+        headers: { "X-Auth-Token": FOOTBALL_TOKEN },
+        signal: controller.signal
+      });
+      const text = await response.text();
+      let data: AnyObject;
+      try { data = text ? JSON.parse(text) : {}; }
+      catch { data = { message: text }; }
 
-    if (!response.ok) {
-      throw new Error(
-        `football-data.org HTTP ${response.status}: ${
-          data.message || response.statusText
-        }`
-      );
-    }
+      if (!response.ok) {
+        // En cas de limite temporaire, reutiliser les donnees precedemment validees.
+        if (response.status === 429 && cached) {
+          console.warn("[DRABO73] HTTP 429 football-data.org : cache precedent reutilise.");
+          return cached.data;
+        }
+        throw new Error(`football-data.org HTTP ${response.status}: ${data.message || response.statusText}`);
+      }
 
-    return data;
-  } finally {
-    clearTimeout(timeout);
-  }
+      footballCache.set(cacheKey, { data, expiresAt: Date.now() + footballCacheTtl(path) });
+      return data;
+    } finally {
+      clearTimeout(timeout);
+      footballInFlight.delete(cacheKey);
+    }
+  })();
+
+  footballInFlight.set(cacheKey, request);
+  return request;
 }
 
 // DIAGNOSTIC FOOTBALL
