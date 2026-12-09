@@ -36,6 +36,20 @@ const OWNER_EMAIL = (process.env.OWNER_EMAIL || "")
 
 type AnyObject = Record<string, any>;
 
+// Masque les scores incoherents renvoyes pour les matchs pas encore commences.
+function sanitizeScheduledMatch(match: AnyObject): AnyObject {
+  if (match.status !== "TIMED" && match.status !== "SCHEDULED") return match;
+  return {
+    ...match,
+    score: {
+      ...(match.score || {}),
+      winner: null,
+      fullTime: { home: null, away: null },
+      halfTime: { home: null, away: null }
+    }
+  };
+}
+
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
@@ -321,7 +335,7 @@ app.get("/api/matches", async (req, res) => {
         data.resultSet?.count ??
         data.matches?.length ??
         0,
-      matches: data.matches || []
+      matches: (data.matches || []).map(sanitizeScheduledMatch)
     });
   } catch (error) {
     handleError(res, error);
@@ -345,7 +359,7 @@ app.get("/api/matches/upcoming", async (_req, res) => {
       dateFrom: from,
       dateTo: to,
       total: data.matches?.length || 0,
-      matches: data.matches || []
+      matches: (data.matches || []).map(sanitizeScheduledMatch)
     });
   } catch (error) {
     handleError(res, error);
@@ -370,7 +384,7 @@ app.get("/api/matches/history", async (_req, res) => {
       dateFrom: from,
       dateTo: to,
       total: data.matches?.length || 0,
-      matches: data.matches || []
+      matches: (data.matches || []).map(sanitizeScheduledMatch)
     });
   } catch (error) {
     handleError(res, error);
@@ -406,7 +420,7 @@ app.get("/api/matches/period", async (req, res) => {
       dateFrom: from,
       dateTo: to,
       total: data.matches?.length || 0,
-      matches: data.matches || []
+      matches: (data.matches || []).map(sanitizeScheduledMatch)
     });
   } catch (error) {
     handleError(res, error);
@@ -430,7 +444,7 @@ app.get("/api/matches/:id", async (req, res) => {
 
     res.json({
       status: "OK",
-      match: data
+      match: sanitizeScheduledMatch(data)
     });
   } catch (error) {
     handleError(res, error);
@@ -459,7 +473,7 @@ app.get("/api/teams/:id/matches", async (req, res) => {
     res.json({
       status: "OK",
       total: data.matches?.length || 0,
-      matches: data.matches || []
+      matches: (data.matches || []).map(sanitizeScheduledMatch)
     });
   } catch (error) {
     handleError(res, error);
@@ -736,7 +750,7 @@ app.get('/api/analyses', async (req, res) => {
     const limit = Number.isInteger(requestedLimit) ? Math.min(50, Math.max(1, requestedLimit)) : 20;
     const selected = matches.slice(0, limit);
     const analyses = await Promise.all(selected.map(buildMatchAnalysis));
-    res.json({ status: 'OK', source: 'football-data.org API V4', dateFrom: from, dateTo: to, total: matches.length, analyzed: analyses.filter(x => x.available).length, matches: selected.map((match, index) => ({ ...match, analysis: analyses[index] })) });
+    res.json({ status: 'OK', source: 'football-data.org API V4', dateFrom: from, dateTo: to, total: matches.length, analyzed: analyses.filter(x => x.available).length, matches: selected.map((match, index) => ({ ...sanitizeScheduledMatch(match), analysis: analyses[index] })) });
   } catch (error) { handleError(res, error); }
 });
 
@@ -746,7 +760,7 @@ app.get('/api/analyses/:matchId', async (req, res) => {
     if (!validId(req.params.matchId)) { res.status(400).json({ status: 'ERROR', message: 'ID de match invalide' }); return; }
     const match = await footballRequest('/matches/' + req.params.matchId);
     const analysis = await buildMatchAnalysis(match);
-    res.json({ status: 'OK', match, analysis });
+    res.json({ status: 'OK', match: sanitizeScheduledMatch(match), analysis });
   } catch (error) { handleError(res, error); }
 });
 
