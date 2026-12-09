@@ -123,7 +123,7 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 </footer>
 
 <script>
-const API_BASE="https://drabo73-vip-pronos-2026-bf.onrender.com";
+const API_BASE="https://drabo73-we6c.onrender.com";
 
 let matches=[];
 let historyMatches=[];
@@ -138,8 +138,11 @@ function showPage(page){
  if(page==="settings")checkServer();
 }
 
-async function apiRequest(endpoint){
- const response=await fetch(API_BASE+endpoint);
+async function apiRequest(endpoint,options={}){
+ const token=localStorage.getItem("drabo73_owner_token")||"";
+ const headers={...(options.headers||{})};
+ if(token)headers.Authorization="Bearer "+token;
+ const response=await fetch(API_BASE+endpoint,{...options,headers});
  let data;
 
  try{
@@ -571,15 +574,26 @@ function loadHistory(){
   });
 }
 
-function checkVIP(){
+async function checkVIP(){
  const code=document.getElementById("vipCode").value.trim();
  const msg=document.getElementById("vipMessage");
-
- msg.textContent=code?
-  "Validation administrative nécessaire.":
-  "Entre ton code VIP.";
-
- msg.className=code?"gold":"error";
+ if(!code){msg.textContent="Entre ton code ADMIN.";msg.className="error";return;}
+ msg.textContent="Vérification sécurisée en cours...";
+ msg.className="small";
+ try{
+  const data=await apiRequest("/api/owner/access",{
+   method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({code})
+  });
+  if(!data.token)throw new Error("Jeton ADMIN absent de la réponse.");
+  localStorage.setItem("drabo73_owner_token",data.token);
+  msg.textContent="Accès ADMIN confirmé • VIP à vie activé.";
+  msg.className="success";
+ }catch(error){
+  msg.textContent=error.message;
+  msg.className="error";
+ }
 }
 
 /* Démarrage de l'application */
