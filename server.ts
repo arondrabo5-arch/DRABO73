@@ -1,6 +1,9 @@
 
+// ============================================
 // AUTHENTIFICATION ET ACCES PROPRIETAIRE DRABO73
+// ============================================
 
+// VERIFICATION DU CODE ADMIN
 function verifyOwnerCode(
   code: string,
   res: Response
