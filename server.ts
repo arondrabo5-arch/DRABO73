@@ -655,26 +655,99 @@ app.get(
   }
 );
 
-// ANALYSES
-app.get("/api/analyses", async (_req, res) => {
+// OUTILS STATISTIQUES POISSON — DONNEES REELLES UNIQUEMENT
+function poissonProbability(lambda: number, goals: number): number {
+  if (!Number.isFinite(lambda) || lambda < 0) return 0;
+  let factorial = 1;
+  for (let i = 2; i <= goals; i++) factorial *= i;
+  return Math.exp(-lambda) * Math.pow(lambda, goals) / factorial;
+}
+
+function roundedPercentages(values: number[]): number[] {
+  const raw = values.map(v => Math.max(0, v) * 100);
+  const floors = raw.map(Math.floor);
+  const remaining = 100 - floors.reduce((a, b) => a + b, 0);
+  const order = raw.map((v, i) => ({ i, fraction: v - floors[i] })).sort((a, b) => b.fraction - a.fraction);
+  for (let i = 0; i < remaining; i++) floors[order[i % order.length].i]++;
+  return floors;
+}
+
+async function lastFiveFinishedMatches(teamId: number): Promise<AnyObject[]> {
+  const data = await footballRequest('/teams/' + teamId + '/matches', { status: 'FINISHED', limit: '20' });
+  const now = Date.now();
+  const unique = new Map<number, AnyObject>();
+  for (const match of (Array.isArray(data.matches) ? data.matches : [])) {
+    const id = Number(match.id);
+    const date = Date.parse(match.utcDate || '');
+    const home = match.score?.fullTime?.home;
+    const away = match.score?.fullTime?.away;
+    if (Number.isInteger(id) && id > 0 && match.status === 'FINISHED' && Number.isFinite(date) && date <= now && Number.isInteger(home) && Number.isInteger(away)) unique.set(id, match);
+  }
+  return [...unique.values()].sort((a, b) => Date.parse(b.utcDate) - Date.parse(a.utcDate)).slice(0, 5);
+}
+
+function summarizeTeamForm(matches: AnyObject[], teamId: number) {
+  let scored = 0;
+  let conceded = 0;
+  for (const match of matches) {
+    const homeId = Number(match.homeTeam?.id);
+    const awayId = Number(match.awayTeam?.id);
+    const homeGoals = match.score.fullTime.home as number;
+    const awayGoals = match.score.fullTime.away as number;
+    if (homeId === teamId) { scored += homeGoals; conceded += awayGoals; }
+    else if (awayId === teamId) { scored += awayGoals; conceded += homeGoals; }
+  }
+  return { matches: matches.length, goalsScored: scored, goalsConceded: conceded, goalsScoredAverage: scored / matches.length, goalsConcededAverage: conceded / matches.length };
+}
+
+async function buildMatchAnalysis(match: AnyObject): Promise<AnyObject> {
+  const homeId = Number(match.homeTeam?.id);
+  const awayId = Number(match.awayTeam?.id);
+  if (!Number.isInteger(homeId) || !Number.isInteger(awayId) || homeId <= 0 || awayId <= 0) return { matchId: match.id, available: false, message: 'Identifiants des équipes indisponibles.' };
+  const results = await Promise.all([lastFiveFinishedMatches(homeId), lastFiveFinishedMatches(awayId)]);
+  const homeMatches = results[0];
+  const awayMatches = results[1];
+  if (homeMatches.length < 5 || awayMatches.length < 5) return { matchId: match.id, available: false, message: 'Données insuffisantes : 5 matchs réellement terminés sont nécessaires pour chaque équipe.', sample: { home: homeMatches.length, away: awayMatches.length } };
+  const homeForm = summarizeTeamForm(homeMatches, homeId);
+  const awayForm = summarizeTeamForm(awayMatches, awayId);
+  const lambdaHome = (homeForm.goalsScoredAverage + awayForm.goalsConcededAverage) / 2;
+  const lambdaAway = (awayForm.goalsScoredAverage + homeForm.goalsConcededAverage) / 2;
+  const matrix: { home: number; away: number; probability: number }[] = [];
+  for (let h = 0; h <= 6; h++) for (let a = 0; a <= 6; a++) matrix.push({ home: h, away: a, probability: poissonProbability(lambdaHome, h) * poissonProbability(lambdaAway, a) });
+  const total = matrix.reduce((sum, item) => sum + item.probability, 0);
+  if (!Number.isFinite(total) || total <= 0) return { matchId: match.id, available: false, message: 'Calcul statistique indisponible.' };
+  const sumWhere = (test: (x: { home: number; away: number; probability: number }) => boolean) => matrix.filter(test).reduce((sum, x) => sum + x.probability, 0) / total;
+  const [p1, pn, p2] = roundedPercentages([sumWhere(x => x.home > x.away), sumWhere(x => x.home === x.away), sumWhere(x => x.home < x.away)]);
+  const over15 = sumWhere(x => x.home + x.away >= 2);
+  const over25 = sumWhere(x => x.home + x.away >= 3);
+  const btts = sumWhere(x => x.home > 0 && x.away > 0);
+  const exactScores = [...matrix].sort((a, b) => b.probability - a.probability).slice(0, 3).map(x => ({ score: String(x.home) + '-' + String(x.away), probability: Math.round(x.probability / total * 1000) / 10 }));
+  return { matchId: match.id, available: true, source: 'football-data.org API V4', method: 'Poisson — 5 derniers matchs FINISHED par équipe', sample: { home: 5, away: 5 }, form: { home: homeForm, away: awayForm }, expectedGoals: { home: Math.round(lambdaHome * 100) / 100, away: Math.round(lambdaAway * 100) / 100 }, probabilities: { '1': p1, 'N': pn, '2': p2, '1X': p1 + pn, 'X2': pn + p2, '12': p1 + p2, over15: Math.round(over15 * 100), over25: Math.round(over25 * 100), bothTeamsToScore: Math.round(btts * 100) }, exactScores, warning: 'Estimations statistiques, jamais des garanties.' };
+}
+
+// ANALYSES DES MATCHS A VENIR
+app.get('/api/analyses', async (req, res) => {
   try {
     const from = localDate();
     const to = addDays(from, 7);
+    const data = await footballRequest('/matches', { dateFrom: from, dateTo: to });
+    const matches = Array.isArray(data.matches) ? data.matches : [];
+    const requestedLimit = Number(req.query.limit || 20);
+    const limit = Number.isInteger(requestedLimit) ? Math.min(50, Math.max(1, requestedLimit)) : 20;
+    const selected = matches.slice(0, limit);
+    const analyses = await Promise.all(selected.map(buildMatchAnalysis));
+    res.json({ status: 'OK', source: 'football-data.org API V4', dateFrom: from, dateTo: to, total: matches.length, analyzed: analyses.filter(x => x.available).length, matches: selected.map((match, index) => ({ ...match, analysis: analyses[index] })) });
+  } catch (error) { handleError(res, error); }
+});
 
-    const data = await footballRequest("/matches", {
-      dateFrom: from,
-      dateTo: to
-    });
-
-    res.json({
-      status: "OK",
-      source: "football-data.org API V4",
-      total: data.matches?.length || 0,
-      matches: data.matches || []
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
+// ANALYSE D'UN MATCH PAR ID
+app.get('/api/analyses/:matchId', async (req, res) => {
+  try {
+    if (!validId(req.params.matchId)) { res.status(400).json({ status: 'ERROR', message: 'ID de match invalide' }); return; }
+    const match = await footballRequest('/matches/' + req.params.matchId);
+    const analysis = await buildMatchAnalysis(match);
+    res.json({ status: 'OK', match, analysis });
+  } catch (error) { handleError(res, error); }
 });
 
 // ROUTE INCONNUE
