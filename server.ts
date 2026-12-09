@@ -235,7 +235,8 @@ const footballCache = new Map<string, { data: AnyObject; expiresAt: number }>();
 const footballInFlight = new Map<string, Promise<AnyObject>>();
 
 function footballCacheTtl(path: string): number {
-  if (/^\\/teams\\/\\d+\\/matches$/.test(path)) return 6 * 60 * 60 * 1000;
+  const parts = path.split("/");
+  if (parts.length === 4 && parts[1] === "teams" && /^\d+$/.test(parts[2]) && parts[3] === "matches") return 6 * 60 * 60 * 1000;
   if (path === "/competitions") return 6 * 60 * 60 * 1000;
   if (path.startsWith("/matches/")) return 60 * 1000;
   if (path === "/matches") return 60 * 1000;
