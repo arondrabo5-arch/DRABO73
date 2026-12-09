@@ -1,7 +1,7 @@
 
-// ============================================
-// AUTHENTIFICATION ET ACCES PROPRIETAIRE DRABO73
-// ============================================
+ // ============================================
+ // AUTHENTIFICATION ET ACCES PROPRIETAIRE DRABO73
+ // ============================================
 
 // VERIFICATION DU CODE ADMIN
 function verifyOwnerCode(
@@ -27,7 +27,9 @@ function verifyOwnerCode(
   return true;
 }
 
+// ============================================
 // CREATION SESSION ADMIN
+// ============================================
 function issueOwnerSession(
   res: Response,
   includeEmail = false
@@ -59,7 +61,9 @@ function issueOwnerSession(
   });
 }
 
+// ============================================
 // CONNEXION ADMIN
+// ============================================
 app.post("/api/owner/access", (req, res) => {
   const code = String(req.body?.code || "");
 
@@ -77,7 +81,9 @@ app.post("/api/owner/verify", (req, res) => {
   issueOwnerSession(res, true);
 });
 
+// ============================================
 // VERIFICATION SESSION ADMIN
+// ============================================
 app.get("/api/owner/access", requireOwner, (_req, res) => {
   res.json({
     status: "OK",
@@ -101,7 +107,9 @@ app.get("/api/owner/verify", requireOwner, (_req, res) => {
   });
 });
 
+// ============================================
 // STATUT VIP PROPRIETAIRE
+// ============================================
 app.get(
   "/api/vip/owner-status",
   requireOwner,
@@ -122,7 +130,9 @@ app.get(
   }
 );
 
+// ============================================
 // VERIFICATION VIP PROPRIETAIRE
+// ============================================
 app.post("/api/vip/owner-verify", (req, res) => {
   const code = String(req.body?.code || "");
 
