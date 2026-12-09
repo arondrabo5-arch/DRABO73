@@ -139,7 +139,9 @@ function showPage(page){
 }
 
 async function apiRequest(endpoint){
- const response=await fetch(API_BASE+endpoint);
+ const ownerToken=localStorage.getItem("drabo73_owner_token")||"";
+ const headers=ownerToken?{"Authorization":"Bearer "+ownerToken}:{};
+ const response=await fetch(API_BASE+endpoint,{headers});
  let data;
 
  try{
@@ -575,6 +577,8 @@ async function checkVIP(){
   });
   const data=await response.json();
   if(!response.ok||data.status!=="OK")throw new Error(data.message||"Accès refusé");
+  if(!data.token)throw new Error("Connexion refusée : jeton ADMIN absent du serveur.");
+  localStorage.setItem("drabo73_owner_token",data.token);
   msg.textContent="Accès propriétaire confirmé : ADMIN • VIP à vie • analyses et coupons déverrouillés.";
   msg.className="success";
  }catch(e){
