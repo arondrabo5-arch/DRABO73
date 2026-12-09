@@ -142,10 +142,37 @@ function verifyOwnerToken(token: string): boolean {
   if (!ownerConfigured()) return false;
 
   const parts = token.split(".");
+
+  // Compatibilite avec les anciens jetons emis par server.js (payload.signature).
+  // Le secret reste exclusivement cote serveur et la signature est verifiee avant lecture.
+  if (parts.length === 2) {
+    const [legacyBody, legacySignature] = parts;
+    const expectedLegacySignature = crypto
+      .createHmac("sha256", OWNER_TOKEN_SECRET)
+      .update(legacyBody)
+      .digest("hex");
+
+    if (!safeEqual(legacySignature, expectedLegacySignature)) return false;
+
+    try {
+      const legacyPayload = JSON.parse(
+        Buffer.from(legacyBody, "base64url").toString("utf8")
+      );
+
+      return (
+        legacyPayload.role === "owner" &&
+        legacyPayload.vip === true &&
+        legacyPayload.vipLifetime === true &&
+        Number(legacyPayload.exp) > Date.now()
+      );
+    } catch {
+      return false;
+    }
+  }
+
   if (parts.length !== 3) return false;
 
   const [header, body, signature] = parts;
-
   const expected = crypto
     .createHmac("sha256", OWNER_TOKEN_SECRET)
     .update(`${header}.${body}`)
@@ -624,7 +651,14 @@ function verifyOwnerCode(
 
 // CONNEXION ADMIN
 app.post("/api/owner/verify", (req, res) => {
-  const code = String(req.body?.code || "");
+  const code = String(
+    req.body?.code ||
+    req.body?.accessCode ||
+    req.body?.ownerAccessCode ||
+    req.body?.ownerCode ||
+    req.body?.password ||
+    ""
+  ).trim();
 
   if (!verifyOwnerCode(code, res)) return;
 
@@ -654,7 +688,14 @@ app.post("/api/owner/verify", (req, res) => {
 
 // ACCES PROPRIETAIRE
 app.post("/api/owner/access", (req, res) => {
-  const code = String(req.body?.code || "");
+  const code = String(
+    req.body?.code ||
+    req.body?.accessCode ||
+    req.body?.ownerAccessCode ||
+    req.body?.ownerCode ||
+    req.body?.password ||
+    ""
+  ).trim();
 
   if (!verifyOwnerCode(code, res)) return;
 
