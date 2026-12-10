@@ -1013,6 +1013,52 @@ app.get("/api/news", async (_req, res) => {
   }
 });
 
+// COUPONS VIP — catalogue et matchs officiels uniquement.
+// Aucun pronostic ni résultat fictif n'est généré par cette route.
+app.get("/api/vip/coupons", async (_req, res) => {
+  try {
+    const from = localDate();
+    const to = addDays(from, 7);
+    const data = await footballRequest("/matches", {
+      dateFrom: from,
+      dateTo: to
+    });
+    const matches = (Array.isArray(data.matches) ? data.matches : [])
+      .filter((match: AnyObject) =>
+        match && Number.isInteger(Number(match.id)) &&
+        match.homeTeam?.id && match.awayTeam?.id &&
+        ["SCHEDULED", "TIMED", "IN_PLAY", "PAUSED", "FINISHED"].includes(match.status)
+      )
+      .map((match: AnyObject) => ({
+        id: match.id,
+        utcDate: match.utcDate,
+        status: match.status,
+        competition: match.competition?.name || null,
+        homeTeam: match.homeTeam,
+        awayTeam: match.awayTeam,
+        score: sanitizeScheduledMatch(match).score
+      }));
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      status: "OK",
+      source: "football-data.org API V4",
+      dateFrom: from,
+      dateTo: to,
+      couponTypes: [
+        { id: "DUO", name: "Duo", selections: 2 },
+        { id: "TRIO", name: "Trio", selections: 3 },
+        { id: "SECURITE", name: "Sécurité", selections: 2, note: "Sélection prudente, sans garantie de gain." }
+      ],
+      totalMatches: matches.length,
+      matches,
+      coupons: [],
+      message: "Choisissez des matchs réels pour composer un coupon. Aucun pari ni résultat n'est inventé."
+    });
+  } catch (error) {
+    handleError(res, error);
+  }
+});
+
 // ROUTE INCONNUE
 app.use((_req, res) => {
   res.status(404).json({
