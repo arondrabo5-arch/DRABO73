@@ -16,6 +16,10 @@ header p{margin:8px}
 nav{display:flex;flex-wrap:wrap;justify-content:center;gap:7px;background:#151515;padding:12px}
 button{cursor:pointer}
 nav button{background:#242424;color:#d4af37;border:1px solid #d4af37;border-radius:7px;padding:10px}
+.news-card{display:grid;grid-template-columns:42px minmax(0,1fr);gap:12px;align-items:start}
+.news-logo{width:36px;height:36px;border-radius:8px;background:#fff;object-fit:contain;padding:4px}
+.news-title{margin:0 0 8px;overflow-wrap:anywhere;line-height:1.35}
+.news-meta{margin:0 0 10px}
 main{max-width:850px;margin:auto;padding:15px}
 section{display:none}
 section.active{display:block}
@@ -72,8 +76,9 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 </section>
 
 <section id="matches">
-<h2>Matchs disponibles</h2>
-<p class="small">Source : football-data.org</p>
+<h2>Matchs du jour</h2>
+<p class="small">Matchs réels du jour • Source : football-data.org API V4 • Heures de Ouagadougou</p>
+<button class="action" onclick="loadMatches()">Actualiser les matchs</button>
 <div id="matchesList">Chargement...</div>
 </section>
 
@@ -185,40 +190,29 @@ function validMatches(data){
  const list=Array.isArray(data?.matches)?data.matches:[];
 
  return list.filter(m=>
-  m &&
-  m.homeTeam?.name &&
-  m.awayTeam?.name &&
-  m.utcDate &&
-  ["TIMED","SCHEDULED"].includes(m.status)
+  m && m.homeTeam?.name && m.awayTeam?.name && m.utcDate &&
+  ["TIMED","SCHEDULED","IN_PLAY","PAUSED","FINISHED","POSTPONED","SUSPENDED","CANCELLED","AWARDED"].includes(m.status)
  ).sort((a,b)=>
   new Date(a.utcDate)-new Date(b.utcDate)
  );
 }
 
-/* Charger d'abord les matchs du jour.
-   Si aucun match valide, charger les prochains matchs. */
+/* Charger uniquement les matchs de la date locale du Burkina Faso. */
 async function loadMatches(){
  document.getElementById("homeMatches").textContent="Chargement des matchs...";
  document.getElementById("matchesList").textContent="Chargement des matchs...";
 
  try{
-  let data=await apiRequest("/api/matches");
-  let valid=validMatches(data);
-
-  if(valid.length===0){
-   data=await apiRequest("/api/matches/upcoming");
-   valid=validMatches(data);
-  }
-
-  matches=valid;
+  const data=await apiRequest("/api/matches");
+  matches=validMatches(data);
 
   document.getElementById("matchCount").textContent=matches.length;
 
   if(matches.length===0){
    document.getElementById("homeMatches").textContent=
-    "Aucun match programmé disponible pour le moment.";
+    "Aucun match réel programmé pour aujourd’hui.";
    document.getElementById("matchesList").textContent=
-    "Aucun match programmé disponible pour le moment.";
+    "Aucun match réel programmé pour aujourd’hui.";
    return;
   }
 
@@ -317,7 +311,22 @@ function createMatchCard(m,i){
 
  const state=document.createElement("p");
  state.className="small";
- state.textContent="Statut : "+(m.status||"Inconnu");
+ const labels={TIMED:"À venir",SCHEDULED:"Programmé",IN_PLAY:"En direct",PAUSED:"Mi-temps / pause",FINISHED:"Terminé",POSTPONED:"Reporté",SUSPENDED:"Suspendu",CANCELLED:"Annulé",AWARDED:"Résultat homologué"};
+ state.textContent="Statut : "+(labels[m.status]||m.status||"Inconnu");
+ const score=m.score?.fullTime;
+ const half=m.score?.halfTime;
+ if(score?.home!=null&&score?.away!=null){
+  const scoreLine=document.createElement("p");
+  scoreLine.className="team gold";
+  scoreLine.textContent="Score : "+score.home+" - "+score.away;
+  card.appendChild(scoreLine);
+ }
+ if(half?.home!=null&&half?.away!=null){
+  const halfLine=document.createElement("p");
+  halfLine.className="small";
+  halfLine.textContent="Mi-temps : "+half.home+" - "+half.away;
+  card.appendChild(halfLine);
+ }
 
  const b=document.createElement("button");
  b.className="action";
@@ -340,12 +349,20 @@ async function loadNews(){
   if(!articles.length){box.textContent="Aucun article disponible pour le moment.";return;}
   articles.forEach(article=>{
    const card=document.createElement("article");
-   card.className="card";
+   card.className="card news-card";
+   const logo=document.createElement("img");
+   logo.className="news-logo";
+   logo.alt="";
+   logo.loading="lazy";
+   let host="news.google.com";
+   try{host=new URL(article.sourceUrl||article.url).hostname.replace(/^www\./,"");}catch(e){}
+   logo.src="https://www.google.com/s2/favicons?domain="+encodeURIComponent(host)+"&sz=64";
+   const body=document.createElement("div");
    const title=document.createElement("h3");
-   title.className="gold";
+   title.className="gold news-title";
    title.textContent=article.title;
    const meta=document.createElement("p");
-   meta.className="small";
+   meta.className="small news-meta";
    const date=article.publishedAt?new Date(article.publishedAt):null;
    meta.textContent=(article.source||"Source")+(date&&!isNaN(date.getTime())?" • "+date.toLocaleString("fr-FR",{timeZone:"Africa/Ouagadougou"}):"");
    const link=document.createElement("a");
@@ -354,7 +371,8 @@ async function loadNews(){
    link.rel="noopener noreferrer";
    link.textContent="Lire l’article original";
    link.style.color="#d4af37";
-   card.append(title,meta,link);
+   body.append(title,meta,link);
+   card.append(logo,body);
    box.appendChild(card);
   });
  }catch(e){
@@ -677,6 +695,12 @@ async function initializeApp(){
 }
 
 initializeApp();
+setInterval(()=>{
+ if(document.getElementById("news")?.classList.contains("active"))loadNews();
+},15*60*1000);
+setInterval(()=>{
+ if(document.getElementById("matches")?.classList.contains("active")||document.getElementById("home")?.classList.contains("active"))loadMatches();
+},2*60*1000);
 </script>
 </body>
 </html>
