@@ -953,6 +953,10 @@ function newsXmlTag(block: string, tag: string): string {
   const match = block.match(new RegExp("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "i"));
   return match ? decodeNewsXml(match[1]).trim() : "";
 }
+function newsXmlSourceUrl(block: string): string {
+  const match = block.match(/<source\\b[^>]*\\burl=["']([^"']+)["'][^>]*>/i);
+  return match ? decodeNewsXml(match[1]).trim() : "";
+}
 app.get("/api/news", async (_req, res) => {
   if (newsCache && newsCache.expiresAt > Date.now()) {
     res.setHeader("Cache-Control", "public, max-age=300");
@@ -973,7 +977,8 @@ app.get("/api/news", async (_req, res) => {
     const items = [...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi)].slice(0, 20).map(match => {
       const block = match[1];
       return { title: newsXmlTag(block, "title"), url: newsXmlTag(block, "link"),
-        publishedAt: newsXmlTag(block, "pubDate"), source: newsXmlTag(block, "source") || "Google Actualités" };
+        publishedAt: newsXmlTag(block, "pubDate"), source: newsXmlTag(block, "source") || "Google Actualités",
+        sourceUrl: newsXmlSourceUrl(block) };
     }).filter(item => item.title && /^https?:\/\//i.test(item.url));
     if (!items.length) throw new Error("Aucun article disponible dans le flux actuellement.");
     newsCache = { items, expiresAt: Date.now() + 10 * 60 * 1000 };
