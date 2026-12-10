@@ -315,17 +315,18 @@ function createMatchCard(m,i){
  state.textContent="Statut : "+(labels[m.status]||m.status||"Inconnu");
  const score=m.score?.fullTime;
  const half=m.score?.halfTime;
+ const extra=[];
  if(score?.home!=null&&score?.away!=null){
   const scoreLine=document.createElement("p");
   scoreLine.className="team gold";
   scoreLine.textContent="Score : "+score.home+" - "+score.away;
-  card.appendChild(scoreLine);
+  extra.push(scoreLine);
  }
  if(half?.home!=null&&half?.away!=null){
   const halfLine=document.createElement("p");
   halfLine.className="small";
   halfLine.textContent="Mi-temps : "+half.home+" - "+half.away;
-  card.appendChild(halfLine);
+  extra.push(halfLine);
  }
 
  const b=document.createElement("button");
@@ -333,7 +334,7 @@ function createMatchCard(m,i){
  b.textContent="Voir l'analyse";
  b.onclick=()=>showAnalysis(i);
 
- card.append(p,date,teams,state,b);
+ card.append(p,date,teams,state,...extra,b);
  return card;
 }
 
