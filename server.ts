@@ -940,6 +940,51 @@ app.get('/api/analyses/:matchId', async (req, res) => {
   } catch (error) { handleError(res, error); }
 });
 
+
+// ACTUALITES FOOTBALL EN FRANCAIS — SOURCE DISTINCTE DES DONNEES DE MATCHS
+let newsCache: { items: AnyObject[]; expiresAt: number } | null = null;
+function decodeNewsXml(value: string): string {
+  return value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&amp;/g, "&").replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n)));
+}
+function newsXmlTag(block: string, tag: string): string {
+  const match = block.match(new RegExp("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "i"));
+  return match ? decodeNewsXml(match[1]).trim() : "";
+}
+app.get("/api/news", async (_req, res) => {
+  if (newsCache && newsCache.expiresAt > Date.now()) {
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.json({ status: "OK", source: "Google Actualités RSS", language: "fr", cached: true, articles: newsCache.items });
+    return;
+  }
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    let xml = "";
+    try {
+      const response = await fetch("https://news.google.com/rss/search?q=football&hl=fr&gl=BF&ceid=BF:fr", {
+        headers: { "User-Agent": "DRABO73-VIP-PRONOS/4.0" }, signal: controller.signal
+      });
+      if (!response.ok) throw new Error("Flux actualités indisponible (HTTP " + response.status + ")");
+      xml = await response.text();
+    } finally { clearTimeout(timeout); }
+    const items = [...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi)].slice(0, 20).map(match => {
+      const block = match[1];
+      return { title: newsXmlTag(block, "title"), url: newsXmlTag(block, "link"),
+        publishedAt: newsXmlTag(block, "pubDate"), source: newsXmlTag(block, "source") || "Google Actualités" };
+    }).filter(item => item.title && /^https?:\/\//i.test(item.url));
+    if (!items.length) throw new Error("Aucun article disponible dans le flux actuellement.");
+    newsCache = { items, expiresAt: Date.now() + 10 * 60 * 1000 };
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.json({ status: "OK", source: "Google Actualités RSS", language: "fr", cached: false, articles: items });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Erreur de chargement des actualités";
+    res.status(502).json({ status: "ERROR", message: "Actualités temporairement indisponibles : " + message });
+  }
+});
+
 // ROUTE INCONNUE
 app.use((_req, res) => {
   res.status(404).json({
