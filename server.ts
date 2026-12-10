@@ -224,13 +224,11 @@ function requireOwner(
   next();
 }
 
-// ACCUEIL
+// ACCUEIL WEB : afficher l'interface de l'application.
 app.get("/", (_req, res) => {
-  res.json({
-    app: "DRABO73 VIP PRONOS",
-    version: "4.0.0",
-    slogan: "LA CONFIANCE RESTE",
-    status: "ONLINE"
+  res.sendFile("index.html", {
+    root: `${process.cwd()}/public`,
+    headers: { "Cache-Control": "no-cache" }
   });
 });
 
