@@ -163,7 +163,7 @@ function verifyOwnerToken(token: string): boolean {
         legacyPayload.role === "owner" &&
         legacyPayload.vip === true &&
         legacyPayload.vipLifetime === true &&
-        Number(legacyPayload.exp) > Date.now()
+        Number(legacyPayload.exp) > Math.floor(Date.now() / 1000)
       );
     } catch {
       return false;
