@@ -385,9 +385,12 @@ app.get("/api/matches", async (req, res) => {
       return;
     }
 
+    // football-data.org V4 traite dateTo comme une borne exclusive.
+    // Ajouter un jour pour inclure toute la date demandée.
+    const endExclusive = addDays(date, 1);
     const data = await footballRequest("/matches", {
       dateFrom: date,
-      dateTo: date
+      dateTo: endExclusive
     });
 
     res.json({
