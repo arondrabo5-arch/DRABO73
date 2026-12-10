@@ -47,6 +47,7 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 <button onclick="showPage('analysis')">Analyses</button>
 <button onclick="showPage('vip')">Pronostics VIP</button>
 <button onclick="showPage('history')">Historique</button>
+<button onclick="showPage('news')">Actualités</button>
 <button onclick="showPage('settings')">Paramètres</button>
 </nav>
 
@@ -103,6 +104,13 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 <div id="historyList" class="card">Chargement...</div>
 </section>
 
+<section id="news">
+<h2>Actualités football</h2>
+<p class="small">Articles récents en français • Source : Google Actualités • Ouvre l’article original pour le lire.</p>
+<button class="action" onclick="loadNews()">Actualiser les actualités</button>
+<div id="newsList" class="card">Appuie sur Actualités pour charger les articles.</div>
+</section>
+
 <section id="settings">
 <h2>Paramètres</h2>
 <div class="card">
@@ -135,6 +143,7 @@ function showPage(page){
 
  if(page==="matches")renderMatches("matchesList");
  if(page==="history")loadHistory();
+ if(page==="news")loadNews();
  if(page==="settings")checkServer();
 }
 
@@ -317,6 +326,40 @@ function createMatchCard(m,i){
 
  card.append(p,date,teams,state,b);
  return card;
+}
+
+// ACTUALITES — affichage des articles et liens vers les sources originales
+async function loadNews(){
+ const box=document.getElementById("newsList");
+ if(!box)return;
+ box.textContent="Chargement des actualités football...";
+ try{
+  const data=await apiRequest("/api/news");
+  const articles=Array.isArray(data.articles)?data.articles:[];
+  box.innerHTML="";
+  if(!articles.length){box.textContent="Aucun article disponible pour le moment.";return;}
+  articles.forEach(article=>{
+   const card=document.createElement("article");
+   card.className="card";
+   const title=document.createElement("h3");
+   title.className="gold";
+   title.textContent=article.title;
+   const meta=document.createElement("p");
+   meta.className="small";
+   const date=article.publishedAt?new Date(article.publishedAt):null;
+   meta.textContent=(article.source||"Source")+(date&&!isNaN(date.getTime())?" • "+date.toLocaleString("fr-FR",{timeZone:"Africa/Ouagadougou"}):"");
+   const link=document.createElement("a");
+   link.href=article.url;
+   link.target="_blank";
+   link.rel="noopener noreferrer";
+   link.textContent="Lire l’article original";
+   link.style.color="#d4af37";
+   card.append(title,meta,link);
+   box.appendChild(card);
+  });
+ }catch(e){
+  box.textContent=e.message+" Vérifie ta connexion puis réessaie.";
+ }
 }
 
 /* Calcul de Poisson */
