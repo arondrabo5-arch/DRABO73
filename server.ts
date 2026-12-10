@@ -385,11 +385,9 @@ app.get("/api/matches", async (req, res) => {
       return;
     }
 
-    const to = addDays(date, 1);
-
     const data = await footballRequest("/matches", {
       dateFrom: date,
-      dateTo: to
+      dateTo: date
     });
 
     res.json({
@@ -397,7 +395,7 @@ app.get("/api/matches", async (req, res) => {
       source: "football-data.org API V4",
       date,
       dateFrom: date,
-      dateTo: to,
+      dateTo: date,
       total:
         data.resultSet?.count ??
         data.matches?.length ??
