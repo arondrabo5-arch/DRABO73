@@ -954,7 +954,7 @@ function newsXmlTag(block: string, tag: string): string {
   return match ? decodeNewsXml(match[1]).trim() : "";
 }
 function newsXmlSourceUrl(block: string): string {
-  const match = block.match(/<source\\b[^>]*\\burl=["']([^"']+)["'][^>]*>/i);
+  const match = block.match(/<source[^>]*url=["']([^"']+)["'][^>]*>/i);
   return match ? decodeNewsXml(match[1]).trim() : "";
 }
 app.get("/api/news", async (_req, res) => {
