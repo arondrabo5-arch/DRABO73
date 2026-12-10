@@ -450,12 +450,14 @@ async function showAnalysis(index){
  const loading=document.createElement("p");
  loading.textContent="Chargement de l'analyse réelle (5 derniers matchs terminés par équipe)...";
  box.appendChild(loading);
+ let latestMatch=m;
  try{
   const data=await apiRequest("/api/analyses/"+encodeURIComponent(m.id));
+  latestMatch=data.match||m;
   const analysis=data.analysis||{};
   box.innerHTML="";
   box.appendChild(title);
-  addText(box,"Compétition",data.match?.competition?.name||m.competition?.name||"Inconnue");
+  addText(box,"Compétition",latestMatch.competition?.name||m.competition?.name||"Inconnue");
   const heading=document.createElement("h3");
   heading.className="gold";
   heading.textContent="ANALYSE POISSON — DONNÉES RÉELLES";
@@ -518,8 +520,35 @@ async function showAnalysis(index){
  result.className="gold";
  result.textContent="RÉSULTAT RÉEL";
  box.appendChild(result);
- const score=m.score?.fullTime;
- addText(box,"Score",score?.home!=null&&score?.away!=null?score.home+" - "+score.away:"Pas encore disponible");
+ const statusLine=document.createElement("p");
+ const scoreLine=document.createElement("p");
+ const refreshButton=document.createElement("button");
+ refreshButton.className="action";
+ refreshButton.textContent="Actualiser le résultat officiel";
+ function renderOfficialResult(matchData){
+  const status=matchData?.status||"Inconnu";
+  const score=matchData?.score?.fullTime;
+  statusLine.textContent="Statut réel : "+status;
+  scoreLine.textContent="Score : "+(score?.home!=null&&score?.away!=null?score.home+" - "+score.away:"Pas encore disponible");
+ }
+ renderOfficialResult(latestMatch);
+ refreshButton.onclick=async()=>{
+  refreshButton.disabled=true;
+  refreshButton.textContent="Actualisation...";
+  try{
+   const fresh=await apiRequest("/api/matches/"+encodeURIComponent(m.id));
+   latestMatch=fresh.match||latestMatch;
+   renderOfficialResult(latestMatch);
+   refreshButton.textContent="Résultat actualisé";
+  }catch(e){
+   statusLine.textContent="Statut réel : actualisation impossible";
+   scoreLine.textContent=e.message;
+   refreshButton.textContent="Réessayer l'actualisation";
+  }finally{
+   refreshButton.disabled=false;
+  }
+ };
+ box.append(statusLine,scoreLine,refreshButton);
 }
 function addText(box,label,value){
  const p=document.createElement("p");
