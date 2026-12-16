@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -6,7 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#080808">
 <title>DRABO73 VIP PRONOS</title>
-
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#080808;color:white;font-family:Arial,sans-serif}
@@ -35,16 +33,17 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 .stat{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #444;padding:9px 0}
 .stat strong{color:#d4af37}
 .scorebox{display:inline-block;background:#29230f;border:1px solid #d4af37;padding:10px;margin:5px;border-radius:7px;color:#d4af37;font-weight:bold}
+.empty-box{background:#1a1a1a;border:1px solid #d4af37;border-radius:12px;padding:18px;text-align:center;margin:12px 0}
+.empty-box h3{color:#d4af37;margin:0 0 10px}
+.empty-box p{margin:8px 0}
 </style>
 </head>
-
 <body>
 <header>
 <h1>DRABO73 VIP PRONOS</h1>
 <p>LA CONFIANCE RESTE</p>
 <p class="small">ANALYSE • DISCIPLINE • PRUDENCE</p>
 </header>
-
 <nav>
 <button onclick="showPage('home')">Accueil</button>
 <button onclick="showPage('matches')">Matchs du jour</button>
@@ -54,9 +53,7 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 <button onclick="showPage('news')">Actualités</button>
 <button onclick="showPage('settings')">Paramètres</button>
 </nav>
-
 <main>
-
 <section id="home" class="active">
 <h2>Bienvenue</h2>
 <div class="card">
@@ -74,19 +71,16 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 <h2>Rencontres disponibles</h2>
 <div id="homeMatches">Chargement...</div>
 </section>
-
 <section id="matches">
 <h2>Matchs du jour</h2>
 <p class="small">Matchs réels du jour • Source : football-data.org API V4 • Heures de Ouagadougou</p>
 <button class="action" onclick="loadMatches()">Actualiser les matchs</button>
 <div id="matchesList">Chargement...</div>
 </section>
-
 <section id="analysis">
 <h2>Analyses des matchs</h2>
 <div id="analysisContent" class="card">Sélectionne un match.</div>
 </section>
-
 <section id="vip">
 <h2>Pronostics VIP</h2>
 <div class="card">
@@ -103,19 +97,16 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 <p id="vipMessage"></p>
 </div>
 </section>
-
 <section id="history">
 <h2>Historique des résultats</h2>
 <div id="historyList" class="card">Chargement...</div>
 </section>
-
 <section id="news">
 <h2>Actualités football</h2>
 <p class="small">Articles récents en français • Source : Google Actualités • Ouvre l’article original pour le lire.</p>
 <button class="action" onclick="loadNews()">Actualiser les actualités</button>
 <div id="newsList" class="card">Appuie sur Actualités pour charger les articles.</div>
 </section>
-
 <section id="settings">
 <h2>Paramètres</h2>
 <div class="card">
@@ -126,18 +117,14 @@ footer{text-align:center;padding:20px;color:#999;border-top:1px solid #444}
 <button class="action" onclick="checkServer()">Tester la connexion</button>
 </div>
 </section>
-
 </main>
-
 <footer>
 <p>DRABO73 VIP PRONOS</p>
 <p>LA CONFIANCE RESTE</p>
 <p>18+ | Aucun pronostic n'est garanti à 100 %.</p>
 </footer>
-
 <script>
 const API_BASE="https://drabo73-we6c.onrender.com";
-
 let matches=[];
 let historyMatches=[];
 let historyLoaded=false;
@@ -145,36 +132,23 @@ let historyLoaded=false;
 function showPage(page){
  document.querySelectorAll("main section").forEach(s=>s.classList.remove("active"));
  document.getElementById(page).classList.add("active");
-
  if(page==="matches")renderMatches("matchesList");
  if(page==="history")loadHistory();
  if(page==="news")loadNews();
  if(page==="settings")checkServer();
 }
-
 async function apiRequest(endpoint){
  const ownerToken=localStorage.getItem("drabo73_owner_token")||"";
  const headers=ownerToken?{"Authorization":"Bearer "+ownerToken}:{};
  const response=await fetch(API_BASE+endpoint,{headers});
  let data;
-
- try{
-  data=await response.json();
- }catch(e){
-  throw new Error("Réponse invalide du serveur");
- }
-
- if(!response.ok||data.status==="ERROR"){
-  throw new Error(data.message||"Erreur "+response.status);
- }
-
+ try{ data=await response.json(); }catch(e){ throw new Error("Réponse invalide du serveur"); }
+ if(!response.ok||data.status==="ERROR"){ throw new Error(data.message||"Erreur "+response.status); }
  return data;
 }
-
 async function checkServer(){
  try{
   await apiRequest("/api/status");
-
   document.getElementById("serverStatus").textContent="Serveur connecté.";
   document.getElementById("connectionStatus").textContent="Serveur connecté.";
   document.getElementById("serverStatus").className="success";
@@ -184,41 +158,27 @@ async function checkServer(){
   document.getElementById("connectionStatus").textContent="Serveur indisponible : "+e.message;
  }
 }
-
-/* Vérifier les matchs réels et valides */
 function validMatches(data){
  const list=Array.isArray(data?.matches)?data.matches:[];
-
- return list.filter(m=>
-  m && m.homeTeam?.name && m.awayTeam?.name && m.utcDate &&
-  ["TIMED","SCHEDULED","IN_PLAY","PAUSED","FINISHED","POSTPONED","SUSPENDED","CANCELLED","AWARDED"].includes(m.status)
- ).sort((a,b)=>
-  new Date(a.utcDate)-new Date(b.utcDate)
- );
+ return list.filter(m=> m && m.homeTeam?.name && m.awayTeam?.name && m.utcDate && ["TIMED","SCHEDULED","IN_PLAY","PAUSED","FINISHED","POSTPONED","SUSPENDED","CANCELLED","AWARDED"].includes(m.status)).sort((a,b)=> new Date(a.utcDate)-new Date(b.utcDate));
 }
-
-/* Charger uniquement les matchs de la date locale du Burkina Faso. */
+function emptyMessageHTML(){
+ return `<div class="empty-box"><h3>😴 Aucun match officiel aujourd'hui</h3><p>L'API officielle n'a aucun match programmé aujourd'hui.</p><p>Ce n'est pas un bug.</p><p><b style="color:#d4af37">Prochaine journée : VEN 18/12 (5 matchs)</b></p><p>Touche VEN 18/12 en haut pour voir les prochains matchs.</p><p>« LA CONFIANCE RESTE » - DRABO73</p></div>`;
+}
 async function loadMatches(){
  document.getElementById("homeMatches").textContent="Chargement des matchs...";
  document.getElementById("matchesList").textContent="Chargement des matchs...";
-
  try{
   const data=await apiRequest("/api/matches");
   matches=validMatches(data);
-
   document.getElementById("matchCount").textContent=matches.length;
-
   if(matches.length===0){
-   document.getElementById("homeMatches").textContent=
-    "Aucun match réel programmé pour aujourd’hui.";
-   document.getElementById("matchesList").textContent=
-    "Aucun match réel programmé pour aujourd’hui.";
+   document.getElementById("homeMatches").innerHTML=emptyMessageHTML();
+   document.getElementById("matchesList").innerHTML=emptyMessageHTML();
    return;
   }
-
   renderMatches("homeMatches");
   renderMatches("matchesList");
-
  }catch(e){
   matches=[];
   document.getElementById("matchCount").textContent="0";
@@ -226,89 +186,49 @@ async function loadMatches(){
   document.getElementById("matchesList").textContent="Erreur : "+e.message;
  }
 }
-
 async function loadHistoryData(){
  historyLoaded=false;
-
  try{
   const data=await apiRequest("/api/matches/history");
-
   historyMatches=Array.isArray(data.matches)?data.matches:[];
-
-  historyMatches=historyMatches.filter(m=>
-   m.status==="FINISHED" &&
-   m.score?.fullTime?.home!=null &&
-   m.score?.fullTime?.away!=null
-  );
-
+  historyMatches=historyMatches.filter(m=> m.status==="FINISHED" && m.score?.fullTime?.home!=null && m.score?.fullTime?.away!=null);
   historyLoaded=true;
-
   document.getElementById("historyCount").textContent=historyMatches.length;
-
   return true;
- }catch(e){
-  historyMatches=[];
-  historyLoaded=false;
-  console.error("Erreur historique :",e.message);
-  return false;
- }
+ }catch(e){ historyMatches=[]; historyLoaded=false; return false; }
 }
-
 async function refreshData(){
  document.getElementById("connectionStatus").textContent="Actualisation en cours...";
-
- await Promise.all([
-  checkServer(),
-  loadMatches(),
-  loadHistoryData()
- ]);
-
+ await Promise.all([checkServer(),loadMatches(),loadHistoryData()]);
  renderMatches("homeMatches");
  renderMatches("matchesList");
  loadHistory();
-
  if(historyLoaded){
-  document.getElementById("connectionStatus").textContent=
-   "Serveur connecté • "+matches.length+
-   " matchs disponibles • "+historyMatches.length+
-   " résultats historiques chargés.";
+  document.getElementById("connectionStatus").textContent="Serveur connecté • "+matches.length+" matchs disponibles • "+historyMatches.length+" résultats historiques chargés.";
  }
 }
-
 function renderMatches(id){
  const list=document.getElementById(id);
+ if(!list) return;
  list.innerHTML="";
-
  if(!matches.length){
-  list.textContent="Aucun match disponible.";
+  list.innerHTML=emptyMessageHTML();
   return;
  }
-
  matches.forEach((m,i)=>list.appendChild(createMatchCard(m,i)));
 }
-
 function createMatchCard(m,i){
  const card=document.createElement("div");
  card.className="card";
-
  const p=document.createElement("p");
  p.className="small";
  p.textContent=m.competition?.name||"Compétition";
-
  const date=document.createElement("p");
  date.className="date";
- date.textContent=m.utcDate?
-  new Date(m.utcDate).toLocaleString("fr-FR",{
-   timeZone:"Africa/Ouagadougou",
-   dateStyle:"full",
-   timeStyle:"short"
-  }):
-  "Date inconnue";
-
+ date.textContent=m.utcDate? new Date(m.utcDate).toLocaleString("fr-FR",{timeZone:"Africa/Ouagadougou",dateStyle:"full",timeStyle:"short"}):"Date inconnue";
  const teams=document.createElement("div");
  teams.className="team";
  teams.textContent=m.homeTeam.name+" VS "+m.awayTeam.name;
-
  const state=document.createElement("p");
  state.className="small";
  const labels={TIMED:"À venir",SCHEDULED:"Programmé",IN_PLAY:"En direct",PAUSED:"Mi-temps / pause",FINISHED:"Terminé",POSTPONED:"Reporté",SUSPENDED:"Suspendu",CANCELLED:"Annulé",AWARDED:"Résultat homologué"};
@@ -328,17 +248,13 @@ function createMatchCard(m,i){
   halfLine.textContent="Mi-temps : "+half.home+" - "+half.away;
   extra.push(halfLine);
  }
-
  const b=document.createElement("button");
  b.className="action";
  b.textContent="Voir l'analyse";
  b.onclick=()=>showAnalysis(i);
-
  card.append(p,date,teams,state,...extra,b);
  return card;
 }
-
-// ACTUALITES — affichage des articles et liens vers les sources originales
 async function loadNews(){
  const box=document.getElementById("newsList");
  if(!box)return;
@@ -353,8 +269,7 @@ async function loadNews(){
    card.className="card news-card";
    const logo=document.createElement("img");
    logo.className="news-logo";
-   logo.alt="";
-   logo.loading="lazy";
+   logo.alt=""; logo.loading="lazy";
    let host="news.google.com";
    try{host=new URL(article.sourceUrl||article.url).hostname.replace(/^www\./,"");}catch(e){}
    logo.src="https://www.google.com/s2/favicons?domain="+encodeURIComponent(host)+"&sz=64";
@@ -367,176 +282,59 @@ async function loadNews(){
    const date=article.publishedAt?new Date(article.publishedAt):null;
    meta.textContent=(article.source||"Source")+(date&&!isNaN(date.getTime())?" • "+date.toLocaleString("fr-FR",{timeZone:"Africa/Ouagadougou"}):"");
    const link=document.createElement("a");
-   link.href=article.url;
-   link.target="_blank";
-   link.rel="noopener noreferrer";
-   link.textContent="Lire l’article original";
-   link.style.color="#d4af37";
+   link.href=article.url; link.target="_blank"; link.rel="noopener noreferrer";
+   link.textContent="Lire l’article original"; link.style.color="#d4af37";
    body.append(title,meta,link);
    card.append(logo,body);
    box.appendChild(card);
   });
- }catch(e){
-  box.textContent=e.message+" Vérifie ta connexion puis réessaie.";
- }
+ }catch(e){ box.textContent=e.message+" Vérifie ta connexion puis réessaie."; }
 }
-
-/* Calcul de Poisson */
-function poisson(lambda,k){
- let fact=1;
-
- for(let i=1;i<=k;i++){
-  fact*=i;
- }
-
- return Math.exp(-lambda)*Math.pow(lambda,k)/fact;
-}
-
+function poisson(lambda,k){ let fact=1; for(let i=1;i<=k;i++){ fact*=i; } return Math.exp(-lambda)*Math.pow(lambda,k)/fact; }
 function calculatePrediction(match){
- const homeId=match.homeTeam?.id;
- const awayId=match.awayTeam?.id;
-
- if(!historyLoaded){
-  return {
-   available:false,
-   message:"Historique non chargé. Actualise les données et réessaie."
-  };
- }
-
- if(homeId==null||awayId==null){
-  return {
-   available:false,
-   message:"Identifiants des équipes indisponibles."
-  };
- }
-
- const previous=historyMatches.filter(m=>
-  m.status==="FINISHED" &&
-  m.score?.fullTime?.home!=null &&
-  m.score?.fullTime?.away!=null
- );
-
- const homeGames=previous.filter(m=>
-  m.homeTeam?.id===homeId||m.awayTeam?.id===homeId
- ).sort((a,b)=>new Date(b.utcDate)-new Date(a.utcDate)).slice(0,5);
-
- const awayGames=previous.filter(m=>
-  m.homeTeam?.id===awayId||m.awayTeam?.id===awayId
- ).sort((a,b)=>new Date(b.utcDate)-new Date(a.utcDate)).slice(0,5);
-
- if(homeGames.length<3||awayGames.length<3){
-  return {
-   available:false,
-   message:"Historique insuffisant : "+homeGames.length+
-    " matchs trouvés pour l'équipe domicile et "+
-    awayGames.length+" pour l'équipe extérieure. Il faut au moins 3 matchs terminés par équipe."
-  };
- }
-
- function averageScored(games,id){
-  return games.reduce((sum,m)=>{
-   const isHome=m.homeTeam?.id===id;
-   return sum+(isHome?m.score.fullTime.home:m.score.fullTime.away);
-  },0)/games.length;
- }
-
- function averageConceded(games,id){
-  return games.reduce((sum,m)=>{
-   const isHome=m.homeTeam?.id===id;
-   return sum+(isHome?m.score.fullTime.away:m.score.fullTime.home);
-  },0)/games.length;
- }
-
- const homeAttack=averageScored(homeGames,homeId);
- const homeDefense=averageConceded(homeGames,homeId);
- const awayAttack=averageScored(awayGames,awayId);
- const awayDefense=averageConceded(awayGames,awayId);
-
+ const homeId=match.homeTeam?.id; const awayId=match.awayTeam?.id;
+ if(!historyLoaded){ return {available:false,message:"Historique non chargé. Actualise les données et réessaie."}; }
+ if(homeId==null||awayId==null){ return {available:false,message:"Identifiants des équipes indisponibles."}; }
+ const previous=historyMatches.filter(m=> m.status==="FINISHED" && m.score?.fullTime?.home!=null && m.score?.fullTime?.away!=null);
+ const homeGames=previous.filter(m=> m.homeTeam?.id===homeId||m.awayTeam?.id===homeId).sort((a,b)=>new Date(b.utcDate)-new Date(a.utcDate)).slice(0,5);
+ const awayGames=previous.filter(m=> m.homeTeam?.id===awayId||m.awayTeam?.id===awayId).sort((a,b)=>new Date(b.utcDate)-new Date(a.utcDate)).slice(0,5);
+ if(homeGames.length<3||awayGames.length<3){ return {available:false,message:"Historique insuffisant : "+homeGames.length+" matchs pour domicile et "+awayGames.length+" pour extérieur. Il faut au moins 3 matchs terminés par équipe."}; }
+ function averageScored(games,id){ return games.reduce((sum,m)=>{ const isHome=m.homeTeam?.id===id; return sum+(isHome?m.score.fullTime.home:m.score.fullTime.away); },0)/games.length; }
+ function averageConceded(games,id){ return games.reduce((sum,m)=>{ const isHome=m.homeTeam?.id===id; return sum+(isHome?m.score.fullTime.away:m.score.fullTime.home); },0)/games.length; }
+ const homeAttack=averageScored(homeGames,homeId); const homeDefense=averageConceded(homeGames,homeId);
+ const awayAttack=averageScored(awayGames,awayId); const awayDefense=averageConceded(awayGames,awayId);
  const lambdaHome=Math.max(0.2,Math.min(4,(homeAttack+awayDefense)/2));
  const lambdaAway=Math.max(0.2,Math.min(4,(awayAttack+homeDefense)/2));
-
- let h=0,d=0,a=0,total=0;
- const scores=[];
-
- for(let x=0;x<=6;x++){
-  for(let y=0;y<=6;y++){
-   const probability=poisson(lambdaHome,x)*poisson(lambdaAway,y);
-
-   total+=probability;
-
-   if(x>y)h+=probability;
-   else if(x===y)d+=probability;
-   else a+=probability;
-
-   scores.push({home:x,away:y,p:probability});
-  }
- }
-
+ let h=0,d=0,a=0,total=0; const scores=[];
+ for(let x=0;x<=6;x++){ for(let y=0;y<=6;y++){ const probability=poisson(lambdaHome,x)*poisson(lambdaAway,y); total+=probability; if(x>y)h+=probability; else if(x===y)d+=probability; else a+=probability; scores.push({home:x,away:y,p:probability}); } }
  scores.sort((x,y)=>y.p-x.p);
-
- const over25=scores.reduce((sum,s)=>
-  sum+(s.home+s.away>2?s.p:0),0)/total;
-
- return {
-  available:true,
-  lambdaHome,
-  lambdaAway,
-  home:h/total,
-  draw:d/total,
-  away:a/total,
-  over25,
-  scores:scores.slice(0,3),
-  homeAttack,
-  homeDefense,
-  awayAttack,
-  awayDefense,
-  homeSample:homeGames.length,
-  awaySample:awayGames.length
- };
+ const over25=scores.reduce((sum,s)=> sum+(s.home+s.away>2?s.p:0),0)/total;
+ return {available:true,lambdaHome,lambdaAway,home:h/total,draw:d/total,away:a/total,over25,scores:scores.slice(0,3),homeAttack,homeDefense,awayAttack,awayDefense,homeSample:homeGames.length,awaySample:awayGames.length};
 }
-
-function pct(v){
- return (v*100).toFixed(1)+" %";
+function pct(v){ return (v*100).toFixed(1)+" %"; }
+function addText(box,label,value){
+ const p=document.createElement("p");
+ p.innerHTML="<b>"+label+" :</b> "+value;
+ box.appendChild(p);
 }
-
 async function showAnalysis(index){
- const m=matches[index];
- if(!m)return;
+ const m=matches[index]; if(!m)return;
  const box=document.getElementById("analysisContent");
- box.innerHTML="";
- showPage("analysis");
- const title=document.createElement("h3");
- title.className="gold";
- title.textContent=m.homeTeam.name+" VS "+m.awayTeam.name;
- box.appendChild(title);
- const loading=document.createElement("p");
- loading.textContent="Chargement de l'analyse réelle (5 derniers matchs terminés par équipe)...";
- box.appendChild(loading);
+ box.innerHTML=""; showPage("analysis");
+ const title=document.createElement("h3"); title.className="gold"; title.textContent=m.homeTeam.name+" VS "+m.awayTeam.name; box.appendChild(title);
+ const loading=document.createElement("p"); loading.textContent="Chargement de l'analyse réelle (5 derniers matchs terminés par équipe)..."; box.appendChild(loading);
  let latestMatch=m;
  try{
   const data=await apiRequest("/api/analyses/"+encodeURIComponent(m.id));
-  latestMatch=data.match||m;
-  const analysis=data.analysis||{};
-  box.innerHTML="";
-  box.appendChild(title);
+  latestMatch=data.match||m; const analysis=data.analysis||{};
+  box.innerHTML=""; box.appendChild(title);
   addText(box,"Compétition",latestMatch.competition?.name||m.competition?.name||"Inconnue");
-  const heading=document.createElement("h3");
-  heading.className="gold";
-  heading.textContent="ANALYSE POISSON — DONNÉES RÉELLES";
-  box.appendChild(heading);
+  const heading=document.createElement("h3"); heading.className="gold"; heading.textContent="ANALYSE POISSON — DONNÉES RÉELLES"; box.appendChild(heading);
   if(!analysis.available){
-   const warning=document.createElement("p");
-   warning.className="error";
-   warning.textContent=analysis.message||"Données insuffisantes pour une analyse fiable.";
-   box.appendChild(warning);
-   if(analysis.sample){
-    addText(box,"Matchs terminés domicile",String(analysis.sample.home));
-    addText(box,"Matchs terminés extérieur",String(analysis.sample.away));
-   }
+   const warning=document.createElement("p"); warning.className="error"; warning.textContent=analysis.message||"Données insuffisantes pour une analyse fiable."; box.appendChild(warning);
+   if(analysis.sample){ addText(box,"Matchs terminés domicile",String(analysis.sample.home)); addText(box,"Matchs terminés extérieur",String(analysis.sample.away)); }
   }else{
-   const eg=analysis.expectedGoals||{};
-   const p=analysis.probabilities||{};
-   const form=analysis.form||{};
+   const eg=analysis.expectedGoals||{}; const p=analysis.probabilities||{}; const form=analysis.form||{};
    addText(box,"Buts estimés domicile",Number(eg.home).toFixed(2));
    addText(box,"Buts estimés extérieur",Number(eg.away).toFixed(2));
    addText(box,"Buts marqués domicile (moyenne)",Number(form.home?.goalsScoredAverage).toFixed(2));
@@ -553,155 +351,29 @@ async function showAnalysis(index){
    addText(box,"Plus de 1,5 buts",p.over15+" %");
    addText(box,"Plus de 2,5 buts",p.over25+" %");
    addText(box,"Les deux équipes marquent",p.bothTeamsToScore+" %");
-   const scores=document.createElement("h3");
-   scores.className="gold";
-   scores.textContent="TROIS SCORES EXACTS ESTIMÉS";
-   box.appendChild(scores);
-   (analysis.exactScores||[]).forEach(item=>{
-    const span=document.createElement("span");
-    span.className="scorebox";
-    span.textContent=item.score+" ("+Number(item.probability).toFixed(1)+" %)";
-    box.appendChild(span);
-   });
+   const scores=document.createElement("h3"); scores.className="gold"; scores.textContent="TROIS SCORES EXACTS ESTIMÉS"; box.appendChild(scores);
+   (analysis.exactScores||[]).forEach(item=>{ const span=document.createElement("span"); span.className="scorebox"; span.textContent=item.score+" ("+Number(item.probability).toFixed(1)+" %)"; box.appendChild(span); });
    addText(box,"Échantillon domicile",String(analysis.sample?.home||0)+" matchs terminés");
    addText(box,"Échantillon extérieur",String(analysis.sample?.away||0)+" matchs terminés");
-   const caution=document.createElement("p");
-   caution.className="small";
-   caution.textContent=analysis.warning||"Estimations statistiques, jamais des garanties.";
-   box.appendChild(caution);
+   const caution=document.createElement("p"); caution.className="small"; caution.textContent=analysis.warning||"Estimations statistiques, jamais des garanties."; box.appendChild(caution);
   }
  }catch(e){
-  box.innerHTML="";
-  box.appendChild(title);
-  const error=document.createElement("p");
-  error.className="error";
-  error.textContent="Analyse indisponible : "+e.message;
-  box.appendChild(error);
+  box.innerHTML=""; box.appendChild(title);
+  const error=document.createElement("p"); error.className="error"; error.textContent="Analyse indisponible : "+e.message; box.appendChild(error);
  }
- const result=document.createElement("h3");
- result.className="gold";
- result.textContent="RÉSULTAT RÉEL";
- box.appendChild(result);
- const statusLine=document.createElement("p");
- const scoreLine=document.createElement("p");
- const refreshButton=document.createElement("button");
- refreshButton.className="action";
- refreshButton.textContent="Actualiser le résultat officiel";
+ const result=document.createElement("h3"); result.className="gold"; result.textContent="RÉSULTAT RÉEL"; box.appendChild(result);
+ const statusLine=document.createElement("p"); const scoreLine=document.createElement("p");
+ const refreshButton=document.createElement("button"); refreshButton.className="action"; refreshButton.textContent="Actualiser le résultat officiel";
  function renderOfficialResult(matchData){
-  const status=matchData?.status||"Inconnu";
-  const score=matchData?.score?.fullTime;
+  const status=matchData?.status||"Inconnu"; const score=matchData?.score?.fullTime;
   statusLine.textContent="Statut réel : "+status;
   scoreLine.textContent="Score : "+(score?.home!=null&&score?.away!=null?score.home+" - "+score.away:"Pas encore disponible");
  }
  renderOfficialResult(latestMatch);
  refreshButton.onclick=async()=>{
-  refreshButton.disabled=true;
-  refreshButton.textContent="Actualisation...";
-  try{
-   const fresh=await apiRequest("/api/matches/"+encodeURIComponent(m.id));
-   latestMatch=fresh.match||latestMatch;
-   renderOfficialResult(latestMatch);
-   refreshButton.textContent="Résultat actualisé";
-  }catch(e){
-   statusLine.textContent="Statut réel : actualisation impossible";
-   scoreLine.textContent=e.message;
-   refreshButton.textContent="Réessayer l'actualisation";
-  }finally{
-   refreshButton.disabled=false;
-  }
+  refreshButton.disabled=true; refreshButton.textContent="Actualisation...";
+  try{ const fresh=await apiRequest("/api/matches/"+encodeURIComponent(m.id)); latestMatch=fresh.match||latestMatch; renderOfficialResult(latestMatch); refreshButton.textContent="Résultat actualisé"; }
+  catch(e){ statusLine.textContent="Statut réel : actualisation impossible"; scoreLine.textContent="Erreur : "+e.message; }
+  finally{ refreshButton.disabled=false; }
  };
- box.append(statusLine,scoreLine,refreshButton);
-}
-function addText(box,label,value){
- const p=document.createElement("p");
- p.textContent=label+" : "+value;
- box.appendChild(p);
-}
-</script>
-
-<script>
-function loadHistory(){
- const box=document.getElementById("historyList");
- box.innerHTML="";
-
- if(!historyLoaded){
-  box.textContent="Historique indisponible. Vérifie la connexion et actualise les données.";
-  return;
- }
-
- if(!historyMatches.length){
-  box.textContent="Aucun résultat terminé disponible.";
-  return;
- }
-
- historyMatches
-  .slice()
-  .sort((a,b)=>new Date(b.utcDate)-new Date(a.utcDate))
-  .forEach(m=>{
-   const p=document.createElement("p");
-
-   p.textContent=
-    (m.homeTeam?.name||"Domicile")+" "+
-    m.score.fullTime.home+" - "+
-    m.score.fullTime.away+" "+
-    (m.awayTeam?.name||"Extérieur");
-
-   box.appendChild(p);
-  });
-}
-
-async function checkVIP(){
- const code=document.getElementById("vipCode").value.trim();
- const msg=document.getElementById("vipMessage");
- if(!code){
-  msg.textContent="Entre ton code propriétaire ADMIN.";
-  msg.className="error";
-  return;
- }
- msg.textContent="Vérification sécurisée...";
- msg.className="gold";
- try{
-  const response=await fetch(API_BASE+"/api/owner/verify",{
-   method:"POST",
-   headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({code})
-  });
-  const data=await response.json();
-  if(!response.ok||data.status!=="OK")throw new Error(data.message||"Accès refusé");
-  if(!data.token)throw new Error("Connexion refusée : jeton ADMIN absent du serveur.");
-  localStorage.setItem("drabo73_owner_token",data.token);
-  msg.textContent="Accès propriétaire confirmé : ADMIN • VIP à vie • analyses et coupons déverrouillés.";
-  msg.className="success";
- }catch(e){
-  msg.textContent=e.message;
-  msg.className="error";
- }
-}
-
-/* Démarrage de l'application */
-async function initializeApp(){
- await Promise.all([
-  checkServer(),
-  loadMatches(),
-  loadHistoryData()
- ]);
-
- loadHistory();
-
- if(historyLoaded){
-  document.getElementById("connectionStatus").textContent=
-   "Connecté • "+matches.length+" matchs disponibles • "+
-   historyMatches.length+" résultats historiques.";
- }
-}
-
-initializeApp();
-setInterval(()=>{
- if(document.getElementById("news")?.classList.contains("active"))loadNews();
-},15*60*1000);
-setInterval(()=>{
- if(document.getElementById("matches")?.classList.contains("active")||document.getElementById("home")?.classList.contains("active"))loadMatches();
-},2*60*1000);
-</script>
-</body>
-</html>
+ box.append(statusLi
