@@ -1,0 +1,104 @@
+name: Build DRABO73 APK (Android 12+)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Android ZIP if uploaded directly on mobile
+        run: |
+          if [ ! -f app/build.gradle.kts ]; then
+            ZIP_FILE=$(ls -1t DRABO73-ANDROID-V4.0.0*.zip *.zip 2>/dev/null | head -n 1 || true)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERREUR: Aucun projet Android ni archive ZIP trouvé."
+              exit 1
+            fi
+            echo "Extraction automatique de $ZIP_FILE..."
+            python3 -m zipfile -e "$ZIP_FILE" .
+          fi
+
+      - name: Verify project package, MatchAnalysis and resources
+        run: |
+          grep -q 'applicationId = "com.drabo73.vip.pronos"' app/build.gradle.kts
+          grep -q 'versionCode = 10' app/build.gradle.kts
+          grep -q 'versionName = "4.0.0"' app/build.gradle.kts
+          grep -q 'https://drabo73-we6c.onrender.com' app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt
+          grep -q 'MatchAnalysisCalculator' app/src/main/java/com/drabo73/vip/pronos/data/model/MatchAnalysis.kt
+          grep -q 'var autoMatchAnalysis: MatchAnalysis? = null' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
+          grep -q 'signature_motto' app/src/main/res/values/strings.xml
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.4
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.4'
+
+      - name: Decode Release Keystore (if configured in GitHub Secrets)
+        id: signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > app/release-keystore.jks
+            echo "has_release_key=true" >> "$GITHUB_OUTPUT"
+            echo "Signature Release activée."
+          else
+            echo "has_release_key=false" >> "$GITHUB_OUTPUT"
+            echo "Aucun secret de signature Release détecté : compilation d'un APK Debug installable."
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.signing.outputs.has_release_key == 'true'
+        env:
+          DRABO_KEYSTORE_PATH: release-keystore.jks
+          DRABO_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          DRABO_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          DRABO_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Build Installable Debug APK
+        if: steps.signing.outputs.has_release_key != 'true'
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f app/release-keystore.jks
+
+      - name: Verify compiled APK integrity, package & SHA-256
+        run: |
+          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          test -f "$APK_PATH"
+          ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH"
+          python3 -m zipfile -t "$APK_PATH"
+          python3 -c "import zipfile; z=zipfile.ZipFile('$APK_PATH'); names=set(z.namelist()); assert 'AndroidManifest.xml' in names and 'classes.dex' in names and 'resources.arsc' in names"
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$AAPT" ]; then
+            "$AAPT" dump badging "$APK_PATH" | grep -E "package:|sdkVersion:|targetSdkVersion:" || true
+          fi
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.signing.outputs.has_release_key == 'true' && 'DRABO73-VIP-PRONOS-v4.0.0-release-signed-apk' || 'DRABO73-VIP-PRONOS-v4.0.0-debug-apk' }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error

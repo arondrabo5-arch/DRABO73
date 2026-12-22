@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: drabo73-we6c
+    runtime: node
+    plan: free
+    branch: main
+    autoDeploy: true
+    buildCommand: npm install && npm run build
+    startCommand: npx tsx server.ts
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: DATA_DIR
+        value: ./data
+      - key: OWNER_EMAIL
+        sync: false
+      - key: OWNER_WALLET_PHONE
+        sync: false
+      - key: OWNER_ACCESS_CODE
+        sync: false
+      - key: OWNER_TOKEN_SECRET
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: FOOTBALL_DATA_API_KEY
+        sync: false
+      - key: API_FOOTBALL_KEY
+        sync: false
+      - key: API_FOOTBALL_BASE_URL
+        value: https://v3.football.api-sports.io
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false

@@ -1,1085 +1,2471 @@
-
-import express, { Request, Response, NextFunction } from "express";
-import crypto from "crypto";
-import dotenv from "dotenv";
-import cors from "cors";
+import express from 'express';
+import cors from 'cors';
+import cookieParser from 'cookie-parser';
+import crypto from 'crypto';
+import dns from 'dns';
+import fs from 'fs';
+import path from 'path';
+import dotenv from 'dotenv';
+import { fileURLToPath } from 'url';
+import * as footballService from './services/footballService.ts';
+import {
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  deleteSessionToken,
+  getLastOAuthCallbackError,
+  getRedirectUri,
+  getSession,
+  isAllowedRequestOrigin,
+  recordOAuthCallbackError,
+  renderOAuthCallbackHtml,
+  sanitizeOAuthEnvValue,
+  saveSessionToken,
+} from './server/oauthHelpers.ts';
+import {
+  ALLOWED_SYNC_REPOS,
+  DEFAULT_GITHUB_ANDROID_REPO,
+  DEFAULT_GITHUB_BRANCH,
+  DEFAULT_GITHUB_OWNER,
+  DEFAULT_GITHUB_REPO,
+  fetchGitHubAuthDiagnostics,
+  fetchGitHubRepo,
+  fetchGitHubUser,
+  syncProjectToGitHub,
+} from './server/githubSync.ts';
 
 dotenv.config();
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
-
-const API_BASE = "https://api.football-data.org/v4";
-const TIMEZONE = "Africa/Ouagadougou";
-
-const FOOTBALL_TOKEN = (
-  process.env.FOOTBALL_DATA_API_KEY ||
-  process.env.FOOTBALL_TOKEN ||
-  ""
-).trim();
-
-const OWNER_ACCESS_CODE = (
-  process.env.OWNER_ACCESS_CODE ||
-  process.env.ADMIN_SECRET_KEY ||
-  ""
-).trim();
-
-const OWNER_TOKEN_SECRET = (
-  process.env.OWNER_TOKEN_SECRET ||
-  process.env.ADMIN_TOKEN_SECRET ||
-  ""
-).trim();
-
-const OWNER_EMAIL = (process.env.OWNER_EMAIL || "")
+// CRITICAL: Nginx terminates TLS upstream and forwards X-Forwarded-Proto: https.
+app.set('trust proxy', 1);
+const PORT = process.env.PORT || 3000;
+const RAW_OWNER_EMAIL_ENV = String(process.env.OWNER_EMAIL || '')
+  .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+  .replace(/^["'`]+|["'`]+$/g, '')
   .trim()
   .toLowerCase();
+const OWNER_EMAIL = RAW_OWNER_EMAIL_ENV || 'draboaron56@gmail.com';
+const OWNER_EMAIL_VALID = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(OWNER_EMAIL);
+const OWNER_NAME = 'DRABO ARON';
+const OWNER_ALIAS = 'ARON73';
+const OWNER_WALLET_PHONE = String(process.env.OWNER_WALLET_PHONE || '22667194768')
+  .replace(/[^0-9]/g, '') || '22667194768';
 
-type AnyObject = Record<string, any>;
+function normalizeIdentityText(value?: string | null): string {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
 
-// Masque les scores incoherents renvoyes pour les matchs pas encore commences.
-function sanitizeScheduledMatch(match: AnyObject): AnyObject {
-  if (match.status !== "TIMED" && match.status !== "SCHEDULED") return match;
-  return {
-    ...match,
-    score: {
-      ...(match.score || {}),
-      winner: null,
-      fullTime: { home: null, away: null },
-      halfTime: { home: null, away: null }
+function compactIdentityText(value?: string | null): string {
+  return normalizeIdentityText(value).replace(/[^a-z0-9]/g, '');
+}
+
+const OWNER_IDENTIFIERS = new Set([
+  OWNER_EMAIL,
+  'drabo aron',
+  'aron drabo',
+  'aron73',
+  'aron 73',
+  'drabo73',
+  'drabo 73',
+  'drabo aron / aron73',
+  OWNER_WALLET_PHONE,
+  '22667194768',
+  '67194768',
+]);
+
+const RESERVED_OWNER_TOKENS = [
+  compactIdentityText(OWNER_EMAIL),
+  OWNER_WALLET_PHONE,
+  '22667194768',
+  '67194768',
+  'draboaron56gmailcom',
+  'draboaron56',
+  'draboaron',
+  'arondrabo',
+  'aron73',
+  'drabo73',
+];
+
+function isOwnerIdentity(value?: string | null): boolean {
+  if (!value) return false;
+  const normalized = normalizeIdentityText(value);
+  if (OWNER_IDENTIFIERS.has(normalized)) return true;
+  const compact = compactIdentityText(value);
+  return (
+    compact === 'draboaron' ||
+    compact === 'arondrabo' ||
+    compact === 'aron73' ||
+    compact === 'drabo73' ||
+    compact === compactIdentityText(OWNER_WALLET_PHONE) ||
+    compact === '22667194768' ||
+    compact === '67194768' ||
+    compact === 'draboaronaron73' ||
+    compact === compactIdentityText(OWNER_EMAIL)
+  );
+}
+
+function containsReservedOwnerIdentity(value?: string | null): boolean {
+  if (!value) return false;
+  if (isOwnerIdentity(value)) return true;
+  const compact = compactIdentityText(value);
+  return RESERVED_OWNER_TOKENS.some((tok) => tok.length >= 6 && compact.includes(tok));
+}
+
+const OWNER_ACCESS_ENV_KEYS = [
+  'OWNER_ACCESS_CODE',
+  'OWNER_PASSCODE',
+  'OWNER_CODE',
+  'OWNER_SECRET',
+  'OWNER_PASSWORD',
+  'ADMIN_ACCESS_CODE',
+  'ADMIN_PASSCODE',
+  'ADMIN_CODE',
+  'ADMIN_SECRET_KEY',
+  'ADMIN_SECRET',
+  'ADMIN_PASSWORD',
+  'DRABO_OWNER_CODE',
+] as const;
+
+const INVALID_OWNER_SECRET_PLACEHOLDERS = new Set([
+  'CHANGEME',
+  'REPLACE_ME',
+  'OWNER_ACCESS_CODE',
+  'VOTRE_CODE_SECRET',
+  '<votre_code_secret_proprietaire>',
+  '<VOTRE_CODE_SECRET_PROPRIETAIRE>',
+  'NULL',
+  'UNDEFINED',
+  'NONE',
+]);
+
+function sanitizeOwnerSecretValue(rawVal?: string | null): string {
+  if (!rawVal) return '';
+  let cleaned = String(rawVal)
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+    .trim();
+  while (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+    (cleaned.startsWith('`') && cleaned.endsWith('`'))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (
+    !cleaned ||
+    INVALID_OWNER_SECRET_PLACEHOLDERS.has(cleaned) ||
+    INVALID_OWNER_SECRET_PLACEHOLDERS.has(cleaned.toUpperCase())
+  ) {
+    return '';
+  }
+  return cleaned;
+}
+
+function getConfiguredOwnerPasscodeMeta(): { passcode: string; envVarUsed: string | null } {
+  for (const keyName of OWNER_ACCESS_ENV_KEYS) {
+    const cleaned = sanitizeOwnerSecretValue(process.env[keyName]);
+    if (cleaned) {
+      return { passcode: cleaned, envVarUsed: keyName };
     }
+  }
+  return { passcode: '', envVarUsed: null };
+}
+
+function getConfiguredOwnerPasscode(): string {
+  return getConfiguredOwnerPasscodeMeta().passcode;
+}
+
+// Clé de signature HMAC en mémoire / dérivée des secrets serveur Render (aucun stockage /tmp)
+const envSigningSecret = sanitizeOwnerSecretValue(
+  process.env.SESSION_SECRET ||
+  process.env.OWNER_SESSION_SECRET ||
+  process.env.OWNER_TOKEN_SECRET ||
+  process.env.ADMIN_TOKEN_SECRET ||
+  process.env.JWT_SECRET
+);
+const initialOwnerPasscode = getConfiguredOwnerPasscode();
+const SESSION_SIGNING_KEY: Buffer = envSigningSecret
+  ? crypto.createHash('sha256').update(String(envSigningSecret)).digest()
+  : initialOwnerPasscode
+  ? crypto.createHmac('sha256', 'DRABO73_OWNER_SESSION_KEY_V4').update(initialOwnerPasscode).digest()
+  : crypto.randomBytes(32);
+
+function safeEqual(a?: string | Buffer | null, b?: string | Buffer | null): boolean {
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  const bufA = Buffer.isBuffer(a) ? a : Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8');
+  const digestA = crypto.createHash('sha256').update(bufA).digest();
+  const digestB = crypto.createHash('sha256').update(bufB).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function ownerConfigured(): boolean {
+  const envPasscodeMeta = getConfiguredOwnerPasscodeMeta();
+  const ownerPasscodeConfigured = Boolean(envPasscodeMeta.passcode);
+  const ownerWalletValid = Boolean(OWNER_WALLET_PHONE && OWNER_WALLET_PHONE.length >= 8);
+  const hasSigningKey = Boolean(SESSION_SIGNING_KEY && SESSION_SIGNING_KEY.length >= 32);
+  return ownerPasscodeConfigured && OWNER_EMAIL_VALID && ownerWalletValid && hasSigningKey;
+}
+
+function getOwnerAuthMeta() {
+  const envPasscodeMeta = getConfiguredOwnerPasscodeMeta();
+  const envConfigured = Boolean(envPasscodeMeta.passcode);
+  return {
+    ownerConfigured: ownerConfigured(),
+    ownerPasscodeConfigured: envConfigured,
+    ownerPasscodeEnvVarUsed: envPasscodeMeta.envVarUsed,
+    ownerSetupRequired: !envConfigured,
+    ownerEmailConfiguredViaEnv: Boolean(RAW_OWNER_EMAIL_ENV),
+    ownerWalletConfiguredViaEnv: Boolean(process.env.OWNER_WALLET_PHONE),
+    ownerSessionSecretConfiguredViaEnv: Boolean(envSigningSecret),
+    ownerTokenSecretConfiguredViaEnv: Boolean(sanitizeOwnerSecretValue(process.env.OWNER_TOKEN_SECRET)),
+    ownerEnvVars: {
+      OWNER_ACCESS_CODE: envConfigured,
+      OWNER_EMAIL: Boolean(RAW_OWNER_EMAIL_ENV),
+      OWNER_WALLET_PHONE: Boolean(process.env.OWNER_WALLET_PHONE),
+      OWNER_TOKEN_SECRET: Boolean(sanitizeOwnerSecretValue(process.env.OWNER_TOKEN_SECRET)),
+      SESSION_SECRET: Boolean(envSigningSecret),
+    },
+    ownerAuthMode: envConfigured ? 'ENV_PASSCODE' : 'UNCONFIGURED',
   };
 }
 
-app.use(cors());
-app.use(express.json({ limit: "1mb" }));
-
-// DATE OFFICIELLE BURKINA FASO
-function localDate(date = new Date()): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: TIMEZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(date);
-}
-
-// AJOUT DE JOURS
-function addDays(date: string, days: number): string {
-  const d = new Date(`${date}T12:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
-// VALIDATION ID
-function validId(value: string): boolean {
-  return /^\d+$/.test(value);
-}
-
-// COMPARAISON SECURISEE
-function safeEqual(a: string, b: string): boolean {
-  const aa = Buffer.from(a);
-  const bb = Buffer.from(b);
-
-  return (
-    aa.length === bb.length &&
-    crypto.timingSafeEqual(aa, bb)
-  );
-}
-
-// CONFIGURATION ADMIN
-function ownerConfigured(): boolean {
-  return Boolean(OWNER_ACCESS_CODE && OWNER_TOKEN_SECRET);
-}
-
-// GESTION ERREURS
-function handleError(res: Response, error: unknown): void {
-  const message =
-    error instanceof Error
-      ? error.message
-      : "Erreur serveur inconnue";
-
-  console.error("[DRABO73]", message);
-
-  const upstream429 = /football-data\\.org HTTP 429/i.test(message);
-  const retryMatch = message.match(/retry(?:-after)?[^0-9]*(\\d+)/i);
-  const retrySeconds = retryMatch ? Number(retryMatch[1]) : 60;
-  res.status(upstream429 ? 429 : 502).json({
-    status: "ERROR",
-    message: upstream429
-      ? `Limite football-data.org atteinte. Réessayez dans environ ${retrySeconds} secondes. Les données officielles déjà en cache restent utilisables.`
-      : message,
-    retryAfterSeconds: upstream429 ? retrySeconds : undefined
-  });
-}
-
-// CREATION TOKEN ADMIN
-function createOwnerToken(payload: AnyObject): string {
-  const header = Buffer.from(
-    JSON.stringify({
-      alg: "HS256",
-      typ: "JWT"
-    })
-  ).toString("base64url");
-
-  const body = Buffer.from(
-    JSON.stringify({
-      ...payload,
-      exp: Math.floor(Date.now() / 1000) +
-        30 * 24 * 60 * 60
-    })
-  ).toString("base64url");
-
-  const signature = crypto
-    .createHmac("sha256", OWNER_TOKEN_SECRET)
-    .update(`${header}.${body}`)
-    .digest("base64url");
-
-  return `${header}.${body}.${signature}`;
-}
-
-// VERIFICATION TOKEN ADMIN
-function verifyOwnerToken(token: string): boolean {
-  if (!ownerConfigured()) return false;
-
-  const parts = token.split(".");
-
-  // Compatibilite avec les anciens jetons emis par server.js (payload.signature).
-  // Le secret reste exclusivement cote serveur et la signature est verifiee avant lecture.
-  if (parts.length === 2) {
-    const [legacyBody, legacySignature] = parts;
-    const expectedLegacySignature = crypto
-      .createHmac("sha256", OWNER_TOKEN_SECRET)
-      .update(legacyBody)
-      .digest("hex");
-
-    if (!safeEqual(legacySignature, expectedLegacySignature)) return false;
-
-    try {
-      const legacyPayload = JSON.parse(
-        Buffer.from(legacyBody, "base64url").toString("utf8")
-      );
-
-      return (
-        legacyPayload.role === "owner" &&
-        legacyPayload.vip === true &&
-        legacyPayload.vipLifetime === true &&
-        Number(legacyPayload.exp) > Math.floor(Date.now() / 1000)
-      );
-    } catch {
-      return false;
-    }
+function verifyOwnerPasscode(passcodeRaw?: string | null): {
+  ok: boolean;
+  httpStatus?: number;
+  errorCode?: string;
+  message?: string;
+} {
+  const envPasscode = getConfiguredOwnerPasscode();
+  if (!envPasscode || !OWNER_EMAIL_VALID) {
+    return {
+      ok: false,
+      httpStatus: 503,
+      errorCode: 'OWNER_NOT_CONFIGURED',
+      message: 'Accès ADMIN refusé : configurez OWNER_ACCESS_CODE et OWNER_EMAIL dans les variables d\'environnement Render.'
+    };
   }
 
-  if (parts.length !== 3) return false;
+  const rawText = String(passcodeRaw || '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+  if (!rawText) {
+    return {
+      ok: false,
+      httpStatus: 401,
+      errorCode: 'OWNER_PASSCODE_REQUIRED',
+      message: 'Code secret Propriétaire requis pour authentifier DRABO ARON / ARON73.'
+    };
+  }
 
-  const [header, body, signature] = parts;
-  const expected = crypto
-    .createHmac("sha256", OWNER_TOKEN_SECRET)
-    .update(`${header}.${body}`)
-    .digest("base64url");
+  const sanitizedCandidate = sanitizeOwnerSecretValue(rawText);
+  if (!safeEqual(rawText, envPasscode) && (!sanitizedCandidate || !safeEqual(sanitizedCandidate, envPasscode))) {
+    return {
+      ok: false,
+      httpStatus: 401,
+      errorCode: 'INVALID_OWNER_PASSCODE',
+      message: 'Code secret Propriétaire invalide.'
+    };
+  }
 
-  if (!safeEqual(signature, expected)) return false;
+  return { ok: true };
+}
+
+function createOwnerToken(): string {
+  const payload = {
+    sub: OWNER_EMAIL,
+    alias: OWNER_ALIAS,
+    role: 'ADMIN',
+    vipPlan: 'ADMIN_LIFETIME',
+    vipLifetime: true,
+    iat: Date.now(),
+    exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function extractOwnerTokenFromRequest(req: express.Request): string {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  for (const hName of ['x-owner-token', 'x-admin-token', 'x-auth-token'] as const) {
+    const val = String(req.headers[hName] || '').trim();
+    if (val) return val;
+  }
+  return '';
+}
+
+function verifyOwnerBearerToken(req: express.Request): { sub: string; alias: string; role: string; vipLifetime: boolean } | null {
+  if (!ownerConfigured()) return null;
+  const token = extractOwnerTokenFromRequest(req);
+  if (!token || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSigB64 = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payloadB64).digest('base64url');
+  if (!safeEqual(sigB64, expectedSigB64)) {
+    return null;
+  }
 
   try {
-    const payload = JSON.parse(
-      Buffer.from(body, "base64url").toString("utf8")
-    );
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (
+      !parsed ||
+      !safeEqual(String(parsed.sub || ''), OWNER_EMAIL) ||
+      parsed.alias !== OWNER_ALIAS ||
+      parsed.role !== 'ADMIN' ||
+      parsed.vipLifetime !== true ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
-    return (
-      payload.role === "owner" &&
-      Number(payload.exp) > Math.floor(Date.now() / 1000)
-    );
+function requireOwner(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!ownerConfigured()) {
+    return res.status(503).json({
+      status: 'ERROR',
+      success: false,
+      isOwner: false,
+      isVip: false,
+      role: 'USER',
+      vipLifetime: false,
+      error: 'OWNER_NOT_CONFIGURED',
+      ...getOwnerAuthMeta(),
+      message: 'Accès ADMIN refusé : aucun code secret OWNER_ACCESS_CODE configuré sur le serveur.'
+    });
+  }
+  const session = verifyOwnerBearerToken(req);
+  if (!session) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      isOwner: false,
+      isVip: false,
+      role: 'USER',
+      vipLifetime: false,
+      ...getOwnerAuthMeta(),
+      message: 'Accès ADMIN refusé : authentification Propriétaire DRABO ARON / ARON73 (jeton Bearer) requise.'
+    });
+  }
+  (req as any).ownerSession = session;
+  return next();
+}
+
+function buildOwnerLifetimePayload(ownerToken?: string) {
+  return {
+    status: 'OK',
+    success: true,
+    verified: true,
+    owner: true,
+    isOwner: true,
+    vip: true,
+    isVip: true,
+    role: 'ADMIN',
+    adminRole: 'OWNER_ADMIN',
+    badgeLabel: 'ADMIN',
+    vipLabel: 'VIP ILLIMITÉ',
+    vipStatus: 'ACTIVE_LIFETIME_ADMIN',
+    vipUnlimited: true,
+    lifetime: true,
+    vipLifetime: true,
+    vipPlan: 'ADMIN_LIFETIME',
+    freeForOwner: true,
+    paymentBypassed: true,
+    requiresPayment: false,
+    paymentRequired: false,
+    codeRequired: false,
+    dailyAnalysisLimit: null,
+    unlimitedAnalyses: true,
+    unlimitedVipAnalyses: true,
+    unlimitedCoupons: true,
+    fullAnalysisHistory: true,
+    allCompetitionsUnlocked: true,
+    adsDisabled: true,
+    noAds: true,
+    couponsUnlocked: true,
+    analysesUnlocked: true,
+    ownerPrivileges: {
+      allMatchesAnalyses: true,
+      poissonStatistics: true,
+      last5FinishedAnalysis: true,
+      probabilities1N2: true,
+      doubleChance1X_X2_12: true,
+      exactScores3: true,
+      over15AndOver25: true,
+      bothTeamsToScore: true,
+      firstHalfOfficialOnly: true,
+      unlimitedVipAnalyses: true,
+      unlimitedCoupons: {
+        securite: true,
+        duo: true,
+        trio: true,
+      },
+      fullAnalysisHistory: true,
+      allFootballDataV4Competitions: true,
+    },
+    vipActiveUntil: null,
+    ownerName: OWNER_NAME,
+    ownerAlias: OWNER_ALIAS,
+    ownerEmail: OWNER_EMAIL,
+    ownerWalletPhone: OWNER_WALLET_PHONE,
+    autoPaymentEnabled: false,
+    autoPaymentTriggered: false,
+    ...(ownerToken ? { ownerToken, token: ownerToken } : {}),
+    message: 'Compte Propriétaire DRABO ARON / ARON73 authentifié : ADMIN & VIP ILLIMITÉ ACTIF À VIE — Analyses Poisson, 1N2, 1X/X2/12, 3 scores exacts, Over 1.5/2.5, BTTS, 1ère MT officielle, Coupons Sécurité/Duo/Trio et toutes compétitions API V4 100% gratuits et sans limite quotidienne (zéro publicité, zéro paiement). LA CONFIANCE RESTE.'
+  };
+}
+
+const publicCorsOptions: cors.CorsOptions = {
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Accept', 'Authorization', 'X-Auth-Token', 'Cache-Control', 'Pragma', 'X-Requested-With'],
+  exposedHeaders: ['Retry-After'],
+  maxAge: 86400
+};
+
+const ALLOWED_AUTH_ORIGINS = new Set([
+  'https://drabo73-we6c.onrender.com',
+]);
+
+function isAllowedAuthOrigin(origin?: string): boolean {
+  if (!origin) return true;
+  if (ALLOWED_AUTH_ORIGINS.has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === 'https:' && (u.hostname.endsWith('.run.app') || u.hostname.endsWith('.onrender.com'))) {
+      return true;
+    }
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) {
+      return true;
+    }
   } catch {
     return false;
   }
+  return false;
 }
 
-// VERIFICATION ADMIN
-function isOwner(req: Request): boolean {
-  const authorization = req.headers.authorization || "";
+const authCorsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    if (isAllowedAuthOrigin(origin)) {
+      callback(null, true);
+    } else {
+      callback(null, false);
+    }
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Auth-Token', 'X-Owner-Token', 'X-Admin-Token', 'X-VIP-Code', 'Accept'],
+  exposedHeaders: ['Retry-After'],
+  credentials: true,
+  maxAge: 86400
+};
 
-  if (!authorization.startsWith("Bearer ")) {
-    return false;
+const authCorsMiddleware = cors(authCorsOptions);
+const publicCorsMiddleware = cors(publicCorsOptions);
+
+app.use((req, res, next) => {
+  if (
+    req.path.startsWith('/api/owner') ||
+    req.path.startsWith('/api/vip') ||
+    req.path.startsWith('/api/auth') ||
+    req.path.startsWith('/api/github')
+  ) {
+    return authCorsMiddleware(req, res, next);
   }
+  return publicCorsMiddleware(req, res, next);
+});
 
-  return verifyOwnerToken(
-    authorization.slice(7).trim()
-  );
-}
+app.use(express.json());
+app.use(cookieParser());
 
-// PROTECTION ADMIN
-function requireOwner(
-  req: Request,
-  res: Response,
-  next: NextFunction
-): void {
-  if (!isOwner(req)) {
-    res.status(401).json({
-      status: "ERROR",
-      message: "Accès ADMIN refusé"
-    });
-    return;
-  }
-
+// Garantir JSON + Cache-Control: no-store sur TOUTES les routes /api/* (anti-cache proxy & anti-HTML)
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
   next();
+});
+
+interface SubscriptionRequest {
+  id: string;
+  name: string;
+  phone: string;
+  plan: '7_DAYS' | '30_DAYS' | '90_DAYS';
+  priceFCFA: number;
+  paymentMethod: 'ORANGE_MONEY' | 'MOOV_MONEY';
+  transactionRef: string;
+  status: 'PENDING_VALIDATION' | 'APPROVED' | 'REJECTED';
+  createdAt: string;
+  reviewedAt?: string;
+  adminNote?: string;
+  issuedVipCode?: string;
 }
 
-// ACCUEIL WEB : afficher l'interface de l'application.
-app.get("/", (_req, res) => {
-  res.sendFile("index.html", {
-    root: `${process.cwd()}/public`,
-    headers: { "Cache-Control": "no-cache" }
-  });
-});
-
-// HEALTH
-app.get("/health", (_req, res) => {
-  res.json({ status: "OK" });
-});
-
-app.get("/api/health", (_req, res) => {
-  res.json({
-    status: "OK",
-    backendEntry: "server.ts",
-    inclusiveDates: true,
-    timestamp: new Date().toISOString()
-  });
-});
-
-// STATUT
-app.get("/api/status", (_req, res) => {
-  res.json({
-    status: "OK",
-    app: "DRABO73 VIP PRONOS",
-    version: "4.0.0",
-    backendEntry: "server.ts",
-    inclusiveDates: true,
-    timezone: TIMEZONE,
-    date: localDate(),
-    footballTokenConfigured: Boolean(FOOTBALL_TOKEN),
-    ownerConfigured: ownerConfigured()
-  });
-});
-
-// CACHE EN MEMOIRE POUR LIMITER LES APPELS ET EVITER HTTP 429
-const footballCache = new Map<string, { data: AnyObject; expiresAt: number }>();
-const footballInFlight = new Map<string, Promise<AnyObject>>();
-
-function footballCacheTtl(path: string): number {
-  const parts = path.split("/");
-  if (parts.length === 4 && parts[1] === "teams" && /^\d+$/.test(parts[2]) && parts[3] === "matches") return 6 * 60 * 60 * 1000;
-  if (path === "/competitions") return 6 * 60 * 60 * 1000;
-  if (path.startsWith("/matches/")) return 60 * 1000;
-  if (path === "/matches") return 60 * 1000;
-  return 30 * 1000;
+interface VipUserRecord {
+  id: string;
+  name: string;
+  phone: string;
+  plan: '7_DAYS' | '30_DAYS' | '90_DAYS' | 'CUSTOM';
+  durationDays: number;
+  code: string;
+  status: 'ACTIVE' | 'SUSPENDED';
+  source: 'ADMIN_MANUAL' | 'ORANGE_MONEY' | 'MOOV_MONEY';
+  subscriptionId?: string;
+  note?: string;
+  createdAt: string;
+  expiresAt: string;
+  updatedAt?: string;
 }
 
-// LIMITEUR GLOBAL : une seule requête externe à la fois, au maximum 9 par minute.
-let footballQueue: Promise<void> = Promise.resolve();
-let nextFootballRequestAt = 0;
-let footballBlockedUntil = 0;
-
-async function waitForFootballSlot(): Promise<void> {
-  let release!: () => void;
-  const previous = footballQueue;
-  footballQueue = new Promise<void>(resolve => { release = resolve; });
-  await previous;
-  try {
-    const allowedAt = Math.max(nextFootballRequestAt, footballBlockedUntil);
-    const delay = Math.max(0, allowedAt - Date.now());
-    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
-    nextFootballRequestAt = Date.now() + 6500;
-  } finally {
-    release();
-  }
+interface PublishedCouponPick {
+  matchName: string;
+  competition?: string;
+  pick: string;
+  odds?: string;
 }
 
-// REQUETE FOOTBALL-DATA.ORG AVEC CACHE ET REUTILISATION DES REQUETES SIMULTANEES
-async function footballRequest(
-  path: string,
-  query: Record<string, string> = {}
-): Promise<AnyObject> {
-  if (!FOOTBALL_TOKEN) {
-    throw new Error("Clé football-data.org absente dans les variables Render");
-  }
-
-  const url = new URL(`${API_BASE}${path}`);
-  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
-  const cacheKey = url.toString();
-  const now = Date.now();
-  const cached = footballCache.get(cacheKey);
-
-  if (cached && cached.expiresAt > now) return cached.data;
-  const pending = footballInFlight.get(cacheKey);
-  if (pending) return pending;
-
-  const request = (async (): Promise<AnyObject> => {
-    await waitForFootballSlot();
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
-    try {
-      const response = await fetch(url, {
-        headers: { "X-Auth-Token": FOOTBALL_TOKEN },
-        signal: controller.signal
-      });
-      const text = await response.text();
-      let data: AnyObject;
-      try { data = text ? JSON.parse(text) : {}; }
-      catch { data = { message: text }; }
-
-      if (!response.ok) {
-        if (response.status === 429) {
-          const retryAfter = Number(response.headers.get("retry-after") || 60);
-          footballBlockedUntil = Date.now() + Math.max(1, retryAfter) * 1000;
-          // Le cache périmé n'est utilisé qu'en secours pendant une limitation explicite.
-          if (cached) {
-            console.warn("[DRABO73] HTTP 429 : réutilisation du dernier résultat officiel en cache.");
-            return cached.data;
-          }
-          throw new Error(`football-data.org HTTP 429: limite atteinte. Réessayez dans ${Math.max(1, retryAfter)} secondes.`);
-        }
-        throw new Error(`football-data.org HTTP ${response.status}: ${data.message || response.statusText}`);
-      }
-
-      footballCache.set(cacheKey, { data, expiresAt: Date.now() + footballCacheTtl(path) });
-      return data;
-    } finally {
-      clearTimeout(timeout);
-      footballInFlight.delete(cacheKey);
-    }
-  })();
-
-  footballInFlight.set(cacheKey, request);
-  return request;
+interface PublishedVipCoupon {
+  id: string;
+  title: string;
+  category: 'SECURITE' | 'DUO' | 'TRIO' | 'VIP_GOLD';
+  picks: PublishedCouponPick[];
+  totalOdds?: string;
+  note?: string;
+  dateKey: string;
+  publishedBy: string;
+  createdAt: string;
 }
 
-// DIAGNOSTIC FOOTBALL
-app.get("/api/football-diagnostic", async (_req, res) => {
-  try {
-    const data = await footballRequest("/competitions");
-
-    res.json({
-      status: "OK",
-      source: "football-data.org API V4",
-      tokenConfigured: true,
-      competitionsReturned:
-        Array.isArray(data.competitions)
-          ? data.competitions.length
-          : 0
-    });
-  } catch (error) {
-    handleError(res, error);
+function resolveVipStoreFile(): string {
+  const explicitFile = String(process.env.VIP_STORE_PATH || '').trim();
+  if (explicitFile) {
+    return path.resolve(explicitFile);
   }
-});
-
-// MATCHS DU JOUR
-app.get("/api/matches", async (req, res) => {
-  try {
-    const date = String(req.query.date || localDate());
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      res.status(400).json({
-        status: "ERROR",
-        message: "Date invalide. Format attendu YYYY-MM-DD"
-      });
-      return;
-    }
-
-    // football-data.org V4 traite dateTo comme une borne exclusive.
-    // Ajouter un jour pour inclure toute la date demandée.
-    const endExclusive = addDays(date, 1);
-    const data = await footballRequest("/matches", {
-      dateFrom: date,
-      dateTo: endExclusive
-    });
-
-    res.json({
-      status: "OK",
-      source: "football-data.org API V4",
-      date,
-      dateFrom: date,
-      dateTo: date,
-      total:
-        data.resultSet?.count ??
-        data.matches?.length ??
-        0,
-      matches: (data.matches || []).map(sanitizeScheduledMatch)
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// MATCHS A VENIR
-app.get("/api/matches/upcoming", async (_req, res) => {
-  try {
-    const from = localDate();
-    const to = addDays(from, 7);
-
-    const data = await footballRequest("/matches", {
-      dateFrom: from,
-      dateTo: to
-    });
-
-    res.json({
-      status: "OK",
-      source: "football-data.org API V4",
-      dateFrom: from,
-      dateTo: to,
-      total: data.matches?.length || 0,
-      matches: (data.matches || []).map(sanitizeScheduledMatch)
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// HISTORIQUE MATCHS TERMINES
-app.get("/api/matches/history", async (_req, res) => {
-  try {
-    const to = localDate();
-    const from = addDays(to, -7);
-
-    const data = await footballRequest("/matches", {
-      dateFrom: from,
-      dateTo: addDays(to, 1),
-      status: "FINISHED"
-    });
-
-    res.json({
-      status: "OK",
-      source: "football-data.org API V4",
-      dateFrom: from,
-      dateTo: to,
-      total: data.matches?.length || 0,
-      matches: (data.matches || []).map(sanitizeScheduledMatch)
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// MATCHS PAR PERIODE
-app.get("/api/matches/period", async (req, res) => {
-  try {
-    const from = String(req.query.from || "");
-    const to = String(req.query.to || "");
-
-    if (
-      !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(to) ||
-      from > to
-    ) {
-      res.status(400).json({
-        status: "ERROR",
-        message: "Dates from et to invalides"
-      });
-      return;
-    }
-
-    const data = await footballRequest("/matches", {
-      dateFrom: from,
-      dateTo: addDays(to, 1)
-    });
-
-    res.json({
-      status: "OK",
-      source: "football-data.org API V4",
-      dateFrom: from,
-      dateTo: to,
-      total: data.matches?.length || 0,
-      matches: (data.matches || []).map(sanitizeScheduledMatch)
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// MATCH PAR ID
-app.get("/api/matches/:id", async (req, res) => {
-  try {
-    if (!validId(req.params.id)) {
-      res.status(400).json({
-        status: "ERROR",
-        message: "ID invalide"
-      });
-      return;
-    }
-
-    const data = await footballRequest(
-      `/matches/${req.params.id}`
-    );
-
-    res.json({
-      status: "OK",
-      match: sanitizeScheduledMatch(data)
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// MATCHS D'UNE EQUIPE
-app.get("/api/teams/:id/matches", async (req, res) => {
-  try {
-    if (!validId(req.params.id)) {
-      res.status(400).json({
-        status: "ERROR",
-        message: "ID invalide"
-      });
-      return;
-    }
-
-    const data = await footballRequest(
-      `/teams/${req.params.id}/matches`,
-      {
-        status: "FINISHED",
-        limit: "20"
-      }
-    );
-
-    res.json({
-      status: "OK",
-      total: data.matches?.length || 0,
-      matches: (data.matches || []).map(sanitizeScheduledMatch)
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// INFORMATIONS EQUIPE
-app.get("/api/teams/:id", async (req, res) => {
-  try {
-    if (!validId(req.params.id)) {
-      res.status(400).json({
-        status: "ERROR",
-        message: "ID invalide"
-      });
-      return;
-    }
-
-    const data = await footballRequest(
-      `/teams/${req.params.id}`
-    );
-
-    res.json({
-      status: "OK",
-      team: data
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// COMPETITIONS
-app.get("/api/competitions", async (_req, res) => {
-  try {
-    const data = await footballRequest("/competitions");
-
-    res.json({
-      status: "OK",
-      competitions: data.competitions || []
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
-
-// CLASSEMENTS
-app.get(
-  "/api/competitions/:id/standings",
-  async (req, res) => {
-    try {
-      const data = await footballRequest(
-        `/competitions/${encodeURIComponent(req.params.id)}/standings`
-      );
-
-      res.json({
-        status: "OK",
-        ...data
-      });
-    } catch (error) {
-      handleError(res, error);
-    }
-  }
-);
-
-// MATCHS D'UNE COMPETITION
-app.get(
-  "/api/competitions/:id/matches",
-  async (req, res) => {
-    try {
-      const data = await footballRequest(
-        `/competitions/${encodeURIComponent(req.params.id)}/matches`
-      );
-
-      res.json({
-        status: "OK",
-        ...data
-      });
-    } catch (error) {
-      handleError(res, error);
-    }
-  }
-);
-
-// VERIFICATION ADMIN
-function verifyOwnerCode(
-  code: string,
-  res: Response
-): boolean {
-  if (!ownerConfigured()) {
-    res.status(503).json({
-      status: "ERROR",
-      message: "Configuration ADMIN absente dans Render"
-    });
-    return false;
-  }
-
-  if (!safeEqual(code, OWNER_ACCESS_CODE)) {
-    res.status(401).json({
-      status: "ERROR",
-      message: "Code ADMIN incorrect"
-    });
-    return false;
-  }
-
-  return true;
-}
-
-// CONNEXION ADMIN
-app.post("/api/owner/verify", (req, res) => {
-  const code = String(
-    req.body?.code ||
-    req.body?.accessCode ||
-    req.body?.ownerAccessCode ||
-    req.body?.ownerCode ||
-    req.body?.passcode ||
-    req.body?.password ||
-    ""
+  const configuredDir = String(
+    process.env.DATA_DIR ||
+    process.env.VIP_DATA_DIR ||
+    process.env.RENDER_DISK_PATH ||
+    ''
   ).trim();
-
-  if (!verifyOwnerCode(code, res)) return;
-
-  const token = createOwnerToken({
-    role: "owner",
-    owner: true,
-    email: OWNER_EMAIL || undefined,
-    vip: true,
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    analysis: true,
-    couponsUnlocked: true,
-    paymentRequired: false
-  });
-
-  res.json({
-    status: "OK",
-    role: "ADMIN",
-    owner: true,
-    isOwner: true,
-    vip: true,
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    paymentRequired: false,
-    token
-  });
-});
-
-// ACCES PROPRIETAIRE
-app.post("/api/owner/access", (req, res) => {
-  const code = String(
-    req.body?.code ||
-    req.body?.accessCode ||
-    req.body?.ownerAccessCode ||
-    req.body?.ownerCode ||
-    req.body?.password ||
-    ""
-  ).trim();
-
-  if (!verifyOwnerCode(code, res)) return;
-
-  const token = createOwnerToken({
-    role: "owner",
-    owner: true,
-    isOwner: true,
-    vip: true,
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    analysis: true,
-    couponsUnlocked: true,
-    paymentRequired: false
-  });
-
-  res.json({
-    status: "OK",
-    role: "ADMIN",
-    owner: true,
-    isOwner: true,
-    vip: true,
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    paymentRequired: false,
-    token
-  });
-});
-
-// COMPATIBILITE ANDROID : anciennes routes VIP proprietaire.
-// Elles reutilisent exactement la meme verification securisee que /api/owner/verify.
-app.post("/api/vip/owner-verify", (req, res) => {
-  const code = String(
-    req.body?.code ||
-    req.body?.accessCode ||
-    req.body?.ownerAccessCode ||
-    req.body?.passcode ||
-    req.body?.password ||
-    ""
-  );
-
-  if (!verifyOwnerCode(code, res)) return;
-
-  const token = createOwnerToken({
-    role: "owner",
-    owner: true,
-    email: OWNER_EMAIL || undefined,
-    vip: true,
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    analysis: true,
-    couponsUnlocked: true,
-    paymentRequired: false
-  });
-
-  res.setHeader("Cache-Control", "no-store");
-  res.json({
-    status: "OK",
-    verified: true,
-    role: "ADMIN",
-    owner: true,
-    isOwner: true,
-    vip: true,
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    paymentRequired: false,
-    token
-  });
-});
-
-app.get("/api/vip/owner-status", requireOwner, (_req, res) => {
-  res.setHeader("Cache-Control", "no-store");
-  res.json({
-    status: "OK",
-    verified: true,
-    role: "ADMIN",
-    owner: true,
-    isOwner: true,
-    memberType: "OWNER",
-    vip: true,
-    vipStatus: "ACTIVE",
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    paymentRequired: false,
-    analysis: true,
-    couponsUnlocked: true
-  });
-});
-
-// Variante POST pour les clients Android qui interrogent le statut en POST.
-app.post("/api/vip/owner-status", requireOwner, (_req, res) => {
-  res.setHeader("Cache-Control", "no-store");
-  res.json({
-    status: "OK",
-    verified: true,
-    role: "ADMIN",
-    owner: true,
-    isOwner: true,
-    memberType: "OWNER",
-    vip: true,
-    vipStatus: "ACTIVE",
-    vipPlan: "ADMIN_LIFETIME",
-    vipLifetime: true,
-    paymentRequired: false,
-    analysis: true,
-    couponsUnlocked: true
-  });
-});
-
-// VERIFICATION ACCES PROPRIETAIRE
-app.get(
-  "/api/owner/access",
-  requireOwner,
-  (_req, res) => {
-    res.json({
-      status: "OK",
-      role: "ADMIN",
-      owner: true,
-      isOwner: true,
-      vip: true,
-      vipPlan: "ADMIN_LIFETIME",
-      vipLifetime: true,
-      paymentRequired: false
-    });
-  }
-);
-
-app.get(
-  "/api/owner/verify",
-  requireOwner,
-  (_req, res) => {
-    res.json({
-      status: "OK",
-      verified: true,
-      isOwner: true,
-      role: "ADMIN",
-      vipLifetime: true
-    });
-  }
-);
-
-// OUTILS STATISTIQUES POISSON — DONNEES REELLES UNIQUEMENT
-function poissonProbability(lambda: number, goals: number): number {
-  if (!Number.isFinite(lambda) || lambda < 0) return 0;
-  let factorial = 1;
-  for (let i = 2; i <= goals; i++) factorial *= i;
-  return Math.exp(-lambda) * Math.pow(lambda, goals) / factorial;
+  const baseDir = configuredDir ? path.resolve(configuredDir) : path.resolve(__dirname, 'data');
+  return path.join(baseDir, 'drabo73_vip_store_v4.json');
 }
 
-function roundedPercentages(values: number[]): number[] {
-  const raw = values.map(v => Math.max(0, v) * 100);
-  const floors = raw.map(Math.floor);
-  const remaining = 100 - floors.reduce((a, b) => a + b, 0);
-  const order = raw.map((v, i) => ({ i, fraction: v - floors[i] })).sort((a, b) => b.fraction - a.fraction);
-  for (let i = 0; i < remaining; i++) floors[order[i % order.length].i]++;
-  return floors;
-}
+const VIP_STORE_FILE = resolveVipStoreFile();
 
-async function lastFiveFinishedMatches(teamId: number): Promise<AnyObject[]> {
-  const data = await footballRequest('/teams/' + teamId + '/matches', { status: 'FINISHED', limit: '20' });
-  const now = Date.now();
-  const unique = new Map<number, AnyObject>();
-  for (const match of (Array.isArray(data.matches) ? data.matches : [])) {
-    const id = Number(match.id);
-    const date = Date.parse(match.utcDate || '');
-    const home = match.score?.fullTime?.home;
-    const away = match.score?.fullTime?.away;
-    if (Number.isInteger(id) && id > 0 && match.status === 'FINISHED' && Number.isFinite(date) && date <= now && Number.isInteger(home) && Number.isInteger(away)) unique.set(id, match);
-  }
-  return [...unique.values()].sort((a, b) => Date.parse(b.utcDate) - Date.parse(a.utcDate)).slice(0, 5);
-}
-
-function summarizeTeamForm(matches: AnyObject[], teamId: number) {
-  let scored = 0;
-  let conceded = 0;
-  for (const match of matches) {
-    const homeId = Number(match.homeTeam?.id);
-    const awayId = Number(match.awayTeam?.id);
-    const homeGoals = match.score.fullTime.home as number;
-    const awayGoals = match.score.fullTime.away as number;
-    if (homeId === teamId) { scored += homeGoals; conceded += awayGoals; }
-    else if (awayId === teamId) { scored += awayGoals; conceded += homeGoals; }
-  }
-  return { matches: matches.length, goalsScored: scored, goalsConceded: conceded, goalsScoredAverage: scored / matches.length, goalsConcededAverage: conceded / matches.length };
-}
-
-async function buildMatchAnalysis(match: AnyObject): Promise<AnyObject> {
-  const homeId = Number(match.homeTeam?.id);
-  const awayId = Number(match.awayTeam?.id);
-  if (!Number.isInteger(homeId) || !Number.isInteger(awayId) || homeId <= 0 || awayId <= 0) return { matchId: match.id, available: false, message: 'Identifiants des équipes indisponibles.' };
-  const results = await Promise.all([lastFiveFinishedMatches(homeId), lastFiveFinishedMatches(awayId)]);
-  const homeMatches = results[0];
-  const awayMatches = results[1];
-  if (homeMatches.length < 5 || awayMatches.length < 5) return { matchId: match.id, available: false, message: 'Données insuffisantes : 5 matchs réellement terminés sont nécessaires pour chaque équipe.', sample: { home: homeMatches.length, away: awayMatches.length } };
-  const homeForm = summarizeTeamForm(homeMatches, homeId);
-  const awayForm = summarizeTeamForm(awayMatches, awayId);
-  const lambdaHome = (homeForm.goalsScoredAverage + awayForm.goalsConcededAverage) / 2;
-  const lambdaAway = (awayForm.goalsScoredAverage + homeForm.goalsConcededAverage) / 2;
-  const matrix: { home: number; away: number; probability: number }[] = [];
-  for (let h = 0; h <= 6; h++) for (let a = 0; a <= 6; a++) matrix.push({ home: h, away: a, probability: poissonProbability(lambdaHome, h) * poissonProbability(lambdaAway, a) });
-  const total = matrix.reduce((sum, item) => sum + item.probability, 0);
-  if (!Number.isFinite(total) || total <= 0) return { matchId: match.id, available: false, message: 'Calcul statistique indisponible.' };
-  const sumWhere = (test: (x: { home: number; away: number; probability: number }) => boolean) => matrix.filter(test).reduce((sum, x) => sum + x.probability, 0) / total;
-  const [p1, pn, p2] = roundedPercentages([sumWhere(x => x.home > x.away), sumWhere(x => x.home === x.away), sumWhere(x => x.home < x.away)]);
-  const over15 = sumWhere(x => x.home + x.away >= 2);
-  const over25 = sumWhere(x => x.home + x.away >= 3);
-  const btts = sumWhere(x => x.home > 0 && x.away > 0);
-  const exactScores = [...matrix].sort((a, b) => b.probability - a.probability).slice(0, 3).map(x => ({ score: String(x.home) + '-' + String(x.away), probability: Math.round(x.probability / total * 1000) / 10 }));
-  return { matchId: match.id, available: true, source: 'football-data.org API V4', method: 'Poisson — 5 derniers matchs FINISHED par équipe', sample: { home: 5, away: 5 }, form: { home: homeForm, away: awayForm }, expectedGoals: { home: Math.round(lambdaHome * 100) / 100, away: Math.round(lambdaAway * 100) / 100 }, probabilities: { '1': p1, 'N': pn, '2': p2, '1X': p1 + pn, 'X2': pn + p2, '12': p1 + p2, over15: Math.round(over15 * 100), over25: Math.round(over25 * 100), bothTeamsToScore: Math.round(btts * 100) }, exactScores, warning: 'Estimations statistiques, jamais des garanties.' };
-}
-
-// LISTE DES MATCHS REELS A ANALYSER (aucun calcul massif au chargement)
-app.get('/api/analyses', async (req, res) => {
+function loadVipStore(): {
+  subscriptions: SubscriptionRequest[];
+  vipUsers: VipUserRecord[];
+  publishedCoupons: PublishedVipCoupon[];
+} {
   try {
-    const from = localDate();
-    const to = addDays(from, 7);
-    const data = await footballRequest('/matches', { dateFrom: from, dateTo: to });
-    const matches = (Array.isArray(data.matches) ? data.matches : [])
-      .filter((match: AnyObject) => match.homeTeam?.id && match.awayTeam?.id)
-      .map((match: AnyObject) => ({
-        ...sanitizeScheduledMatch(match),
-        analysisUrl: `/api/analyses/${match.id}`
-      }));
+    if (fs.existsSync(VIP_STORE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(VIP_STORE_FILE, 'utf8'));
+      return {
+        subscriptions: Array.isArray(parsed?.subscriptions) ? parsed.subscriptions : [],
+        vipUsers: Array.isArray(parsed?.vipUsers) ? parsed.vipUsers : [],
+        publishedCoupons: Array.isArray(parsed?.publishedCoupons) ? parsed.publishedCoupons : [],
+      };
+    }
+  } catch {
+    // Ignorer fichier corrompu
+  }
+  return { subscriptions: [], vipUsers: [], publishedCoupons: [] };
+}
+
+function saveVipStore() {
+  try {
+    const dir = path.dirname(VIP_STORE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const tmpTarget = `${VIP_STORE_FILE}.tmp.${process.pid}`;
+    fs.writeFileSync(
+      tmpTarget,
+      JSON.stringify({ subscriptions, vipUsers, publishedCoupons }, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+    fs.renameSync(tmpTarget, VIP_STORE_FILE);
+  } catch {
+    // Repli mémoire si système en lecture seule
+  }
+}
+
+function getPlanDurationDays(plan: string): number {
+  if (plan === '7_DAYS' || plan === '7d') return 7;
+  if (plan === '90_DAYS' || plan === '90d') return 90;
+  return 30;
+}
+
+function generateVipCode(): string {
+  return `D73-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+function getOuagaDateKeyNow(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Ouagadougou',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+// Stockage sans données de démonstration
+const initialVipStore = loadVipStore();
+const subscriptions: SubscriptionRequest[] = initialVipStore.subscriptions;
+const vipUsers: VipUserRecord[] = initialVipStore.vipUsers;
+const publishedCoupons: PublishedVipCoupon[] = initialVipStore.publishedCoupons;
+
+// ================= API ROUTES =================
+
+/**
+ * Diagnostic et Statut du Serveur DRABO73 VIP PRONOS V4.0.0
+ */
+app.get('/api/status', async (req, res) => {
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true' || req.query.bypassCache === 'true';
+    const apiDiagnostic = await footballService.checkApiStatus({ bypassCache });
+    const todayStr = footballService.formatOuagadougouDate(new Date());
+
+    const authMeta = getOwnerAuthMeta();
+    const ownerSession = verifyOwnerBearerToken(req);
+    const isOwner = Boolean(ownerSession);
+
     res.json({
       status: 'OK',
-      source: 'football-data.org API V4',
-      dateFrom: from,
-      dateTo: to,
-      total: matches.length,
-      matches,
-      note: 'Liste officielle uniquement. Le calcul Poisson est lancé uniquement pour le match sélectionné.'
-    });
-  } catch (error) { handleError(res, error); }
-});
-
-// ANALYSE D'UN MATCH PAR ID
-app.get('/api/analyses/:matchId', async (req, res) => {
-  try {
-    if (!validId(req.params.matchId)) { res.status(400).json({ status: 'ERROR', message: 'ID de match invalide' }); return; }
-    const match = await footballRequest('/matches/' + req.params.matchId);
-    const analysis = await buildMatchAnalysis(match);
-    res.json({ status: 'OK', match: sanitizeScheduledMatch(match), analysis });
-  } catch (error) { handleError(res, error); }
-});
-
-
-// ACTUALITES FOOTBALL EN FRANCAIS — SOURCE DISTINCTE DES DONNEES DE MATCHS
-let newsCache: { items: AnyObject[]; expiresAt: number } | null = null;
-let newsRetryAfterAt = 0;
-function decodeNewsXml(value: string): string {
-  return value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&amp;/g, "&").replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n)));
-}
-function newsXmlTag(block: string, tag: string): string {
-  const match = block.match(new RegExp("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "i"));
-  return match ? decodeNewsXml(match[1]).trim() : "";
-}
-function newsXmlSourceUrl(block: string): string {
-  const match = block.match(/<source[^>]*url=["']([^"']+)["'][^>]*>/i);
-  return match ? decodeNewsXml(match[1]).trim() : "";
-}
-app.get("/api/news", async (_req, res) => {
-  const now = Date.now();
-  if (newsCache && newsCache.expiresAt > now) {
-    res.setHeader("Cache-Control", "public, max-age=300");
-    res.json({ status: "OK", source: "Google Actualités RSS", language: "fr", cached: true, articles: newsCache.items });
-    return;
-  }
-
-  // Evite les appels répétés pendant une limitation temporaire de Google Actualités.
-  if (now < newsRetryAfterAt && newsCache) {
-    res.setHeader("Cache-Control", "public, max-age=300");
-    res.json({ status: "OK", source: "Google Actualités RSS", language: "fr", cached: true, stale: true, articles: newsCache.items });
-    return;
-  }
-
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
-    let xml = "";
-    try {
-      const response = await fetch("https://news.google.com/rss/search?q=football&hl=fr&gl=BF&ceid=BF:fr", {
-        headers: { "User-Agent": "DRABO73-VIP-PRONOS/4.0" }, signal: controller.signal
-      });
-      if (!response.ok) {
-        if (response.status === 429) newsRetryAfterAt = Date.now() + 5 * 60 * 1000;
-        throw new Error("Flux actualités indisponible (HTTP " + response.status + ")");
+      success: true,
+      app: 'DRABO73 VIP PRONOS',
+      application: 'DRABO73 VIP PRONOS',
+      slogan: 'LA CONFIANCE RESTE',
+      version: '4.0.0',
+      server: 'server.ts',
+      backendEntry: 'server.ts',
+      entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
+      inclusiveDates: true,
+      date: todayStr,
+      today: todayStr,
+      localTimeOuagadougou: footballService.formatOuagadougouTime(new Date()),
+      timezone: 'Africa/Ouagadougou',
+      footballTokenConfigured: !!apiDiagnostic.footballTokenConfigured,
+      ownerName: OWNER_NAME,
+      ownerAlias: OWNER_ALIAS,
+      autoPaymentEnabled: false,
+      ownerLifetimeVip: true,
+      vipStoragePersistent: !VIP_STORE_FILE.startsWith('/tmp/'),
+      isOwner,
+      owner: isOwner,
+      isVip: isOwner,
+      role: isOwner ? 'ADMIN' : 'USER',
+      vipPlan: isOwner ? 'ADMIN_LIFETIME' : 'PUBLIC',
+      vipLifetime: isOwner,
+      paymentBypassed: isOwner,
+      requiresPayment: !isOwner,
+      vipActiveUntil: null,
+      ...authMeta,
+      serverTime: new Date().toISOString(),
+      renderServerUrl: 'https://drabo73-we6c.onrender.com',
+      corsEnabled: true,
+      footballData: {
+        hasKey: !!apiDiagnostic.footballTokenConfigured,
+        ...apiDiagnostic
       }
-      xml = await response.text();
-    } finally { clearTimeout(timeout); }
-
-    const items = [...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi)].slice(0, 20).map(match => {
-      const block = match[1];
-      return { title: newsXmlTag(block, "title"), url: newsXmlTag(block, "link"),
-        publishedAt: newsXmlTag(block, "pubDate"), source: newsXmlTag(block, "source") || "Google Actualités",
-        sourceUrl: newsXmlSourceUrl(block) };
-    }).filter(item => item.title && /^https?:\/\//i.test(item.url));
-    if (!items.length) throw new Error("Aucun article disponible dans le flux actuellement.");
-
-    newsCache = { items, expiresAt: Date.now() + 10 * 60 * 1000 };
-    newsRetryAfterAt = 0;
-    res.setHeader("Cache-Control", "public, max-age=300");
-    res.json({ status: "OK", source: "Google Actualités RSS", language: "fr", cached: false, articles: items });
-  } catch (error) {
-    // En cas de panne ou de HTTP 429, afficher les derniers articles reçus plutôt qu'une page vide.
-    if (newsCache) {
-      res.setHeader("Cache-Control", "public, max-age=300");
-      res.json({ status: "OK", source: "Google Actualités RSS", language: "fr", cached: true, stale: true, articles: newsCache.items });
-      return;
-    }
-    const message = error instanceof Error ? error.message : "Erreur de chargement des actualités";
-    res.status(502).json({ status: "ERROR", message: "Actualités temporairement indisponibles : " + message });
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      message: err?.message || 'Erreur interne du serveur'
+    });
   }
 });
 
-// COUPONS VIP — catalogue et matchs officiels uniquement.
-// Aucun pronostic ni résultat fictif n'est généré par cette route.
-app.get("/api/vip/coupons", async (_req, res) => {
-  try {
-    const from = localDate();
-    const to = addDays(from, 7);
-    const data = await footballRequest("/matches", {
-      dateFrom: from,
-      dateTo: to
-    });
-    const matches = (Array.isArray(data.matches) ? data.matches : [])
-      .filter((match: AnyObject) =>
-        match && Number.isInteger(Number(match.id)) &&
-        match.homeTeam?.id && match.awayTeam?.id &&
-        ["SCHEDULED", "TIMED", "IN_PLAY", "PAUSED", "FINISHED"].includes(match.status)
-      )
-      .map((match: AnyObject) => ({
-        id: match.id,
-        utcDate: match.utcDate,
-        status: match.status,
-        competition: match.competition?.name || null,
-        homeTeam: match.homeTeam,
-        awayTeam: match.awayTeam,
-        score: sanitizeScheduledMatch(match).score
-      }));
-    res.setHeader("Cache-Control", "no-store");
-    res.json({
-      status: "OK",
-      source: "football-data.org API V4",
-      dateFrom: from,
-      dateTo: to,
-      couponTypes: [
-        { id: "DUO", name: "Duo", selections: 2 },
-        { id: "TRIO", name: "Trio", selections: 3 },
-        { id: "SECURITE", name: "Sécurité", selections: 2, note: "Sélection prudente, sans garantie de gain." }
-      ],
-      totalMatches: matches.length,
-      matches,
-      coupons: [],
-      message: "Choisissez des matchs réels pour composer un coupon. Aucun pari ni résultat n'est inventé."
-    });
-  } catch (error) {
-    handleError(res, error);
-  }
-});
+/**
+ * Vérification de santé & diagnostic serveur (/api/health)
+ */
+app.get('/api/health', (_req, res) => {
+  const distPublic = path.resolve(__dirname, 'dist', 'public');
+  const distRoot = path.resolve(__dirname, 'dist');
+  const activeDist = fs.existsSync(path.join(distPublic, 'index.html'))
+    ? distPublic
+    : distRoot;
+  const frontendBuilt = fs.existsSync(path.join(activeDist, 'index.html'));
+  const authMeta = getOwnerAuthMeta();
 
-// ROUTE INCONNUE
-app.use((_req, res) => {
-  res.status(404).json({
-    status: "ERROR",
-    message: "Route introuvable"
+  res.json({
+    status: 'OK',
+    success: true,
+    app: 'DRABO73 VIP PRONOS',
+    application: 'DRABO73 VIP PRONOS',
+    slogan: 'LA CONFIANCE RESTE',
+    version: '4.0.0',
+    backendEntry: 'server.ts',
+    entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
+    server: 'server.ts',
+    ownerName: OWNER_NAME,
+    ownerAlias: OWNER_ALIAS,
+    autoPaymentEnabled: false,
+    ownerLifetimeVip: true,
+    vipStoragePersistent: !VIP_STORE_FILE.startsWith('/tmp/'),
+    ...authMeta,
+    uptimeSeconds: Math.round(process.uptime()),
+    serverTime: new Date().toISOString(),
+    frontendBuilt,
+    frontendPath: path.relative(__dirname, activeDist) || 'dist',
+    routes: [
+      '/api/status',
+      '/api/health',
+      '/api/matches',
+      '/api/matches/upcoming',
+      '/api/matches/history',
+      '/api/football-diagnostic',
+      '/api/analyses',
+      '/api/analyses/:matchId',
+      '/api/owner/access',
+      '/api/owner/verify',
+      '/api/vip/owner-status',
+      '/api/vip/owner-verify',
+      '/api/vip/coupons',
+      '/api/vip/subscribe',
+      '/api/vip/activate-code',
+      '/api/vip/subscriptions',
+      '/api/vip/admin/approve',
+      '/api/vip/admin/subscriptions/:id',
+      '/api/vip/admin/users',
+      '/api/vip/admin/users/:id'
+    ]
   });
 });
 
-// DEMARRAGE SERVEUR
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(
-    `DRABO73 VIP PRONOS V4.0.0 démarré sur le port ${PORT}`
-  );
+app.get('/health', (_req, res) => res.redirect(307, '/api/health'));
 
-  console.log("Backend: server.ts");
+function sendApiError(res: express.Response, statusCode: number, payload: any) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  if (statusCode === 429) {
+    const retrySec = Number(payload?.retryAfterSeconds) > 0 ? Math.ceil(Number(payload.retryAfterSeconds)) : 60;
+    res.setHeader('Retry-After', String(retrySec));
+  }
+  return res.status(statusCode).json(payload);
+}
 
-  console.log(
-    `Football token configured: ${Boolean(FOOTBALL_TOKEN)}`
-  );
+function sendMatchesJson(res: express.Response, result: any, endpointLabel: string) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  if (!result || typeof result !== 'object') {
+    return res.status(502).json({
+      status: 'ERROR',
+      success: false,
+      httpStatus: 502,
+      error: 'INVALID_SERVICE_RESPONSE',
+      message: `Réponse interne invalide sur ${endpointLabel}.`,
+      matches: []
+    });
+  }
+  if (result.status === 'ERROR') {
+    const statusCode = Number(result.httpStatus) || 502;
+    return sendApiError(res, statusCode, {
+      ...result,
+      status: 'ERROR',
+      success: false,
+      matches: Array.isArray(result.matches) ? result.matches : []
+    });
+  }
+  const matchesList = Array.isArray(result.matches) ? result.matches : [];
+  return res.status(200).json({
+    ...result,
+    status: 'OK',
+    success: true,
+    total: matchesList.length,
+    matches: matchesList
+  });
+}
 
-  console.log(
-    `Owner configured: ${ownerConfigured()}`
-  );
+/**
+ * Diagnostic détaillé football-data.org v4 (/api/football-diagnostic)
+ */
+app.get('/api/football-diagnostic', async (req, res) => {
+  try {
+    const rawTeams = req.query.teamIds ? String(req.query.teamIds) : '';
+    const teamIds = rawTeams
+      ? rawTeams.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const probeTeams = req.query.probeTeams === 'true' || req.query.probeTeams === '1';
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true' || req.query.bypassCache === 'true';
+    const diag = await footballService.getFootballDiagnostic({ teamIds, probeTeams, bypassCache });
+    const statusCode = diag.status === 'OK' ? 200 : (diag.httpStatus || 503);
+    if (statusCode !== 200) return sendApiError(res, statusCode, diag);
+    return res.status(200).json(diag);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      message: err?.message || 'Erreur lors du diagnostic football-data.org'
+    });
+  }
 });
+
+/**
+ * Matchs réels du jour (/api/matches)
+ */
+app.get('/api/matches', async (req, res) => {
+  try {
+    const result = await footballService.getRealMatches(req.query);
+    return sendMatchesJson(res, result, '/api/matches');
+  } catch (err: any) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/json; charset=utf-8');
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de la récupération des matchs',
+      matches: []
+    });
+  }
+});
+
+/**
+ * Matchs à venir sur 7 jours (/api/matches/upcoming)
+ */
+app.get('/api/matches/upcoming', async (req, res) => {
+  try {
+    const result = await footballService.getUpcomingMatches(req.query);
+    return sendMatchesJson(res, result, '/api/matches/upcoming');
+  } catch (err: any) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/json; charset=utf-8');
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de la récupération des matchs à venir',
+      matches: []
+    });
+  }
+});
+
+/**
+ * Historique des matchs des 14 derniers jours (/api/matches/history)
+ */
+app.get('/api/matches/history', async (req, res) => {
+  try {
+    const result = await footballService.getHistoryMatches(req.query);
+    return sendMatchesJson(res, result, '/api/matches/history');
+  } catch (err: any) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/json; charset=utf-8');
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de la récupération de l\'historique',
+      matches: []
+    });
+  }
+});
+
+/**
+ * Détail et Head-to-Head d'un match (/api/matches/:id)
+ */
+app.get('/api/matches/:id', async (req, res) => {
+  try {
+    const matchId = String(req.params.id || '').trim();
+    if (!footballService.isValidNumericId(matchId)) {
+      return res.status(400).json({
+        status: 'ERROR',
+        success: false,
+        error: 'INVALID_MATCH_ID',
+        message: `Identifiant match invalide (${matchId}). Un entier positif est requis.`
+      });
+    }
+    const result = await footballService.getMatchHeadToHead(matchId);
+    if (result.status === 'ERROR' && result.httpStatus) {
+      return sendApiError(res, result.httpStatus, result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de la récupération du match'
+    });
+  }
+});
+
+/**
+ * Analyses statistiques Poisson calculées STRICTEMENT à partir des matchs réels et des 5 derniers matchs terminés
+ */
+async function handleBulkAnalysesRequest(req: express.Request, res: express.Response) {
+  try {
+    const isOwner = Boolean(verifyOwnerBearerToken(req));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true' || req.query.bypassCache === 'true';
+    if (req.query.matchId !== undefined) {
+      const requestedMatchId = String(req.query.matchId || '').trim();
+      if (!footballService.isValidNumericId(requestedMatchId)) {
+        return res.status(400).json({
+          status: 'ERROR',
+          success: false,
+          error: 'INVALID_MATCH_ID',
+          message: `Identifiant match invalide (${requestedMatchId}). Un identifiant numérique positif est requis.`
+        });
+      }
+      const singleResult = await footballService.analyzeMatchById(requestedMatchId, { bypassCache });
+      if (singleResult.status === 'ERROR') {
+        return sendApiError(res, singleResult.httpStatus || 503, singleResult);
+      }
+      return res.json({
+        ...singleResult,
+        ...(isOwner ? {
+          isOwner: true,
+          role: 'ADMIN',
+          vipPlan: 'ADMIN_LIFETIME',
+          vipLifetime: true,
+          unlimitedAnalyses: true,
+          dailyAnalysisLimit: null,
+          adsDisabled: true,
+          requiresPayment: false,
+          paymentBypassed: true
+        } : {})
+      });
+    }
+
+    const rawLimit = String(req.query.limit || '').trim().toLowerCase();
+    const maxAllowed = isOwner ? 120 : 40;
+    const requestedLimit = rawLimit === 'all' ? maxAllowed : (Number(req.query.limit) || (isOwner ? 120 : 25));
+    const limit = Math.min(maxAllowed, Math.max(1, requestedLimit));
+    const result = await footballService.getBulkAnalyses(limit, { bypassCache });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, result.httpStatus || 503, result);
+    }
+    return res.json({
+      ...result,
+      ...(isOwner ? {
+        isOwner: true,
+        role: 'ADMIN',
+        vipPlan: 'ADMIN_LIFETIME',
+        vipLifetime: true,
+        unlimitedAnalyses: true,
+        dailyAnalysisLimit: null,
+        adsDisabled: true,
+        requiresPayment: false,
+        paymentBypassed: true,
+        allCompetitionsUnlocked: true
+      } : {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err.message || 'Erreur lors du calcul des analyses Poisson'
+    });
+  }
+}
+
+app.get('/api/analyses', handleBulkAnalysesRequest);
+app.get('/api/analysis', handleBulkAnalysesRequest);
+
+async function handleSingleAnalysisRequest(req: express.Request, res: express.Response) {
+  try {
+    const isOwner = Boolean(verifyOwnerBearerToken(req));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true' || req.query.bypassCache === 'true';
+    const matchId = String(req.params.matchId || '').trim();
+    if (!footballService.isValidNumericId(matchId)) {
+      return res.status(400).json({
+        status: 'ERROR',
+        success: false,
+        error: 'INVALID_MATCH_ID',
+        message: `Identifiant match invalide (${matchId}). Un identifiant numérique positif est requis.`
+      });
+    }
+    const result = await footballService.analyzeMatchById(matchId, { bypassCache });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, result.httpStatus || 503, result);
+    }
+    return res.json({
+      ...result,
+      ...(isOwner ? {
+        isOwner: true,
+        role: 'ADMIN',
+        vipPlan: 'ADMIN_LIFETIME',
+        vipLifetime: true,
+        unlimitedAnalyses: true,
+        dailyAnalysisLimit: null,
+        adsDisabled: true,
+        requiresPayment: false,
+        paymentBypassed: true
+      } : {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err.message || 'Erreur lors de l\'analyse du match'
+    });
+  }
+}
+
+app.get('/api/analyses/:matchId', handleSingleAnalysisRequest);
+app.get('/api/analysis/:matchId', handleSingleAnalysisRequest);
+
+/**
+ * Métadonnées d'authentification Propriétaire (aucun email, téléphone ou secret exposé)
+ */
+function handleOwnerMetaRequest(_req: express.Request, res: express.Response) {
+  return res.json({
+    status: 'OK',
+    success: true,
+    ownerName: OWNER_NAME,
+    ownerAlias: OWNER_ALIAS,
+    autoPaymentEnabled: false,
+    ownerLifetimeVip: true,
+    ...getOwnerAuthMeta()
+  });
+}
+
+app.get('/api/vip/owner-meta', handleOwnerMetaRequest);
+app.get('/api/owner/meta', handleOwnerMetaRequest);
+
+/**
+ * Vérification sécurisée du statut Propriétaire VIP ADMIN À VIE (via jeton Bearer signé serveur)
+ */
+function handleOwnerStatusRequest(req: express.Request, res: express.Response) {
+  const session = verifyOwnerBearerToken(req);
+  if (!session) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      verified: false,
+      owner: false,
+      isOwner: false,
+      isVip: false,
+      vip: false,
+      role: 'USER',
+      vipPlan: 'PUBLIC',
+      vipLifetime: false,
+      paymentBypassed: false,
+      requiresPayment: true,
+      paymentRequired: true,
+      vipActiveUntil: null,
+      ...getOwnerAuthMeta(),
+      message: 'Authentification Propriétaire DRABO ARON / ARON73 requise (jeton serveur valide).'
+    });
+  }
+
+  return res.json({
+    ...buildOwnerLifetimePayload(),
+    ...getOwnerAuthMeta()
+  });
+}
+
+app.get('/api/vip/owner-status', handleOwnerStatusRequest);
+app.post('/api/vip/owner-status', handleOwnerStatusRequest);
+
+function handleOwnerVerifyRequest(req: express.Request, res: express.Response) {
+  const {
+    identifier,
+    identifiant,
+    email,
+    ownerEmail,
+    name,
+    ownerName,
+    alias,
+    ownerAlias,
+    username,
+    phone,
+    wallet,
+    passcode,
+    secret,
+    password,
+    code,
+    accessCode,
+    ownerCode,
+    adminCode,
+    ownerPasscode,
+    ownerAccessCode
+  } = req.body || {};
+  const idCandidates = [identifier, identifiant, email, ownerEmail, name, ownerName, alias, ownerAlias, username, phone, wallet];
+  const hasAnyIdProvided = idCandidates.some((c) => String(c || '').trim().length > 0);
+  const hasOwnerId = idCandidates.some((c) => isOwnerIdentity(c as string));
+  const authMeta = getOwnerAuthMeta();
+
+  const publicRejectionFields = {
+    status: 'ERROR',
+    success: false,
+    verified: false,
+    owner: false,
+    isOwner: false,
+    isVip: false,
+    vip: false,
+    role: 'USER',
+    vipPlan: 'PUBLIC',
+    vipLifetime: false,
+    paymentBypassed: false,
+    requiresPayment: true,
+    paymentRequired: true,
+    vipActiveUntil: null,
+  };
+
+  if (!authMeta.ownerConfigured) {
+    return res.status(503).json({
+      ...publicRejectionFields,
+      error: 'OWNER_NOT_CONFIGURED',
+      ...authMeta,
+      message: 'Accès ADMIN refusé : configurez OWNER_ACCESS_CODE et OWNER_EMAIL dans les variables d\'environnement Render.'
+    });
+  }
+
+  if (hasAnyIdProvided && !hasOwnerId) {
+    return res.status(403).json({
+      ...publicRejectionFields,
+      ...authMeta,
+      message: 'Identifiant Propriétaire invalide. Utilisez ARON73 ou DRABO ARON.'
+    });
+  }
+
+  const secretCandidate = passcode ?? code ?? secret ?? password ?? accessCode ?? ownerAccessCode ?? ownerCode ?? adminCode ?? ownerPasscode;
+  if ((secretCandidate === undefined || secretCandidate === null || String(secretCandidate).trim() === '') && !hasAnyIdProvided) {
+    const existingSession = verifyOwnerBearerToken(req);
+    if (existingSession) {
+      return res.json({
+        ...buildOwnerLifetimePayload(),
+        ...authMeta
+      });
+    }
+  }
+
+  const authCheck = verifyOwnerPasscode(secretCandidate);
+  if (!authCheck.ok) {
+    return res.status(authCheck.httpStatus || 401).json({
+      ...publicRejectionFields,
+      error: authCheck.errorCode,
+      ...getOwnerAuthMeta(),
+      message: authCheck.message
+    });
+  }
+
+  const token = createOwnerToken();
+  return res.json({
+    ...buildOwnerLifetimePayload(token),
+    ...getOwnerAuthMeta()
+  });
+}
+
+app.post('/api/vip/owner-verify', handleOwnerVerifyRequest);
+
+// Aliases de compatibilité Propriétaire Admin (/api/owner/access & /api/owner/verify)
+app.get('/api/owner/access', (req, res) => {
+  const session = verifyOwnerBearerToken(req);
+  if (!session) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      verified: false,
+      owner: false,
+      isOwner: false,
+      isVip: false,
+      vip: false,
+      role: 'USER',
+      vipPlan: 'PUBLIC',
+      vipLifetime: false,
+      paymentBypassed: false,
+      requiresPayment: true,
+      paymentRequired: true,
+      vipActiveUntil: null,
+      ...getOwnerAuthMeta(),
+      message: 'Authentification Propriétaire DRABO ARON / ARON73 requise (jeton serveur valide).'
+    });
+  }
+  return res.json({
+    ...buildOwnerLifetimePayload(),
+    ...getOwnerAuthMeta()
+  });
+});
+
+app.post('/api/owner/access', (req, res) => {
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const hasSecretProvided = [body.passcode, body.code, body.secret, body.password, body.accessCode, body.ownerAccessCode, body.ownerCode, body.adminCode, body.ownerPasscode]
+    .some((v) => v !== undefined && v !== null && String(v).trim() !== '');
+  if (!hasSecretProvided) {
+    const session = verifyOwnerBearerToken(req);
+    if (session) {
+      return res.json({
+        ...buildOwnerLifetimePayload(),
+        ...getOwnerAuthMeta()
+      });
+    }
+  }
+  return handleOwnerVerifyRequest(req, res);
+});
+
+app.get('/api/owner/verify', (req, res) => {
+  const session = verifyOwnerBearerToken(req);
+  if (!session) {
+    return res.status(401).json({
+      status: 'ERROR',
+      success: false,
+      verified: false,
+      owner: false,
+      isOwner: false,
+      isVip: false,
+      vip: false,
+      role: 'USER',
+      vipPlan: 'PUBLIC',
+      vipLifetime: false,
+      paymentBypassed: false,
+      requiresPayment: true,
+      paymentRequired: true,
+      vipActiveUntil: null,
+      ...getOwnerAuthMeta(),
+      message: 'Accès propriétaire refusé : authentifiez-vous via POST /api/owner/verify ou fournissez un jeton Bearer valide.'
+    });
+  }
+  return res.json({
+    ...buildOwnerLifetimePayload(),
+    ...getOwnerAuthMeta()
+  });
+});
+
+app.post('/api/owner/verify', handleOwnerVerifyRequest);
+
+function findActiveVipUserByCode(codeRaw?: string | null): VipUserRecord | null {
+  const clean = String(codeRaw || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!clean) return null;
+  const found = vipUsers.find((u) => u.code.toUpperCase().replace(/\s+/g, '') === clean);
+  if (!found || found.status !== 'ACTIVE') return null;
+  if (new Date(found.expiresAt).getTime() <= Date.now()) return null;
+  return found;
+}
+
+/**
+ * Coupons Duo, Trio & Sécurité dérivés strictement des matchs réels football-data.org v4
+ * Gratuité permanente et déblocage intégral pour le Propriétaire authentifié (sans paiement)
+ */
+app.get('/api/vip/coupons', async (req, res) => {
+  try {
+    const ownerSession = verifyOwnerBearerToken(req);
+    const isOwner = Boolean(ownerSession);
+    const headerVipCode = String(req.headers['x-vip-code'] || '').trim();
+    const activeVipMember = !isOwner && headerVipCode ? findActiveVipUserByCode(headerVipCode) : null;
+    const isUnlocked = isOwner || Boolean(activeVipMember);
+    const bulk = await footballService.getBulkAnalyses(isOwner ? 120 : 25);
+    if (bulk.status === 'ERROR') {
+      return sendApiError(res, bulk.httpStatus || 503, bulk);
+    }
+
+    const pickBestDoubleChance = (a: any): string => {
+      const p1x = parseInt(String(a.doubleChance?.choice1X?.estimatedProbability || '0'), 10) || 0;
+      const px2 = parseInt(String(a.doubleChance?.choiceX2?.estimatedProbability || '0'), 10) || 0;
+      return px2 > p1x ? a.doubleChance.choiceX2.label : a.doubleChance.choice1X.label;
+    };
+
+    const qualified = (bulk.analyses || [])
+      .filter((a: any) => !a.insufficientData && a.doubleChance)
+      .sort((a: any, b: any) => Number(b.confidence?.percentage || 0) - Number(a.confidence?.percentage || 0));
+
+    const securite = qualified.slice(0, isOwner ? 5 : 2).map((a: any) => ({
+      matchId: a.matchId,
+      matchName: a.matchName,
+      competition: a.competition,
+      pick: pickBestDoubleChance(a),
+      confidence: a.confidence?.percentage || 0,
+      locked: false
+    }));
+
+    const duo = qualified.slice(0, 2).map((a: any) => ({
+      matchId: a.matchId,
+      matchName: a.matchName,
+      competition: a.competition,
+      pick: isUnlocked ? (a.exactScoresEstimated?.[0]?.score || pickBestDoubleChance(a)) : 'VIP REQUIS',
+      confidence: a.confidence?.percentage || 0,
+      locked: !isUnlocked
+    }));
+
+    const trio = qualified.slice(0, 3).map((a: any) => ({
+      matchId: a.matchId,
+      matchName: a.matchName,
+      competition: a.competition,
+      pick: isUnlocked ? pickBestDoubleChance(a) : 'VIP REQUIS',
+      confidence: a.confidence?.percentage || 0,
+      locked: !isUnlocked
+    }));
+
+    const todayKey = getOuagaDateKeyNow();
+    const mappedPublished = publishedCoupons.map((c) => {
+      const locked = !isUnlocked && c.category !== 'SECURITE';
+      return {
+        ...c,
+        locked,
+        picks: locked
+          ? c.picks.map((p) => ({
+              matchName: p.matchName,
+              competition: p.competition,
+              pick: 'VIP REQUIS',
+              odds: undefined
+            }))
+          : c.picks
+      };
+    });
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      role: isOwner ? 'ADMIN' : 'USER',
+      badgeLabel: isOwner ? 'ADMIN' : activeVipMember ? 'VIP' : 'FREE',
+      vipLabel: isOwner ? 'VIP ILLIMITÉ' : activeVipMember ? 'PASS VIP ACTIF' : 'PUBLIC',
+      isOwner,
+      vipUnlimited: isOwner,
+      vipLifetime: isOwner,
+      vipPlan: isOwner ? 'ADMIN_LIFETIME' : activeVipMember ? activeVipMember.plan : 'PUBLIC',
+      vipActiveUntil: isOwner ? null : (activeVipMember ? activeVipMember.expiresAt : null),
+      requiresPayment: !isUnlocked,
+      paymentBypassed: isOwner,
+      codeRequired: !isUnlocked,
+      couponsUnlocked: isUnlocked,
+      analysesUnlocked: true,
+      dailyAnalysisLimit: isOwner ? null : undefined,
+      unlimitedAnalyses: isOwner,
+      unlimitedCoupons: isOwner,
+      adsDisabled: isOwner,
+      noAds: isOwner,
+      ...(isOwner ? { ownerWalletPhone: OWNER_WALLET_PHONE, autoPaymentTriggered: false } : {}),
+      coupons: {
+        securite,
+        duo,
+        trio
+      },
+      publishedCoupons: mappedPublished,
+      publishedTodayCount: publishedCoupons.filter((c) => c.dateKey === todayKey).length,
+      source: 'football-data.org API v4 (Zéro Démo)'
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      message: err.message || 'Erreur lors de la génération des coupons réels'
+    });
+  }
+});
+
+/**
+ * Publication d'un coupon VIP officiel (réservée EXCLUSIVEMENT à ADMIN ARON73, illimité par jour)
+ */
+app.post('/api/vip/coupons', requireOwner, (req, res) => {
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const title = String(body.title || '').trim().slice(0, 120);
+  const rawCat = String(body.category || 'VIP_GOLD').trim().toUpperCase();
+  const allowedCats: PublishedVipCoupon['category'][] = ['SECURITE', 'DUO', 'TRIO', 'VIP_GOLD'];
+  const category: PublishedVipCoupon['category'] = allowedCats.includes(rawCat as any)
+    ? (rawCat as PublishedVipCoupon['category'])
+    : 'VIP_GOLD';
+  const note = body.note ? String(body.note).trim().slice(0, 400) : undefined;
+  const totalOdds = body.totalOdds ? String(body.totalOdds).trim().slice(0, 24) : undefined;
+  const rawPicks = Array.isArray(body.picks) ? body.picks : [];
+  const picks: PublishedCouponPick[] = rawPicks
+    .map((p: any) => ({
+      matchName: String(p?.matchName || '').trim().slice(0, 120),
+      competition: p?.competition ? String(p.competition).trim().slice(0, 80) : undefined,
+      pick: String(p?.pick || '').trim().slice(0, 100),
+      odds: p?.odds ? String(p.odds).trim().slice(0, 20) : undefined
+    }))
+    .filter((p: PublishedCouponPick) => p.matchName.length > 0 && p.pick.length > 0)
+    .slice(0, 15);
+
+  if (!title || picks.length === 0) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Titre et au moins 1 sélection officielle (matchName + pick) requis pour publier un coupon VIP.'
+    });
+  }
+
+  const coupon: PublishedVipCoupon = {
+    id: `CPN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    title,
+    category,
+    picks,
+    ...(totalOdds ? { totalOdds } : {}),
+    ...(note ? { note } : {}),
+    dateKey: getOuagaDateKeyNow(),
+    publishedBy: OWNER_ALIAS,
+    createdAt: new Date().toISOString()
+  };
+
+  publishedCoupons.unshift(coupon);
+  saveVipStore();
+
+  return res.status(201).json({
+    status: 'OK',
+    success: true,
+    coupon,
+    publishedTodayCount: publishedCoupons.filter((c) => c.dateKey === coupon.dateKey).length,
+    message: `Coupon VIP « ${coupon.title} » publié par ${OWNER_ALIAS} (${picks.length} sélection(s)).`
+  });
+});
+
+/**
+ * Suppression d'un coupon VIP publié (réservée EXCLUSIVEMENT à ADMIN ARON73)
+ */
+app.delete('/api/vip/coupons/:id', requireOwner, (req, res) => {
+  const targetId = String(req.params.id || '').trim();
+  const idx = publishedCoupons.findIndex((c) => c.id === targetId);
+  if (idx < 0) {
+    return res.status(404).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Coupon VIP introuvable.'
+    });
+  }
+  const [removed] = publishedCoupons.splice(idx, 1);
+  saveVipStore();
+  return res.json({
+    status: 'OK',
+    success: true,
+    removed,
+    message: `Coupon VIP « ${removed.title} » supprimé.`
+  });
+});
+
+/**
+ * Classements officiels réels par compétition via football-data.org API V4 (zéro donnée fictive)
+ */
+/**
+ * État de la source réelle de statistiques de corners (aucune clé exposée)
+ */
+app.get('/api/corners/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({
+    status: 'OK',
+    success: true,
+    ...footballService.getCornersProviderStatus()
+  });
+});
+
+/**
+ * Diagnostic serveur API-Football v3 (connexion, quota, cache et statistiques réelles reçues)
+ */
+app.get('/api/corners/diagnostic', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const home = String(req.query.home || '').trim();
+    const away = String(req.query.away || '').trim();
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const result = await footballService.diagnoseCornersProvider({ home, away, bypassCache });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'CORNERS_DIAGNOSTIC_ERROR',
+      message: err?.message || 'Erreur lors du diagnostic API-Football v3.'
+    });
+  }
+});
+
+app.get('/api/standings', async (req, res) => {
+  try {
+    const code = String(req.query.competition || req.query.code || 'PL').trim().toUpperCase();
+    const bypassCache = String(req.query.refresh || '') === '1' || String(req.query.bypassCache || '') === 'true';
+    const result = await footballService.getCompetitionStandings(code, { bypassCache });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, result.httpStatus || 503, result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    return sendApiError(res, 500, {
+      status: 'ERROR',
+      success: false,
+      error: 'STANDINGS_INTERNAL_ERROR',
+      message: err?.message || 'Erreur lors de la récupération du classement officiel.'
+    });
+  }
+});
+
+/**
+ * Validation & activation d'un code VIP personnel émis par l'administrateur (rôle USER uniquement)
+ * Aucun code VIP universel ou codé en dur n'est accepté.
+ */
+function handleVipCodeValidation(req: express.Request, res: express.Response) {
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const query = (req.query && typeof req.query === 'object') ? req.query : {};
+  const { code, vipCode, accessCode, passCode, email, name, username, identifier } = body as Record<string, unknown>;
+  const rawCodeInput =
+    code ??
+    vipCode ??
+    accessCode ??
+    passCode ??
+    query.code ??
+    query.vipCode ??
+    req.headers['x-vip-code'];
+  const identityFields = [email, name, username, identifier];
+
+  if (identityFields.some((c) => containsReservedOwnerIdentity(c as string))) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      valid: false,
+      isOwner: false,
+      role: 'USER',
+      vipLifetime: false,
+      message: 'Identité Propriétaire DRABO ARON / ARON73 réservée : utilisez la connexion Propriétaire sécurisée avec votre code secret.'
+    });
+  }
+
+  if (!rawCodeInput || !String(rawCodeInput).trim()) {
+    return res.status(400).json({ status: 'ERROR', success: false, valid: false, message: 'Code VIP requis.' });
+  }
+
+  const clean = String(rawCodeInput).trim().toUpperCase().replace(/\s+/g, '');
+
+  if (containsReservedOwnerIdentity(clean) || containsReservedOwnerIdentity(String(rawCodeInput))) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      valid: false,
+      isOwner: false,
+      role: 'USER',
+      vipLifetime: false,
+      message: 'Identité Propriétaire DRABO ARON / ARON73 réservée : utilisez la connexion Propriétaire sécurisée avec votre code secret.'
+    });
+  }
+
+  const issuedUser = vipUsers.find((u) => u.code.toUpperCase().replace(/\s+/g, '') === clean);
+  if (issuedUser) {
+    if (issuedUser.status !== 'ACTIVE') {
+      return res.status(403).json({
+        status: 'ERROR',
+        success: false,
+        valid: false,
+        isOwner: false,
+        role: 'USER',
+        vipLifetime: false,
+        message: 'Ce code VIP a été suspendu par l\'administrateur DRABO73.'
+      });
+    }
+    if (new Date(issuedUser.expiresAt).getTime() <= Date.now()) {
+      return res.status(403).json({
+        status: 'ERROR',
+        success: false,
+        valid: false,
+        isOwner: false,
+        role: 'USER',
+        vipLifetime: false,
+        message: 'Ce pass VIP est expiré. Renouvelez votre abonnement Orange Money ou Moov Money.'
+      });
+    }
+    return res.json({
+      status: 'OK',
+      success: true,
+      valid: true,
+      isOwner: false,
+      isVip: true,
+      role: 'USER',
+      vipLifetime: false,
+      code: issuedUser.code,
+      plan: issuedUser.plan,
+      memberName: issuedUser.name,
+      vipStatus: 'ACTIVE',
+      validUntil: issuedUser.expiresAt,
+      message: `Pass VIP (${issuedUser.plan}) activé pour ${issuedUser.name} ! LA CONFIANCE RESTE.`
+    });
+  }
+
+  return res.status(400).json({
+    status: 'ERROR',
+    success: false,
+    valid: false,
+    message: 'Code VIP invalide ou inexistant. Souscrivez un pass Orange Money / Moov Money validé par l\'administrateur.'
+  });
+}
+
+app.post('/api/vip/activate-code', handleVipCodeValidation);
+app.get('/api/vip/activate-code', handleVipCodeValidation);
+app.post('/api/vip/verify', handleVipCodeValidation);
+app.get('/api/vip/verify', handleVipCodeValidation);
+app.post('/api/vip/validate', handleVipCodeValidation);
+app.get('/api/vip/validate', handleVipCodeValidation);
+app.post('/api/vip/verify-code', handleVipCodeValidation);
+app.post('/api/vip/check', handleVipCodeValidation);
+app.get('/api/vip/status', (req, res) => {
+  const candidate = String(req.query.code || req.query.vipCode || req.headers['x-vip-code'] || '').trim();
+  if (candidate) {
+    return handleVipCodeValidation(req, res);
+  }
+  const ownerSession = verifyOwnerBearerToken(req);
+  if (ownerSession) {
+    return res.json(buildOwnerLifetimePayload());
+  }
+  return res.json({
+    status: 'OK',
+    success: true,
+    isOwner: false,
+    isVip: false,
+    role: 'USER',
+    vipStatus: 'PUBLIC',
+    requiresCodeOrPayment: true,
+    message: 'Fournissez un code VIP personnel ou authentifiez-vous en tant que Propriétaire.'
+  });
+});
+
+/**
+ * Souscription VIP avec Orange Money ou Moov Money (public uniquement — identité Propriétaire strictement interdite)
+ */
+app.post('/api/vip/subscribe', (req, res) => {
+  const { name, phone, email, plan, paymentMethod, transactionRef } = req.body || {};
+
+  if (!name || !phone || !plan || !paymentMethod || !transactionRef) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Tous les champs (Nom, Téléphone, Plan, Moyen de paiement, Référence de transaction) sont obligatoires.'
+    });
+  }
+
+  // Protection stricte : interdire aux utilisateurs publics de créer un compte ou paiement sous l'identité du propriétaire
+  if (
+    containsReservedOwnerIdentity(name) ||
+    containsReservedOwnerIdentity(phone) ||
+    containsReservedOwnerIdentity(email) ||
+    containsReservedOwnerIdentity(transactionRef)
+  ) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      role: 'USER',
+      isOwner: false,
+      vipLifetime: false,
+      message: 'Action refusée : les comptes publics ne peuvent pas utiliser l\'identité protégée DRABO ARON / ARON73.'
+    });
+  }
+
+  const normalizedMethod = String(paymentMethod).trim().toUpperCase();
+  if (normalizedMethod !== 'ORANGE_MONEY' && normalizedMethod !== 'MOOV_MONEY') {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Moyen de paiement non supporté. Utilisez uniquement ORANGE_MONEY ou MOOV_MONEY.'
+    });
+  }
+
+  const planCatalog: Record<string, { canonicalPlan: '7_DAYS' | '30_DAYS' | '90_DAYS'; priceFCFA: number }> = {
+    '7_DAYS': { canonicalPlan: '7_DAYS', priceFCFA: 5000 },
+    '30_DAYS': { canonicalPlan: '30_DAYS', priceFCFA: 15000 },
+    '90_DAYS': { canonicalPlan: '90_DAYS', priceFCFA: 35000 },
+    '7d': { canonicalPlan: '7_DAYS', priceFCFA: 5000 },
+    '30d': { canonicalPlan: '30_DAYS', priceFCFA: 15000 },
+    '90d': { canonicalPlan: '90_DAYS', priceFCFA: 35000 }
+  };
+
+  const matchedPlan = planCatalog[String(plan).trim()];
+  if (!matchedPlan) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Formule invalide. Tarifs officiels : 7 jours (5 000 FCFA), 30 jours (15 000 FCFA) ou 90 jours (35 000 FCFA).'
+    });
+  }
+
+  const newSub: SubscriptionRequest = {
+    id: `sub_${Date.now()}`,
+    name: String(name).trim(),
+    phone: String(phone).trim(),
+    plan: matchedPlan.canonicalPlan,
+    priceFCFA: matchedPlan.priceFCFA,
+    paymentMethod: normalizedMethod as 'ORANGE_MONEY' | 'MOOV_MONEY',
+    transactionRef: String(transactionRef).trim(),
+    status: 'PENDING_VALIDATION',
+    createdAt: new Date().toISOString()
+  };
+
+  subscriptions.unshift(newSub);
+  saveVipStore();
+
+  res.json({
+    status: 'OK',
+    success: true,
+    role: 'USER',
+    isOwner: false,
+    vipLifetime: false,
+    subscription: newSub,
+    message: 'Votre demande d\'abonnement VIP a été soumise avec succès ! Validation administrateur sous quelques minutes.'
+  });
+});
+
+/**
+ * Liste des souscriptions VIP (réservée exclusivement au Propriétaire authentifié par jeton Bearer)
+ */
+app.get('/api/vip/subscriptions', requireOwner, (req, res) => {
+  const rawStatus = String(req.query.status || '').trim().toUpperCase();
+  const statusMap: Record<string, SubscriptionRequest['status'] | 'ALL'> = {
+    ALL: 'ALL',
+    TOUS: 'ALL',
+    PENDING_VALIDATION: 'PENDING_VALIDATION',
+    PENDING: 'PENDING_VALIDATION',
+    ATTENTE: 'PENDING_VALIDATION',
+    EN_ATTENTE: 'PENDING_VALIDATION',
+    APPROVED: 'APPROVED',
+    VALIDE: 'APPROVED',
+    VALIDES: 'APPROVED',
+    VALIDÉS: 'APPROVED',
+    REJECTED: 'REJECTED',
+    REJETE: 'REJECTED',
+    REJETES: 'REJECTED',
+    REJETÉS: 'REJECTED',
+  };
+  const targetStatus = rawStatus ? (statusMap[rawStatus] || rawStatus) : 'ALL';
+  const filteredSubscriptions =
+    targetStatus === 'ALL'
+      ? subscriptions
+      : subscriptions.filter((s) => s.status === targetStatus);
+
+  const counts = {
+    all: subscriptions.length,
+    pending: subscriptions.filter((s) => s.status === 'PENDING_VALIDATION').length,
+    approved: subscriptions.filter((s) => s.status === 'APPROVED').length,
+    rejected: subscriptions.filter((s) => s.status === 'REJECTED').length,
+  };
+
+  res.json({
+    status: 'OK',
+    success: true,
+    filter: targetStatus,
+    total: filteredSubscriptions.length,
+    counts,
+    subscriptions: filteredSubscriptions
+  });
+});
+
+/**
+ * Validation / Refus administrateur d'une souscription FCFA (Propriétaire authentifié par jeton Bearer)
+ */
+app.post('/api/vip/admin/approve', requireOwner, (req, res) => {
+  const { id, action, adminNote } = req.body || {};
+  const sub = subscriptions.find((s) => s.id === id);
+  if (!sub) {
+    return res.status(404).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Souscription introuvable.'
+    });
+  }
+  const normalizedAction = String(action || '').trim().toUpperCase();
+  if (
+    normalizedAction !== 'APPROVED' &&
+    normalizedAction !== 'APPROVE' &&
+    normalizedAction !== 'REJECTED' &&
+    normalizedAction !== 'REJECT' &&
+    normalizedAction !== 'PENDING_VALIDATION' &&
+    normalizedAction !== 'PENDING'
+  ) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Action invalide. Utilisez APPROVED, REJECTED ou PENDING_VALIDATION.'
+    });
+  }
+  sub.status =
+    normalizedAction === 'REJECTED' || normalizedAction === 'REJECT'
+      ? 'REJECTED'
+      : normalizedAction === 'PENDING_VALIDATION' || normalizedAction === 'PENDING'
+      ? 'PENDING_VALIDATION'
+      : 'APPROVED';
+  sub.reviewedAt = new Date().toISOString();
+  if (typeof adminNote === 'string') {
+    sub.adminNote = adminNote.trim();
+  }
+
+  let issuedVipUser: VipUserRecord | null = null;
+  if (sub.status === 'APPROVED') {
+    const existingUser = vipUsers.find((u) => u.subscriptionId === sub.id);
+    if (existingUser) {
+      existingUser.status = 'ACTIVE';
+      existingUser.updatedAt = new Date().toISOString();
+      issuedVipUser = existingUser;
+    } else {
+      const days = getPlanDurationDays(sub.plan);
+      const exp = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+      const code = sub.issuedVipCode || generateVipCode();
+      sub.issuedVipCode = code;
+      issuedVipUser = {
+        id: `vip_${Date.now()}`,
+        name: sub.name,
+        phone: sub.phone,
+        plan: sub.plan,
+        durationDays: days,
+        code,
+        status: 'ACTIVE',
+        source: sub.paymentMethod,
+        subscriptionId: sub.id,
+        note: `Validé (${sub.transactionRef})`,
+        createdAt: new Date().toISOString(),
+        expiresAt: exp,
+      };
+      vipUsers.unshift(issuedVipUser);
+    }
+  } else if (sub.status === 'REJECTED') {
+    const linked = vipUsers.find((u) => u.subscriptionId === sub.id);
+    if (linked) {
+      linked.status = 'SUSPENDED';
+      linked.updatedAt = new Date().toISOString();
+    }
+  }
+
+  saveVipStore();
+
+  res.json({
+    status: 'OK',
+    success: true,
+    subscription: sub,
+    issuedVipUser,
+    message:
+      sub.status === 'APPROVED'
+        ? `Souscription approuvée par l'administrateur${issuedVipUser ? ` • Code VIP généré : ${issuedVipUser.code}` : ''}.`
+        : sub.status === 'REJECTED'
+        ? 'Souscription rejetée par l\'administrateur.'
+        : 'Souscription remise en attente.'
+  });
+});
+
+/**
+ * Modification d'une souscription FCFA (plan, statut, note) par l'Admin Propriétaire
+ */
+app.patch('/api/vip/admin/subscriptions/:id', requireOwner, (req, res) => {
+  const sub = subscriptions.find((s) => s.id === req.params.id);
+  if (!sub) {
+    return res.status(404).json({ status: 'ERROR', success: false, message: 'Souscription introuvable.' });
+  }
+  const { name, phone, plan, status, adminNote } = req.body || {};
+  if (containsReservedOwnerIdentity(name) || containsReservedOwnerIdentity(phone)) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Action refusée : identité Propriétaire réservée.'
+    });
+  }
+  if (typeof name === 'string' && name.trim()) sub.name = name.trim();
+  if (typeof phone === 'string' && phone.trim()) sub.phone = phone.trim();
+  if (plan === '7_DAYS' || plan === '30_DAYS' || plan === '90_DAYS') {
+    sub.plan = plan;
+    sub.priceFCFA = plan === '7_DAYS' ? 5000 : plan === '90_DAYS' ? 35000 : 15000;
+  }
+  if (status === 'PENDING_VALIDATION' || status === 'APPROVED' || status === 'REJECTED') {
+    sub.status = status;
+    sub.reviewedAt = new Date().toISOString();
+  }
+  if (typeof adminNote === 'string') sub.adminNote = adminNote.trim();
+  saveVipStore();
+  return res.json({ status: 'OK', success: true, subscription: sub, message: 'Souscription mise à jour.' });
+});
+
+/**
+ * Suppression d'une souscription FCFA par l'Admin Propriétaire
+ */
+app.delete('/api/vip/admin/subscriptions/:id', requireOwner, (req, res) => {
+  const idx = subscriptions.findIndex((s) => s.id === req.params.id);
+  if (idx < 0) {
+    return res.status(404).json({ status: 'ERROR', success: false, message: 'Souscription introuvable.' });
+  }
+  const [removed] = subscriptions.splice(idx, 1);
+  saveVipStore();
+  return res.json({ status: 'OK', success: true, removed, message: 'Souscription supprimée.' });
+});
+
+/**
+ * Liste des utilisateurs VIP / pass gérés par l'Admin Propriétaire
+ */
+app.get('/api/vip/admin/users', requireOwner, (_req, res) => {
+  const nowMs = Date.now();
+  const activeCount = vipUsers.filter(
+    (u) => u.status === 'ACTIVE' && new Date(u.expiresAt).getTime() > nowMs
+  ).length;
+  return res.json({
+    status: 'OK',
+    success: true,
+    total: vipUsers.length,
+    activeCount,
+    users: vipUsers
+  });
+});
+
+/**
+ * Création / activation manuelle d'un utilisateur VIP par l'Admin Propriétaire
+ */
+app.post('/api/vip/admin/users', requireOwner, (req, res) => {
+  const { name, phone, plan, durationDays, code, vipCode, note } = req.body || {};
+  const providedCode = code ?? vipCode;
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ status: 'ERROR', success: false, message: 'Nom du membre VIP requis.' });
+  }
+  if (containsReservedOwnerIdentity(name) || containsReservedOwnerIdentity(phone) || containsReservedOwnerIdentity(providedCode)) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Identité Propriétaire ARON73 protégée : non autorisée dans la liste membres publics.'
+    });
+  }
+  const rawPlan = String(plan || '').trim().toUpperCase();
+  const canonicalPlan: VipUserRecord['plan'] =
+    rawPlan === '7_DAYS' || rawPlan === '7D' || rawPlan === '7'
+      ? '7_DAYS'
+      : rawPlan === '90_DAYS' || rawPlan === '90D' || rawPlan === '90'
+      ? '90_DAYS'
+      : !rawPlan || rawPlan === '30_DAYS' || rawPlan === '30D' || rawPlan === '30'
+      ? '30_DAYS'
+      : 'CUSTOM';
+  const days = Math.min(3650, Math.max(1, Number(durationDays) || getPlanDurationDays(canonicalPlan)));
+  const cleanCode = providedCode && String(providedCode).trim()
+    ? String(providedCode).trim().toUpperCase().replace(/\s+/g, '')
+    : generateVipCode();
+
+  if (vipUsers.some((u) => u.code.toUpperCase() === cleanCode)) {
+    return res.status(409).json({
+      status: 'ERROR',
+      success: false,
+      message: `Le code VIP ${cleanCode} existe déjà.`
+    });
+  }
+
+  const record: VipUserRecord = {
+    id: `vip_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    name: String(name).trim(),
+    phone: String(phone || '').trim() || 'Non renseigné',
+    plan: canonicalPlan,
+    durationDays: days,
+    code: cleanCode,
+    status: 'ACTIVE',
+    source: 'ADMIN_MANUAL',
+    note: typeof note === 'string' ? note.trim() : undefined,
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString(),
+  };
+
+  vipUsers.unshift(record);
+  saveVipStore();
+
+  return res.json({
+    status: 'OK',
+    success: true,
+    user: record,
+    message: `Membre VIP ${record.name} créé avec le code ${record.code} (${days} jours).`
+  });
+});
+
+/**
+ * Modification d'un utilisateur VIP (statut ACTIVE/SUSPENDED, prolongation de jours, nom/note)
+ */
+app.patch('/api/vip/admin/users/:id', requireOwner, (req, res) => {
+  const user = vipUsers.find((u) => u.id === req.params.id);
+  if (!user) {
+    return res.status(404).json({ status: 'ERROR', success: false, message: 'Utilisateur VIP introuvable.' });
+  }
+  const { name, phone, status, extendDays, note } = req.body || {};
+  if (containsReservedOwnerIdentity(name) || containsReservedOwnerIdentity(phone)) {
+    return res.status(403).json({ status: 'ERROR', success: false, message: 'Identité Propriétaire protégée.' });
+  }
+  if (typeof name === 'string' && name.trim()) user.name = name.trim();
+  if (typeof phone === 'string' && phone.trim()) user.phone = phone.trim();
+  if (status === 'ACTIVE' || status === 'SUSPENDED') user.status = status;
+  if (typeof note === 'string') user.note = note.trim();
+  const extraDays = Number(extendDays);
+  if (Number.isFinite(extraDays) && extraDays > 0) {
+    const baseMs = Math.max(Date.now(), new Date(user.expiresAt).getTime());
+    user.expiresAt = new Date(baseMs + Math.min(3650, extraDays) * 24 * 60 * 60 * 1000).toISOString();
+    user.durationDays += Math.round(extraDays);
+  }
+  user.updatedAt = new Date().toISOString();
+  saveVipStore();
+
+  return res.json({
+    status: 'OK',
+    success: true,
+    user,
+    message: `Membre VIP ${user.name} mis à jour (${user.status}).`
+  });
+});
+
+/**
+ * Suppression d'un utilisateur VIP par l'Admin Propriétaire
+ */
+app.delete('/api/vip/admin/users/:id', requireOwner, (req, res) => {
+  const idx = vipUsers.findIndex((u) => u.id === req.params.id);
+  if (idx < 0) {
+    return res.status(404).json({ status: 'ERROR', success: false, message: 'Utilisateur VIP introuvable.' });
+  }
+  const [removed] = vipUsers.splice(idx, 1);
+  saveVipStore();
+  return res.json({ status: 'OK', success: true, removed, message: `Membre VIP ${removed.name} supprimé.` });
+});
+
+// ================= GITHUB OAUTH 2.0 & SYNCHRONISATION RÉELLE =================
+const GITHUB_OAUTH_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
+const GITHUB_OAUTH_TOKEN_URL = 'https://github.com/login/oauth/access_token';
+const GITHUB_OAUTH_SCOPE = 'read:user repo workflow';
+
+const OAUTH_SESSION_COOKIE_BASE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/',
+};
+
+const OAUTH_STATE_COOKIE_BASE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/auth/callback',
+};
+
+function prepareGitHubAuthUrl(res: express.Response): { ok: true; url: string } | { ok: false } {
+  const clientId = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_ID']).value;
+  if (!clientId) {
+    res.status(500).json({
+      error: 'GITHUB_CLIENT_ID n’est pas encore configuré dans Settings > Secrets.',
+      redirectUri: getRedirectUri('/auth/callback'),
+    });
+    return { ok: false };
+  }
+  const { state, nonce } = createOAuthState();
+  res.cookie(STATE_COOKIE_NAME, nonce, {
+    ...OAUTH_STATE_COOKIE_BASE,
+    maxAge: 10 * 60 * 1000,
+  });
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: getRedirectUri('/auth/callback'),
+    scope: GITHUB_OAUTH_SCOPE,
+    state,
+    allow_signup: 'false',
+  });
+  return { ok: true, url: `${GITHUB_OAUTH_AUTHORIZE_URL}?${params.toString()}` };
+}
+
+app.get('/api/auth/url', (_req, res) => {
+  const prepared = prepareGitHubAuthUrl(res);
+  if (!prepared.ok) return;
+  res.json({ url: prepared.url });
+});
+
+app.get('/auth/github', (_req, res) => {
+  const prepared = prepareGitHubAuthUrl(res);
+  if (!prepared.ok) return;
+  res.redirect(302, prepared.url);
+});
+
+app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+  const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+  res.clearCookie(STATE_COOKIE_NAME, OAUTH_STATE_COOKIE_BASE);
+
+  if (error || !code || !consumeOAuthState(state, stateNonce)) {
+    const safeStateErr = error
+      ? `Autorisation refusée par GitHub (${error}).`
+      : !code
+        ? 'Code OAuth absent dans la réponse GitHub.'
+        : 'État OAuth invalide ou expiré (autorisez les cookies tiers puis relancez « Connecter GitHub »).';
+    recordOAuthCallbackError(safeStateErr);
+    res.status(400).type('html').send(renderOAuthCallbackHtml(false, safeStateErr));
+    return;
+  }
+
+  const clientIdMeta = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_ID']);
+  const clientSecretMeta = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_SECRET']);
+  const clientId = clientIdMeta.value;
+  const clientSecret = clientSecretMeta.value;
+  if (!clientId || !clientSecret) {
+    const missingMsg = 'Identifiants OAuth GitHub manquants côté serveur (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET).';
+    recordOAuthCallbackError(missingMsg);
+    res.status(500).type('html').send(renderOAuthCallbackHtml(false, missingMsg));
+    return;
+  }
+
+  try {
+    const tokenResp = await fetch(GITHUB_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'DRABO73-VIP-PRONOS-V4',
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        redirect_uri: getRedirectUri('/auth/callback'),
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const tokenRaw = await tokenResp.text();
+    let tokenData: { access_token?: string; error?: string; error_description?: string } = {};
+    try {
+      tokenData = tokenRaw ? JSON.parse(tokenRaw) : {};
+    } catch {
+      const parseMsg = `Réponse GitHub non-JSON lors de l’échange OAuth (HTTP ${tokenResp.status}).`;
+      recordOAuthCallbackError(parseMsg);
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, parseMsg));
+      return;
+    }
+
+    if (!tokenResp.ok || !tokenData.access_token) {
+      const ghErr = String(tokenData.error || '').trim();
+      const ghDesc = String(tokenData.error_description || '').trim();
+      let friendlyMsg: string;
+      if (tokenResp.status === 404 || ghErr.toLowerCase() === 'not found') {
+        friendlyMsg = `Échec échange OAuth GitHub (HTTP ${tokenResp.status}) : GITHUB_CLIENT_ID et GITHUB_CLIENT_SECRET ne correspondent pas à la même OAuth App ou le secret est invalide.`;
+      } else if (ghErr === 'incorrect_client_credentials') {
+        friendlyMsg = 'Identifiants OAuth refusés par GitHub (incorrect_client_credentials) : vérifiez GITHUB_CLIENT_SECRET dans Settings > Secrets.';
+      } else if (ghErr === 'redirect_uri_mismatch') {
+        friendlyMsg = `URL de callback refusée par GitHub (redirect_uri_mismatch). Attendu : ${getRedirectUri('/auth/callback')}`;
+      } else if (ghErr === 'bad_verification_code') {
+        friendlyMsg = 'Code OAuth expiré ou déjà utilisé (bad_verification_code). Relancez « Connecter GitHub ».';
+      } else if (ghErr === 'unverified_user_email') {
+        friendlyMsg = 'Adresse e-mail GitHub non vérifiée.';
+      } else {
+        friendlyMsg = `Erreur échange OAuth GitHub (HTTP ${tokenResp.status}${ghErr ? ` • ${ghErr}` : ''})${ghDesc ? ` : ${ghDesc}` : ''}.`;
+      }
+      recordOAuthCallbackError(friendlyMsg);
+      console.error('[GitHub OAuth] Token exchange failed:', { httpStatus: tokenResp.status, ghErr: ghErr || 'unknown' });
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, friendlyMsg));
+      return;
+    }
+
+    let userProfile = null;
+    try {
+      userProfile = await fetchGitHubUser(tokenData.access_token);
+    } catch {
+      userProfile = null;
+    }
+
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    saveSessionToken(sessionId, tokenData.access_token, userProfile);
+    recordOAuthCallbackError(null);
+    res.cookie(SESSION_COOKIE_NAME, sessionId, {
+      ...OAUTH_SESSION_COOKIE_BASE,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    res.type('html').send(renderOAuthCallbackHtml(true));
+  } catch (err) {
+    const netMsg = err instanceof Error ? err.message : 'Erreur réseau inconnue';
+    const causeCode = (err as { cause?: { code?: string } } | null)?.cause?.code;
+    const safeMsg = `Erreur réseau lors de l’échange OAuth GitHub (${causeCode || netMsg.slice(0, 80)}).`;
+    recordOAuthCallbackError(safeMsg);
+    console.error('[GitHub OAuth] Callback error:', causeCode || netMsg);
+    res.status(500).type('html').send(renderOAuthCallbackHtml(false, safeMsg));
+  }
+});
+
+app.get('/api/auth/status', (req, res) => {
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(sid);
+  const clientIdMeta = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_ID']);
+  const clientSecretMeta = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_SECRET']);
+  const configured = Boolean(clientIdMeta.value && clientSecretMeta.value);
+  res.json({
+    configured,
+    connected: Boolean(session?.accessToken),
+    user: session?.user ?? null,
+    targetRepo: `${DEFAULT_GITHUB_OWNER}/${DEFAULT_GITHUB_REPO}`,
+    targetRepos: [
+      `${DEFAULT_GITHUB_OWNER}/${DEFAULT_GITHUB_REPO}`,
+      `${DEFAULT_GITHUB_OWNER}/${DEFAULT_GITHUB_ANDROID_REPO}`,
+    ],
+    branch: DEFAULT_GITHUB_BRANCH,
+    scopes: GITHUB_OAUTH_SCOPE,
+    redirectUri: getRedirectUri('/auth/callback'),
+    oauthDiagnostics: {
+      clientIdPresent: Boolean(clientIdMeta.value),
+      clientIdLength: clientIdMeta.value.length,
+      clientIdHadNoise: clientIdMeta.hadNoise,
+      clientSecretPresent: Boolean(clientSecretMeta.value),
+      clientSecretLength: clientSecretMeta.value.length,
+      clientSecretHadNoise: clientSecretMeta.hadNoise,
+      lastCallbackError: getLastOAuthCallbackError(),
+    },
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Origine non autorisée.' });
+    return;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  deleteSessionToken(sid);
+  res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_BASE);
+  res.json({ ok: true });
+});
+
+app.get('/api/github/repo', async (req, res) => {
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(sid);
+  if (!session?.accessToken) {
+    res.status(401).json({ error: 'GitHub non connecté. Cliquez sur « Connecter GitHub ».' });
+    return;
+  }
+  try {
+    const [primaryRepo, androidRepo, permissions] = await Promise.all([
+      fetchGitHubRepo(
+        session.accessToken,
+        DEFAULT_GITHUB_OWNER,
+        DEFAULT_GITHUB_REPO,
+        DEFAULT_GITHUB_BRANCH,
+      ),
+      fetchGitHubRepo(
+        session.accessToken,
+        DEFAULT_GITHUB_OWNER,
+        DEFAULT_GITHUB_ANDROID_REPO,
+        DEFAULT_GITHUB_BRANCH,
+      ),
+      fetchGitHubAuthDiagnostics(session.accessToken),
+    ]);
+    const writeReady = Boolean(
+      primaryRepo.exists &&
+        primaryRepo.canPush &&
+        permissions.hasRepoScope &&
+        permissions.hasWorkflowScope,
+    );
+    const androidWriteReady = Boolean(
+      androidRepo.exists &&
+        androidRepo.canPush &&
+        permissions.hasRepoScope &&
+        permissions.hasWorkflowScope,
+    );
+    res.json({
+      ok: true,
+      repo: primaryRepo,
+      repos: {
+        serverWeb: primaryRepo,
+        android: androidRepo,
+      },
+      permissions: {
+        ...permissions,
+        writeReady,
+        androidWriteReady,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur lecture du dépôt GitHub.' });
+  }
+});
+
+app.post('/api/github/sync', async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Origine non autorisée.' });
+    return;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(sid);
+  if (!session?.accessToken) {
+    res.status(401).json({ error: 'GitHub non connecté. Cliquez sur « Connecter GitHub ».' });
+    return;
+  }
+  const requestedRepo =
+    typeof req.body?.repo === 'string' && req.body.repo.trim()
+      ? req.body.repo.trim()
+      : DEFAULT_GITHUB_REPO;
+  if (!ALLOWED_SYNC_REPOS.has(requestedRepo)) {
+    res.status(400).json({
+      error: `Dépôt non autorisé (${requestedRepo}). Dépôts autorisés : DRABO73, DRABO73-ANDROID.`,
+    });
+    return;
+  }
+  const isAndroidRepo = requestedRepo === DEFAULT_GITHUB_ANDROID_REPO;
+  const commitMessage =
+    typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
+      ? req.body.commitMessage.trim().slice(0, 200)
+      : isAndroidRepo
+        ? 'DRABO73-ANDROID V4.0.0 — Workflow APK corrigé & archive REPARE vérifiée'
+        : 'DRABO73 V4.0.0 — Analyses Corners & 1ère MT, ADMIN ARON73 & VIP à vie';
+  try {
+    const result = await syncProjectToGitHub(session.accessToken, {
+      owner: DEFAULT_GITHUB_OWNER,
+      repo: requestedRepo,
+      branch: DEFAULT_GITHUB_BRANCH,
+      mode: isAndroidRepo ? 'android' : 'server-web',
+      commitMessage,
+      rootDir: __dirname,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Échec de la synchronisation GitHub.' });
+  }
+});
+
+// Route 404 explicite pour les routes /api/* inconnues
+app.all('/api/*', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  res.status(404).json({
+    status: 'ERROR',
+    success: false,
+    error: 'NOT_FOUND',
+    message: 'Route introuvable',
+    path: req.originalUrl
+  });
+});
+
+// Garantir une réponse JSON structurée pour toute erreur middleware sur /api/*
+app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  const statusCode = Number(err?.status || err?.statusCode) || 400;
+  return res.status(statusCode).json({
+    status: 'ERROR',
+    success: false,
+    error: err?.type === 'entity.parse.failed' ? 'INVALID_JSON_BODY' : 'API_MIDDLEWARE_ERROR',
+    message: err?.message || 'Erreur lors du traitement de la requête JSON.'
+  });
+});
+
+// ================= LIVRABLES ZIP DIRECTS =================
+function serveZipArchive(res: express.Response, canonicalName: string, fallbackNames: string[] = []) {
+  const allNames = [canonicalName, ...fallbackNames];
+  const candidates: string[] = [];
+  for (const name of allNames) {
+    candidates.push(
+      path.resolve(__dirname, 'public', name),
+      path.resolve(__dirname, name),
+      path.resolve(__dirname, 'DRABO73_LIVRAISON_FINALE', name),
+      path.resolve(__dirname, 'dist', name),
+    );
+  }
+  const found = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+  if (!found) {
+    return res.status(404).json({ status: 'ERROR', message: `Archive introuvable : ${canonicalName}` });
+  }
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${canonicalName}"`);
+  return res.sendFile(found);
+}
+
+app.get('/DRABO73-SERVEUR-V4.0.0-REPARE.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-SERVEUR-V4.0.0-REPARE.zip', ['DRABO73-SERVEUR-WEB-V4.0.0.zip'])
+);
+app.get('/DRABO73-SERVEUR-WEB-V4.0.0.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73-SERVEUR-V4.0.0-REPARE.zip', 'DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
+);
+app.get('/DRABO73_V4_SERVER_WEB_COMPLET.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
+);
+app.get('/DRABO73_Render_Full_Deploy_FINAL.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
+);
+app.get('/DRABO73-ANDROID-V4.0.0-REPARE.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.0-REPARE.zip', ['DRABO73-ANDROID-V4.0.0.zip'])
+);
+app.get('/DRABO73-ANDROID-V4.0.0.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.0.zip', ['DRABO73-ANDROID-V4.0.0-REPARE.zip', 'DRABO73_V4_ANDROID_63_FICHIERS.zip', 'DRABO73_VIP_PRONOS_Android_Studio.zip'])
+);
+app.get('/DRABO73_V4_ANDROID_63_FICHIERS.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.0.zip', ['DRABO73_V4_ANDROID_63_FICHIERS.zip', 'DRABO73_VIP_PRONOS_Android_Studio.zip'])
+);
+app.get('/DRABO73_VIP_PRONOS_Android_Studio.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.0.zip', ['DRABO73_V4_ANDROID_63_FICHIERS.zip', 'DRABO73_VIP_PRONOS_Android_Studio.zip'])
+);
+
+function serveApkFile(res: express.Response, downloadName: string, preferredFilename = 'DRABO73-VIP-PRONOS-v4.0.0.apk') {
+  const candidates = [
+    path.resolve(__dirname, 'public', preferredFilename),
+    path.resolve(__dirname, 'DRABO73_LIVRAISON_FINALE', preferredFilename),
+    path.resolve(__dirname, 'public', 'DRABO73-VIP-PRONOS-v4.0.0.apk'),
+    path.resolve(__dirname, 'DRABO73_LIVRAISON_FINALE', 'DRABO73-VIP-PRONOS-v4.0.0.apk'),
+    path.resolve(__dirname, 'public', 'app-debug.apk'),
+    path.resolve(__dirname, 'DRABO73_LIVRAISON_FINALE', 'app-debug.apk'),
+    path.resolve(__dirname, 'app-debug.apk'),
+    path.resolve(__dirname, 'dist', 'app-debug.apk'),
+  ];
+  const found = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+  if (!found) {
+    return res.status(404).json({ status: 'ERROR', message: 'Fichier APK introuvable.' });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+  res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+  res.setHeader('X-Drabo73-Apk-Status', 'compiled-versionCode-10');
+  return res.sendFile(found);
+}
+
+app.get('/app-debug.apk', (_req, res) => serveApkFile(res, 'app-debug.apk', 'app-debug.apk'));
+app.get('/DRABO73-VIP-PRONOS-v4.0.0.apk', (_req, res) =>
+  serveApkFile(res, 'DRABO73-VIP-PRONOS-v4.0.0.apk', 'DRABO73-VIP-PRONOS-v4.0.0.apk')
+);
+app.get('/DRABO73-VIP-PRONOS-V4.0.0.apk', (_req, res) =>
+  serveApkFile(res, 'DRABO73-VIP-PRONOS-v4.0.0.apk', 'DRABO73-VIP-PRONOS-v4.0.0.apk')
+);
+
+// ================= FRONTEND MOUNTING =================
+async function startServer() {
+  const isProductionMode =
+    process.env.NODE_ENV === 'production' ||
+    process.env.RENDER === 'true' ||
+    Boolean(process.env.RENDER_EXTERNAL_URL) ||
+    process.env.DRABO_USE_DIST === 'true' ||
+    process.env.npm_lifecycle_event === 'start';
+
+  if (!isProductionMode) {
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPublicPath = path.resolve(__dirname, 'dist', 'public');
+    const distRootPath = path.resolve(__dirname, 'dist');
+    const frontendBuildPath = fs.existsSync(path.join(distPublicPath, 'index.html'))
+      ? distPublicPath
+      : distRootPath;
+    const indexHtmlPath = path.join(frontendBuildPath, 'index.html');
+
+    app.use(express.static(frontendBuildPath, { index: false }));
+    app.use(express.static(path.resolve(__dirname, 'public'), { index: false }));
+    app.get('*', (_req, res) => {
+      if (fs.existsSync(indexHtmlPath)) {
+        return res.sendFile(indexHtmlPath);
+      }
+      return res.status(503).send(
+        '<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>DRABO73 VIP PRONOS</title></head>' +
+        '<body style="background:#070709;color:#f5d77f;font-family:sans-serif;padding:40px;text-align:center">' +
+        '<h1>DRABO73 VIP PRONOS</h1><p>Frontend non compilé. Exécutez <code>npm run build</code>.</p>' +
+        '</body></html>'
+      );
+    });
+  }
+
+  app.listen(PORT, () => {
+    console.log(`[DRABO73 VIP PRONOS V4.0.0] Serveur actif sur le port ${PORT}`);
+    console.log(`[DRABO73 VIP PRONOS] Slogan : LA CONFIANCE RESTE`);
+    console.log(`[DRABO73 VIP PRONOS] Serveur Render : https://drabo73-we6c.onrender.com`);
+  });
+}
+
+startServer();

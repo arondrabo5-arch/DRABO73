@@ -1,0 +1,47 @@
+name: CI DRABO73 Server & Web V4.0.0
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  verify-server-web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: TypeScript check (lint)
+        run: npm run lint
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run backend, auth & Poisson verification suite
+        run: node tests/verify-api.mjs
+
+      - name: Smoke test production server (npm start -> tsx server.ts)
+        run: |
+          PORT=3099 OWNER_ACCESS_CODE=ci-owner-secret-73 npm start &
+          SERVER_PID=$!
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS http://127.0.0.1:3099/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:3099/api/health | grep -q '"server":"server.ts"'
+          curl -fsS http://127.0.0.1:3099/api/status | grep -q '"ownerConfigured":true'
+          ANALYSES_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3099/api/analyses)
+          test "$ANALYSES_CODE" != "404"
+          kill $SERVER_PID || true

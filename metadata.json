@@ -1,0 +1,6 @@
+{
+  "name": "ARON73 VIP PRONOS",
+  "description": "Application Android officielle ARON73 VIP PRONOS - Pronostics sportifs VIP, gestion de bankroll et conseils d'experts. La confiance reste.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
