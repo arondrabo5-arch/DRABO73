@@ -1938,7 +1938,9 @@ export default function App() {
       }
       await fetchMatchesAndAnalyses(IS_HOSTED_ON_RENDER ? 'render' : undefined);
       if (!cancelled) {
-        await runFiveEndpointDiagnostics(IS_HOSTED_ON_RENDER ? 'render' : undefined);
+        if (rateLimitCooldownUntilRef.current <= Date.now()) {
+          await runFiveEndpointDiagnostics(IS_HOSTED_ON_RENDER ? 'render' : undefined);
+        }
         if (verifiedOwnerToken) {
           void fetchServerCoupons(verifiedOwnerToken);
           void fetchAdminSubscriptions(undefined, verifiedOwnerToken);
@@ -1950,13 +1952,13 @@ export default function App() {
 
   useEffect(() => {
     if (!autoRefreshEnabled) return;
-    const AUTO_REFRESH_INTERVAL_MS = 3 * 60 * 1000;
+    const AUTO_REFRESH_INTERVAL_MS = 4 * 60 * 1000;
     const intervalId = window.setInterval(() => {
       if (
         (typeof document === 'undefined' || document.visibilityState === 'visible') &&
         rateLimitCooldownUntilRef.current <= Date.now()
       ) {
-        void fetchMatchesAndAnalyses(undefined, true);
+        void fetchMatchesAndAnalyses(undefined, false);
       }
     }, AUTO_REFRESH_INTERVAL_MS);
     const onVisibilityChange = () => {
@@ -1965,7 +1967,7 @@ export default function App() {
         Date.now() - lastMatchesFetchAtRef.current >= AUTO_REFRESH_INTERVAL_MS &&
         rateLimitCooldownUntilRef.current <= Date.now()
       ) {
-        void fetchMatchesAndAnalyses(undefined, true);
+        void fetchMatchesAndAnalyses(undefined, false);
       }
     };
     if (typeof document !== 'undefined') {
@@ -4631,21 +4633,37 @@ export default function App() {
                             </button>
                           </div>
 
-                          {activeMatchError && (
-                            <div className="p-2.5 bg-[#291717] border border-red-500/40 rounded-xl text-[10px] text-red-200 space-y-1.5">
-                              <div>
-                                <span className="font-bold text-red-400">Erreur serveur / API : </span>
-                                {activeMatchError}
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={cooldownSecondsLeft > 0}
-                                  onClick={() => fetchMatchesAndAnalyses(undefined, true)}
-                                  className="px-2.5 py-1 rounded bg-red-500/20 border border-red-400/40 text-red-200 font-bold disabled:opacity-50 disabled:cursor-not-allowed"
-                                >
-                                  {cooldownSecondsLeft > 0 ? `Réessayer (${cooldownSecondsLeft}s)` : 'Réessayer'}
-                                </button>
+                          {activeMatchError && (() => {
+                            const isTempRateLimit = /429|limitation|quota|9 req\/min|10 req\/min/i.test(activeMatchError);
+                            return (
+                              <div
+                                className={`p-2.5 rounded-xl text-[10px] space-y-1.5 border ${
+                                  isTempRateLimit
+                                    ? 'bg-[#261e0c] border-amber-500/45 text-amber-100'
+                                    : 'bg-[#291717] border-red-500/40 text-red-200'
+                                }`}
+                              >
+                                <div>
+                                  <span className={`font-bold ${isTempRateLimit ? 'text-[#f5d77f]' : 'text-red-400'}`}>
+                                    {isTempRateLimit
+                                      ? 'Pause temporaire HTTP 429 (ce n’est pas une absence de matchs) : '
+                                      : 'Erreur serveur / API : '}
+                                  </span>
+                                  {activeMatchError}
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={cooldownSecondsLeft > 0}
+                                    onClick={() => fetchMatchesAndAnalyses(undefined, !isTempRateLimit)}
+                                    className={`px-2.5 py-1 rounded font-bold disabled:opacity-50 disabled:cursor-not-allowed border ${
+                                      isTempRateLimit
+                                        ? 'bg-amber-500/20 border-amber-400/40 text-[#f5d77f]'
+                                        : 'bg-red-500/20 border-red-400/40 text-red-200'
+                                    }`}
+                                  >
+                                    {cooldownSecondsLeft > 0 ? `Réessayer (${cooldownSecondsLeft}s)` : 'Réessayer'}
+                                  </button>
                                 {!IS_HOSTED_ON_RENDER && (
                                   <button
                                     type="button"
@@ -4659,7 +4677,8 @@ export default function App() {
                                 )}
                               </div>
                             </div>
-                          )}
+                            );
+                          })()}
 
                           {isLoadingMatches && displayedMatches.length === 0 && (
                             <div className="bg-[#17171e] border border-[#2f2716] p-4 rounded-xl text-center space-y-1.5">

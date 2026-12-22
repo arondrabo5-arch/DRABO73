@@ -1,19 +1,19 @@
-// services/footballService.ts
 import crypto from "crypto";
 import dns from "dns";
 import https from "https";
 if (typeof dns.setDefaultResultOrder === "function") {
   dns.setDefaultResultOrder("ipv4first");
 }
-var FOOTBALL_DATA_BASE_URL = process.env.NODE_ENV === "test" && String(process.env.DRABO_TEST_FOOTBALL_BASE_URL || "").startsWith("http://127.0.0.1:") ? String(process.env.DRABO_TEST_FOOTBALL_BASE_URL).replace(/\/+$/, "") : "https://api.football-data.org/v4";
-var cacheStore = {};
-var CACHE_TTL_MATCHES_MS = 2 * 60 * 1e3;
-var CACHE_TTL_HISTORY_MS = 10 * 60 * 1e3;
-var CACHE_TTL_TEAM_LAST5_MS = 15 * 60 * 1e3;
-var CACHE_TTL_COMP_MS = 15 * 60 * 1e3;
-var CACHE_TTL_ANALYSIS_MS = 10 * 60 * 1e3;
-var CACHE_TTL_STATUS_MS = 2 * 60 * 1e3;
-var inFlightRequests = /* @__PURE__ */ new Map();
+const FOOTBALL_DATA_BASE_URL = process.env.NODE_ENV === "test" && String(process.env.DRABO_TEST_FOOTBALL_BASE_URL || "").startsWith("http://127.0.0.1:") ? String(process.env.DRABO_TEST_FOOTBALL_BASE_URL).replace(/\/+$/, "") : "https://api.football-data.org/v4";
+const cacheStore = {};
+const CACHE_TTL_MATCHES_MS = 4 * 60 * 1e3;
+const CACHE_TTL_HISTORY_MS = 20 * 60 * 1e3;
+const CACHE_TTL_TEAM_LAST5_MS = 30 * 60 * 1e3;
+const CACHE_TTL_COMP_MS = 30 * 60 * 1e3;
+const CACHE_TTL_ANALYSIS_MS = 20 * 60 * 1e3;
+const CACHE_TTL_STATUS_MS = 5 * 60 * 1e3;
+const MAX_STALE_FALLBACK_MS = 60 * 60 * 1e3;
+const inFlightRequests = /* @__PURE__ */ new Map();
 function runDeduplicated(dedupeKey, factory) {
   const existing = inFlightRequests.get(dedupeKey);
   if (existing) {
@@ -49,13 +49,28 @@ function setCached(key, data, ttlMs = CACHE_TTL_MATCHES_MS) {
     data
   };
 }
-var RATE_LIMIT_WINDOW_MS = 60 * 1e3;
-var MAX_OUTBOUND_PER_WINDOW = 9;
-var MIN_REQUEST_SPACING_MS = 350;
-var outboundTimestamps = [];
-var lastOutboundCallMs = 0;
-var upstreamCooldownUntilMs = 0;
-var rateLimitQueue = Promise.resolve();
+function getStaleCached(key, maxStaleMs = MAX_STALE_FALLBACK_MS) {
+  const entry = cacheStore[key];
+  if (!entry) return null;
+  const ageMs = Date.now() - entry.timestamp;
+  if (ageMs < maxStaleMs) {
+    return {
+      ...entry.data,
+      source: "stale_cache",
+      staleCache: true,
+      cacheAgeSeconds: Math.round(ageMs / 1e3),
+      cacheTtlSeconds: Math.round(entry.ttlMs / 1e3)
+    };
+  }
+  return null;
+}
+const RATE_LIMIT_WINDOW_MS = 60 * 1e3;
+const MAX_OUTBOUND_PER_WINDOW = 9;
+const MIN_REQUEST_SPACING_MS = 450;
+const outboundTimestamps = [];
+let lastOutboundCallMs = 0;
+let upstreamCooldownUntilMs = 0;
+let rateLimitQueue = Promise.resolve();
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -82,7 +97,7 @@ function getRateLimitSnapshot() {
     retryAt: waitSeconds > 0 ? new Date(now + waitSeconds * 1e3).toISOString() : null
   };
 }
-var preferHttpsIpv4 = false;
+let preferHttpsIpv4 = false;
 function scheduleFootballDataFetch(url, apiKey, contextLabel) {
   const run = async () => {
     const now = Date.now();
@@ -135,11 +150,16 @@ function scheduleFootballDataFetch(url, apiKey, contextLabel) {
           },
           signal: AbortSignal.timeout(1e4)
         });
+        const availableHeader = response.headers.get("X-Requests-Available-Minute");
+        const resetHeader = response.headers.get("Retry-After") || response.headers.get("X-RequestCounter-Reset");
+        const parsedReset = resetHeader ? Number(resetHeader) : NaN;
+        const parsedAvailable = availableHeader !== null ? Number(availableHeader) : NaN;
         if (response.status === 429) {
-          const retryAfterHeader = response.headers.get("Retry-After") || response.headers.get("X-RequestCounter-Reset");
-          const parsedSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-          const waitSec = Number.isFinite(parsedSec) && parsedSec > 0 ? Math.min(120, Math.max(5, Math.ceil(parsedSec))) : 60;
+          const waitSec = Number.isFinite(parsedReset) && parsedReset > 0 ? Math.min(120, Math.max(5, Math.ceil(parsedReset))) : 60;
           upstreamCooldownUntilMs = Date.now() + waitSec * 1e3;
+        } else if (Number.isFinite(parsedAvailable) && parsedAvailable <= 1) {
+          const waitSec = Number.isFinite(parsedReset) && parsedReset > 0 ? Math.min(65, Math.max(5, Math.ceil(parsedReset))) : 30;
+          upstreamCooldownUntilMs = Math.max(upstreamCooldownUntilMs, Date.now() + waitSec * 1e3);
         }
         return { kind: "response", response };
       } catch (err) {
@@ -175,11 +195,16 @@ function scheduleFootballDataFetch(url, apiKey, contextLabel) {
                   if (typeof v === "string") headersObj[k] = v;
                   else if (Array.isArray(v) && v.length > 0) headersObj[k] = v.join(", ");
                 }
+                const availHeader = headersObj["x-requests-available-minute"];
+                const retryHeader = headersObj["retry-after"] || headersObj["x-requestcounter-reset"];
+                const parsedSec = retryHeader ? Number(retryHeader) : NaN;
+                const parsedAvail = availHeader !== void 0 ? Number(availHeader) : NaN;
                 if (statusCode === 429) {
-                  const retryHeader = headersObj["retry-after"] || headersObj["x-requestcounter-reset"];
-                  const parsedSec = retryHeader ? Number(retryHeader) : NaN;
                   const waitSec = Number.isFinite(parsedSec) && parsedSec > 0 ? Math.min(120, Math.max(5, Math.ceil(parsedSec))) : 60;
                   upstreamCooldownUntilMs = Date.now() + waitSec * 1e3;
+                } else if (Number.isFinite(parsedAvail) && parsedAvail <= 1) {
+                  const waitSec = Number.isFinite(parsedSec) && parsedSec > 0 ? Math.min(65, Math.max(5, Math.ceil(parsedSec))) : 30;
+                  upstreamCooldownUntilMs = Math.max(upstreamCooldownUntilMs, Date.now() + waitSec * 1e3);
                 }
                 resolve({
                   kind: "response",
@@ -232,7 +257,7 @@ function scheduleFootballDataFetch(url, apiKey, contextLabel) {
   });
   return task;
 }
-var INVALID_TOKEN_PLACEHOLDERS = /* @__PURE__ */ new Set([
+const INVALID_TOKEN_PLACEHOLDERS = /* @__PURE__ */ new Set([
   "MY_API_KEY",
   "MY_FOOTBALL_DATA_API_KEY",
   "YOUR_API_KEY",
@@ -251,7 +276,7 @@ var INVALID_TOKEN_PLACEHOLDERS = /* @__PURE__ */ new Set([
   "DEMO",
   "<votre_cle_football_data_org>"
 ]);
-var FOOTBALL_API_ENV_KEYS = [
+const FOOTBALL_API_ENV_KEYS = [
   "FOOTBALL_DATA_API_KEY",
   "FOOTBALL_DATA_KEY",
   "FOOTBALL_DATA_TOKEN",
@@ -281,7 +306,7 @@ function sanitizeFootballApiKey(rawKey) {
     length: val.length
   };
 }
-var lastSeenTokenFingerprint = null;
+let lastSeenTokenFingerprint = null;
 function computeTokenFingerprint(key) {
   if (!key) return null;
   return crypto.createHash("sha256").update(key).digest("hex").slice(0, 8);
@@ -388,10 +413,21 @@ async function checkApiStatus(options = {}) {
   return runDeduplicated(options.bypassCache ? `${cacheKey}:refresh` : cacheKey, async () => {
     const fetched = await scheduleFootballDataFetch(`${FOOTBALL_DATA_BASE_URL}/competitions`, apiKey, "/competitions");
     if (fetched.kind === "rate_limited") {
+      const stale = getStaleCached(cacheKey);
+      if (stale) {
+        return {
+          ...stale,
+          rateLimited: true,
+          retryAfterSeconds: fetched.retryAfterSeconds,
+          retryAt: fetched.retryAt,
+          rateLimit: getRateLimitSnapshot(),
+          staleWarning: `Statut r\xE9el en cache servi temporairement (limite 9 req/min atteinte, reprise dans ${fetched.retryAfterSeconds}s).`
+        };
+      }
       return {
         configured: true,
         footballTokenConfigured: true,
-        connected: true,
+        connected: false,
         authHeader: "X-Auth-Token",
         envVarUsed: tokenMeta.envVarUsed,
         httpStatus: 429,
@@ -507,10 +543,21 @@ async function checkApiStatus(options = {}) {
         };
       } else if (res.status === 429) {
         const rl = getRateLimitSnapshot();
+        const stale = getStaleCached(cacheKey);
+        if (stale) {
+          return {
+            ...stale,
+            rateLimited: true,
+            retryAfterSeconds: rl.retryAfterSeconds || 60,
+            retryAt: rl.retryAt,
+            rateLimit: rl,
+            staleWarning: `Statut r\xE9el en cache servi temporairement (HTTP 429 football-data.org, reprise dans ${rl.retryAfterSeconds || 60}s).`
+          };
+        }
         return {
           configured: true,
           footballTokenConfigured: true,
-          connected: true,
+          connected: false,
           authHeader: "X-Auth-Token",
           authenticatedClient,
           envVarUsed: tokenMeta.envVarUsed,
@@ -807,6 +854,16 @@ async function fetchMatchesSingleWindow(dateFromStr, dateToStr, competitions, st
     const url = `${FOOTBALL_DATA_BASE_URL}/matches?${params.toString()}`;
     const fetched = await scheduleFootballDataFetch(url, apiKey, "/matches");
     if (fetched.kind === "rate_limited") {
+      const stale = getStaleCached(cacheKey);
+      if (stale) {
+        return {
+          ...stale,
+          rateLimited: true,
+          retryAfterSeconds: fetched.retryAfterSeconds,
+          retryAt: fetched.retryAt,
+          staleWarning: `Matchs r\xE9els en cache servis temporairement (HTTP 429 \xE9vit\xE9 \u2014 reprise dans ${fetched.retryAfterSeconds}s).`
+        };
+      }
       return {
         status: "ERROR",
         success: false,
@@ -907,6 +964,16 @@ async function fetchMatchesSingleWindow(dateFromStr, dateToStr, competitions, st
       } else if (res.status === 429) {
         const rl = getRateLimitSnapshot();
         const waitSec = rl.retryAfterSeconds || 60;
+        const stale = getStaleCached(cacheKey);
+        if (stale) {
+          return {
+            ...stale,
+            rateLimited: true,
+            retryAfterSeconds: waitSec,
+            retryAt: rl.retryAt,
+            staleWarning: `Matchs r\xE9els en cache servis temporairement (HTTP 429 football-data.org \u2014 reprise dans ${waitSec}s).`
+          };
+        }
         return {
           status: "ERROR",
           success: false,
@@ -1159,6 +1226,18 @@ async function getHistoryMatches(options = {}) {
   return runDeduplicated(cacheKey, async () => {
     const recentRes = await fetchMatchesWindow(midIso, tomorrowIso, options.competitions, "FINISHED", bypassCache);
     if (recentRes.status === "ERROR") {
+      if (recentRes.httpStatus === 429 || recentRes.error === "RATE_LIMIT_EXCEEDED") {
+        const staleHist = getStaleCached(cacheKey);
+        if (staleHist) {
+          return {
+            ...staleHist,
+            rateLimited: true,
+            retryAfterSeconds: recentRes.retryAfterSeconds,
+            retryAt: recentRes.retryAt,
+            staleWarning: `Historique r\xE9el en cache servi temporairement (HTTP 429 \u2014 reprise dans ${recentRes.retryAfterSeconds || 60}s).`
+          };
+        }
+      }
       return recentRes;
     }
     const rawCombined = [...recentRes.matches || []];
@@ -2245,10 +2324,10 @@ function poissonCdf(k, lambda) {
   }
   return Math.max(0, Math.min(1, sum));
 }
-var CORNERS_CACHE_TTL_MS = 30 * 60 * 1e3;
-var CORNERS_NEG_CACHE_TTL_MS = 10 * 60 * 1e3;
-var CORNERS_ERR_CACHE_TTL_MS = 2 * 60 * 1e3;
-var cornersRuntimeStats = {
+const CORNERS_CACHE_TTL_MS = 30 * 60 * 1e3;
+const CORNERS_NEG_CACHE_TTL_MS = 10 * 60 * 1e3;
+const CORNERS_ERR_CACHE_TTL_MS = 2 * 60 * 1e3;
+const cornersRuntimeStats = {
   apiCalls: 0,
   cacheHits: 0,
   lastFetchAtUtc: null,
@@ -3280,6 +3359,19 @@ async function getBulkAnalyses(limit = 25, options = {}) {
   return runDeduplicated(bypassCache ? `${bulkCacheKey}:refresh` : bulkCacheKey, async () => {
     const upcomingResult = await getUpcomingMatches({ bypassCache });
     if (upcomingResult.status === "ERROR") {
+      if (upcomingResult.httpStatus === 429 || upcomingResult.error === "RATE_LIMIT_EXCEEDED") {
+        const staleBulk = getStaleCached(bulkCacheKey);
+        if (staleBulk) {
+          return {
+            ...staleBulk,
+            rateLimited: true,
+            retryAfterSeconds: upcomingResult.retryAfterSeconds,
+            retryAt: upcomingResult.retryAt,
+            rateLimit: getRateLimitSnapshot(),
+            rateLimitNote: `Analyses r\xE9elles en cache servies temporairement (limite API atteinte, reprise dans ${upcomingResult.retryAfterSeconds || 60}s).`
+          };
+        }
+      }
       return {
         status: "ERROR",
         success: false,
@@ -3293,6 +3385,19 @@ async function getBulkAnalyses(limit = 25, options = {}) {
     }
     const historyResult = await getHistoryMatches({ bypassCache });
     if (historyResult.status === "ERROR") {
+      if (historyResult.httpStatus === 429 || historyResult.error === "RATE_LIMIT_EXCEEDED") {
+        const staleBulk = getStaleCached(bulkCacheKey);
+        if (staleBulk) {
+          return {
+            ...staleBulk,
+            rateLimited: true,
+            retryAfterSeconds: historyResult.retryAfterSeconds,
+            retryAt: historyResult.retryAt,
+            rateLimit: getRateLimitSnapshot(),
+            rateLimitNote: `Analyses r\xE9elles en cache servies temporairement (limite API atteinte, reprise dans ${historyResult.retryAfterSeconds || 60}s).`
+          };
+        }
+      }
       return {
         status: "ERROR",
         success: false,
@@ -3334,12 +3439,13 @@ async function getBulkAnalyses(limit = 25, options = {}) {
     const compDiagnostics = [];
     for (const code of compCodesNeeded) {
       const isCached = !bypassCache && Boolean(getCached(`comp_finished_${code}`, CACHE_TTL_COMP_MS));
-      if (!isCached && liveCalls >= 2) {
+      const snapBeforeComp = getRateLimitSnapshot();
+      if (!isCached && (liveCalls >= 2 || snapBeforeComp.requestsInCurrentMinute >= MAX_OUTBOUND_PER_WINDOW - 2)) {
         break;
       }
-      if (!isCached && getRateLimitSnapshot().cooldownActive) {
+      if (!isCached && snapBeforeComp.cooldownActive) {
         rateLimitHit = true;
-        retryAfterSeconds = getRateLimitSnapshot().retryAfterSeconds;
+        retryAfterSeconds = snapBeforeComp.retryAfterSeconds;
         break;
       }
       const compRes = await fetchCompetitionFinishedMatches(code, { bypassCache });
@@ -3402,7 +3508,7 @@ async function getBulkAnalyses(limit = 25, options = {}) {
     return { ...payload, source: "live" };
   });
 }
-var SUPPORTED_STANDINGS_COMPETITIONS = [
+const SUPPORTED_STANDINGS_COMPETITIONS = [
   { code: "PL", name: "Premier League" },
   { code: "FL1", name: "Ligue 1" },
   { code: "PD", name: "Primera Division (LaLiga)" },
@@ -3414,7 +3520,7 @@ var SUPPORTED_STANDINGS_COMPETITIONS = [
   { code: "CL", name: "UEFA Champions League" },
   { code: "BSA", name: "Brasileir\xE3o S\xE9rie A" }
 ];
-var ALLOWED_STANDINGS_CODES = new Set(SUPPORTED_STANDINGS_COMPETITIONS.map((c) => c.code));
+const ALLOWED_STANDINGS_CODES = new Set(SUPPORTED_STANDINGS_COMPETITIONS.map((c) => c.code));
 async function getCompetitionStandings(rawCompetitionCode = "PL", options) {
   const code = String(rawCompetitionCode || "PL").trim().toUpperCase();
   if (!/^[A-Z0-9]{2,6}$/.test(code) || !ALLOWED_STANDINGS_CODES.has(code)) {

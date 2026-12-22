@@ -706,12 +706,23 @@ app.get('/api/status', async (req, res) => {
 /**
  * Vérification de santé & diagnostic serveur (/api/health)
  */
+function resolveFrontendBuildPath(): string {
+  const candidates = [
+    path.resolve(__dirname, 'dist', 'public'),
+    path.resolve(__dirname, 'dist'),
+    path.resolve(process.cwd(), 'dist', 'public'),
+    path.resolve(process.cwd(), 'dist'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'index.html'))) {
+      return candidate;
+    }
+  }
+  return path.resolve(__dirname, 'dist');
+}
+
 app.get('/api/health', (_req, res) => {
-  const distPublic = path.resolve(__dirname, 'dist', 'public');
-  const distRoot = path.resolve(__dirname, 'dist');
-  const activeDist = fs.existsSync(path.join(distPublic, 'index.html'))
-    ? distPublic
-    : distRoot;
+  const activeDist = resolveFrontendBuildPath();
   const frontendBuilt = fs.existsSync(path.join(activeDist, 'index.html'));
   const authMeta = getOwnerAuthMeta();
 
@@ -2439,16 +2450,28 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPublicPath = path.resolve(__dirname, 'dist', 'public');
-    const distRootPath = path.resolve(__dirname, 'dist');
-    const frontendBuildPath = fs.existsSync(path.join(distPublicPath, 'index.html'))
-      ? distPublicPath
-      : distRootPath;
-    const indexHtmlPath = path.join(frontendBuildPath, 'index.html');
+    let frontendBuildPath = resolveFrontendBuildPath();
+    let indexHtmlPath = path.join(frontendBuildPath, 'index.html');
+
+    if (!fs.existsSync(indexHtmlPath)) {
+      console.warn('[DRABO73] dist/index.html introuvable au démarrage — lancement automatique de vite build...');
+      try {
+        const { build } = await import('vite');
+        await build({ root: __dirname });
+        frontendBuildPath = resolveFrontendBuildPath();
+        indexHtmlPath = path.join(frontendBuildPath, 'index.html');
+        console.log(`[DRABO73] Frontend compilé automatiquement dans : ${frontendBuildPath}`);
+      } catch (buildErr) {
+        console.error('[DRABO73] Échec de la compilation automatique Vite :', buildErr);
+      }
+    }
 
     app.use(express.static(frontendBuildPath, { index: false }));
     app.use(express.static(path.resolve(__dirname, 'public'), { index: false }));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/assets/')) {
+        return res.status(404).type('text/plain').send('Asset introuvable');
+      }
       if (fs.existsSync(indexHtmlPath)) {
         return res.sendFile(indexHtmlPath);
       }
