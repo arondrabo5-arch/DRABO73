@@ -2,7 +2,7 @@ name: Build DRABO73 APK (Android 12+)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, fifa-esports ]
   workflow_dispatch:
 
 jobs:
