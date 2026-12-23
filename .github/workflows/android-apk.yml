@@ -12,24 +12,36 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract and verify Android V4.0.1 sources (64 files)
+      - name: Checkout Android V4.0.1 source repository
+        uses: actions/checkout@v4
+        with:
+          repository: arondrabo5-arch/DRABO73-ANDROID
+          ref: main
+          path: android_build
+
+      - name: Verify and apply safe Kotlin compile correction
+        working-directory: android_build
         run: |
-          rm -rf android_build
-          mkdir -p android_build
-          ZIP_FILE=$(ls -1t public/DRABO73-ANDROID-V4.0.1*.zip DRABO73-ANDROID-V4.0.1*.zip public/DRABO73-ANDROID-V4.0.0*.zip DRABO73-ANDROID-V4.0.0*.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERREUR: Aucune archive DRABO73-ANDROID-V4.0.1*.zip / V4.0.0*.zip trouvée."
-            exit 1
-          fi
-          echo "Extraction de $ZIP_FILE..."
-          python3 -m zipfile -e "$ZIP_FILE" android_build
-          grep -q 'applicationId = "com.drabo73.vip.pronos"' android_build/app/build.gradle.kts
-          grep -q 'versionCode = 11' android_build/app/build.gradle.kts
-          grep -q 'versionName = "4.0.1"' android_build/app/build.gradle.kts
-          grep -q 'https://drabo73-we6c.onrender.com' android_build/app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt
-          grep -q 'MatchAnalysisCalculator' android_build/app/src/main/java/com/drabo73/vip/pronos/data/model/MatchAnalysis.kt
-          grep -q 'var autoMatchAnalysis: MatchAnalysis? = null' android_build/app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
-          grep -q 'signature_motto' android_build/app/src/main/res/values/strings.xml
+          test -f app/build.gradle.kts
+          grep -q 'applicationId = "com.drabo73.vip.pronos"' app/build.gradle.kts
+          grep -q 'versionCode = 11' app/build.gradle.kts
+          grep -q 'versionName = "4.0.1"' app/build.gradle.kts
+          grep -q 'https://drabo73-we6c.onrender.com' app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt
+          grep -q 'MatchAnalysisCalculator' app/src/main/java/com/drabo73/vip/pronos/data/model/MatchAnalysis.kt
+          grep -q 'var autoMatchAnalysis: MatchAnalysis? = null' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
+          grep -q 'val cornersAvailable: Boolean = false' app/src/main/java/com/drabo73/vip/pronos/data/model/PronoTicket.kt
+          grep -q 'signature_motto' app/src/main/res/values/strings.xml
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt")
+          s = p.read_text()
+          old = '?: (lH + lA),'
+          if old in s:
+              s = s.replace(old, '?: 0.0,', 1)
+              p.write_text(s)
+          if '?: (lH + lA),' in p.read_text():
+              raise SystemExit("Correction du fallback expectedTotalGoals non appliquée")
+          PY
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
