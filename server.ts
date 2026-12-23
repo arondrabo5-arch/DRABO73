@@ -8,6 +8,7 @@ import path from 'path';
 import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
 import * as footballService from './services/footballService.ts';
+import * as fifaService from './services/fifaService.ts';
 import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
@@ -2523,6 +2524,32 @@ app.post('/api/github/sync', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Échec de la synchronisation GitHub.' });
+  }
+});
+
+
+/**
+ * FIFA / EA SPORTS FC — données officielles PandaScore, clé serveur uniquement.
+ * Aucun score ou pronostic n'est inventé.
+ */
+app.get('/api/fifa/diagnostic', (_req, res) => {
+  return res.json(fifaService.getFifaDiagnostic());
+});
+
+app.get(['/api/fifa/matches/upcoming', '/api/fifa/matches/running', '/api/fifa/matches/past'], async (req, res) => {
+  const mode = req.path.endsWith('/running') ? 'running' : req.path.endsWith('/past') ? 'past' : 'upcoming';
+  try {
+    const result = await fifaService.getFifaMatches(mode, req.query);
+    const statusCode = result.status === 'OK' ? 200 : (result.httpStatus || 503);
+    return res.status(statusCode).json(result);
+  } catch (err: any) {
+    return res.status(502).json({
+      status: 'ERROR',
+      success: false,
+      error: 'PANDASCORE_REQUEST_FAILED',
+      message: err?.message || 'Impossible de récupérer les données EA SPORTS FC.',
+      matches: []
+    });
   }
 });
 
