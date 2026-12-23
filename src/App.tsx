@@ -7,6 +7,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GitHubConnectPanel } from './components/GitHubConnectPanel';
 import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat } from './components/CornersPoissonCard';
 import { PromoCodesBar } from './components/PromoCodesBar';
+import { FifaEsportsPanel } from './components/FifaEsportsPanel';
 import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
 import {
   Download,
@@ -1679,8 +1680,9 @@ export default function App() {
   }, [handleGithubStatusChange]);
 
   // Écran du smartphone DRABO73 (9 fonctionnalités complètes + routage SPA direct)
-  const [phoneScreen, setPhoneScreen] = useState<'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'>(() => {
+  const [phoneScreen, setPhoneScreen] = useState<'home' | 'matches' | 'fifa' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'>(() => {
     const p = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
+    if (p.startsWith('/fifa')) return 'fifa';
     if (p.startsWith('/matches') || p.startsWith('/matchs')) return 'matches';
     if (p.startsWith('/analyses')) return 'analyses';
     if (p.startsWith('/pronos')) return 'pronos';
@@ -3347,7 +3349,7 @@ export default function App() {
 
   // Navigation fluide et réactive entre les 9 écrans
   const navigateToPhoneScreen = (
-    targetScreen: 'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'
+    targetScreen: 'home' | 'matches' | 'fifa' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'
   ) => {
     setShowPhoneMenu(false);
     setPhoneScreen(targetScreen);
@@ -3712,9 +3714,9 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 9 Raccourcis Rapides de navigation du smartphone */}
+                {/* Raccourcis rapides de navigation du smartphone */}
                 <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-gray-400 mb-2">9 Écrans de l&apos;application :</div>
+                  <div className="text-xs font-bold text-gray-400 mb-2">10 Écrans de l&apos;application :</div>
                   <div className="grid grid-cols-3 gap-1.5 text-[11px]">
                     <button
                       onClick={() => navigateToPhoneScreen('home')}
@@ -3727,6 +3729,12 @@ export default function App() {
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'matches' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
                       2. Football
+                    </button>
+                    <button
+                      onClick={() => navigateToPhoneScreen('fifa')}
+                      className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'fifa' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
+                    >
+                      3. FIFA Esports
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('analyses')}
@@ -3925,6 +3933,8 @@ export default function App() {
                         {([
                           { id: 'home', label: '1. Accueil', sub: 'Grandes rencontres' },
                           { id: 'matches', label: '2. Football', sub: 'Matchs par ligue' },
+                          { id: 'fifa', label: '3. FIFA Esports', sub: 'EA SPORTS FC • PandaScore' },
+                          
                           { id: 'analyses', label: '3. Analyses 5M', sub: 'Modèle Poisson réel' },
                           { id: 'vip', label: '4. Espace VIP', sub: isOwnerAdmin ? 'Admin À Vie' : 'Pass FCFA' },
                           { id: 'pronos', label: '5. Combinés', sub: 'Sécurité / Duo / Trio' },
@@ -4514,7 +4524,9 @@ export default function App() {
                     })()}
 
                     {/* 2. FOOTBALL — MATCHS OFFICIELS PAR DATE & CHAMPIONNAT (football-data.org v4) */}
-                    {phoneScreen === 'matches' && (() => {
+                    {phoneScreen === 'fifa' && <FifaEsportsPanel />}
+
+        {phoneScreen === 'matches' && (() => {
                       const combinedMap = new Map<number, RealMatch>();
                       for (const m of matches) {
                         if (m?.id) combinedMap.set(m.id, m);
