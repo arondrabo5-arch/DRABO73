@@ -803,7 +803,8 @@ async function runTests() {
       assert.ok(!constantsKt.includes(forbidden), `Constants.kt dans l'archive Android ne doit plus contenir ${forbidden}`);
     }
     const buildGradleKts = execFileSync('unzip', ['-p', androidZipPath, 'app/build.gradle.kts'], { encoding: 'utf8' });
-    assert.ok(buildGradleKts.includes('versionCode = 10'), 'app/build.gradle.kts dans l\'archive Android doit avoir versionCode = 10');
+    assert.ok(buildGradleKts.includes('versionCode = 11'), 'app/build.gradle.kts dans l\'archive Android doit avoir versionCode = 11');
+    assert.ok(buildGradleKts.includes('versionName = "4.0.1"'), 'app/build.gradle.kts dans l\'archive Android doit avoir versionName = "4.0.1"');
     assert.ok(buildGradleKts.includes('applicationId = "com.drabo73.vip.pronos"') && !buildGradleKts.includes('applicationIdSuffix'), 'app/build.gradle.kts doit utiliser exactement le package com.drabo73.vip.pronos sans suffixe .debug');
     assert.ok(buildGradleKts.includes('minSdk = 24') && buildGradleKts.includes('targetSdk = 34'), 'app/build.gradle.kts doit couvrir Android 12 à Android 14 (targetSdk 34)');
     const stringsXml = execFileSync('unzip', ['-p', androidZipPath, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
@@ -1852,13 +1853,17 @@ print(f"XML_OK:{len(xml_files)}")
     assert.deepEqual(fullCorners.overUnderLines.map((l) => l.line), [6.5, 7.5, 8.5, 9.5, 10.5, 11.5]);
     const expectedCornerLabels = [
       'Plus de 6.5 corners',
+      'Moins de 6.5 corners',
       'Plus de 7.5 corners',
+      'Moins de 7.5 corners',
       'Plus de 8.5 corners',
-      'Plus de 9.5 corners',
-      'Plus de 10.5 corners',
       'Moins de 8.5 corners',
+      'Plus de 9.5 corners',
       'Moins de 9.5 corners',
+      'Plus de 10.5 corners',
       'Moins de 10.5 corners',
+      'Plus de 11.5 corners',
+      'Moins de 11.5 corners',
     ];
     assert.deepEqual(fullCorners.requestedMarkets.map((m) => m.label), expectedCornerLabels);
     for (let i = 0; i < fullCorners.overUnderLines.length; i++) {
@@ -2594,6 +2599,723 @@ print(f"XML_OK:{len(xml_files)}")
       assert.ok(promoBarSrc.includes(token), `PromoCodesBar.tsx doit contenir « ${token} »`);
     }
     console.log('PASS 23: Corners - Poisson (7.5→11.5, Moins de 9.5, 1/X/2), Tirs/Tirs cadrés/Cartons jaunes, saisie manuelle instantanée & bandeau codes promo (1XBET DRABO73 / BETWINNER DRABO73BF / WhatsApp) vérifiés');
+
+    // 24. Recherche d'équipes (/api/teams/search) & Analyse Personnalisée (/api/analyses/custom)
+    const P24_PORT = TEST_PORT + 24;
+    const P24_URL = `http://127.0.0.1:${P24_PORT}`;
+    const P24_DATA = path.join(os.tmpdir(), `drabo73-p24-${process.pid}`);
+    const P24_KEY = '0123456789abcdef0123456789abcdef';
+    fs.mkdirSync(P24_DATA, { recursive: true });
+
+    const makeFinished = (id, daysAgo, hId, hName, aId, aName, gh, ga) => ({
+      id,
+      utcDate: new Date(Date.now() - daysAgo * 86400000).toISOString(),
+      status: 'FINISHED',
+      competition: { name: 'Mock League' },
+      homeTeam: { id: hId, name: hName, shortName: hName, tld: '' },
+      awayTeam: { id: aId, name: aName, shortName: aName, tld: '' },
+      score: { fullTime: { home: gh, away: ga }, halfTime: { home: Math.min(gh, 1), away: Math.min(ga, 1) } }
+    });
+
+    const mockCustomTeams = [
+      { id: 86, name: 'Real Madrid CF', shortName: 'Real Madrid', tla: 'RMA', crest: 'https://crests.football-data.org/86.png' },
+      { id: 81, name: 'FC Barcelona', shortName: 'Barça', tla: 'FCB', crest: 'https://crests.football-data.org/81.png' },
+      { id: 65, name: 'Manchester City FC', shortName: 'Man City', tla: 'MCI', crest: 'https://crests.football-data.org/65.png' },
+      { id: 66, name: 'Manchester United FC', shortName: 'Man United', tla: 'MUN', crest: 'https://crests.football-data.org/66.png' },
+      { id: 777, name: 'Partial Club FC', shortName: 'Partial', tla: 'PAR', crest: null },
+      { id: 888, name: 'Tiny History FC', shortName: 'Tiny', tla: 'TNY', crest: null }
+    ];
+
+    const mockCustomServer = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      assert.equal(req.headers['x-auth-token'], P24_KEY, 'X-Auth-Token doit être transmis au serveur football-data.org');
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Requests-Available-Minute': '9' });
+      if (u.pathname.endsWith('/teams')) {
+        res.end(JSON.stringify({ teams: mockCustomTeams }));
+        return;
+      }
+      if (u.pathname === '/v4/teams/86/matches' || u.pathname === '/teams/86/matches') {
+        res.end(JSON.stringify({
+          matches: [
+            makeFinished(101, 2, 86, 'Real Madrid CF', 10, 'Opp1', 3, 1),
+            makeFinished(102, 5, 11, 'Opp2', 86, 'Real Madrid CF', 0, 2),
+            makeFinished(103, 9, 86, 'Real Madrid CF', 12, 'Opp3', 2, 1),
+            makeFinished(104, 13, 13, 'Opp4', 86, 'Real Madrid CF', 1, 1),
+            makeFinished(105, 17, 86, 'Real Madrid CF', 14, 'Opp5', 4, 0)
+          ]
+        }));
+        return;
+      }
+      if (u.pathname === '/v4/teams/81/matches' || u.pathname === '/teams/81/matches') {
+        res.end(JSON.stringify({
+          matches: [
+            makeFinished(201, 3, 81, 'FC Barcelona', 20, 'BOpp1', 2, 0),
+            makeFinished(202, 6, 21, 'BOpp2', 81, 'FC Barcelona', 1, 2),
+            makeFinished(203, 10, 81, 'FC Barcelona', 22, 'BOpp3', 3, 2),
+            makeFinished(204, 14, 23, 'BOpp4', 81, 'FC Barcelona', 2, 1),
+            makeFinished(205, 18, 81, 'FC Barcelona', 24, 'BOpp5', 1, 0)
+          ]
+        }));
+        return;
+      }
+      if (u.pathname === '/v4/teams/777/matches' || u.pathname === '/teams/777/matches') {
+        res.end(JSON.stringify({
+          matches: [
+            makeFinished(301, 2, 777, 'Partial Club FC', 30, 'POpp1', 2, 1),
+            makeFinished(302, 6, 31, 'POpp2', 777, 'Partial Club FC', 0, 1),
+            makeFinished(303, 10, 777, 'Partial Club FC', 32, 'POpp3', 1, 1)
+          ]
+        }));
+        return;
+      }
+      if (u.pathname === '/v4/teams/888/matches' || u.pathname === '/teams/888/matches') {
+        res.end(JSON.stringify({
+          matches: [
+            makeFinished(401, 3, 888, 'Tiny History FC', 40, 'TOpp1', 1, 0)
+          ]
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ matches: [] }));
+    });
+    await new Promise((resolve) => mockCustomServer.listen(0, '127.0.0.1', resolve));
+    const mockCustomUrl = `http://127.0.0.1:${mockCustomServer.address().port}`;
+
+    const p24Proc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DRABO_USE_DIST: 'true',
+        PORT: String(P24_PORT),
+        DATA_DIR: P24_DATA,
+        FOOTBALL_DATA_API_KEY: P24_KEY,
+        DRABO_TEST_FOOTBALL_BASE_URL: mockCustomUrl,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitForServer(P24_URL);
+
+      // 24a. Team search real & not found
+      const srReal = await fetch(`${P24_URL}/api/teams/search?q=Real%20Madrid`);
+      assert.equal(srReal.status, 200);
+      const srRealText = await srReal.text();
+      assert.ok(!srRealText.includes(P24_KEY), 'FOOTBALL_DATA_API_KEY ne doit jamais fuiter dans /api/teams/search');
+      const srRealJson = JSON.parse(srRealText);
+      assert.equal(srRealJson.status, 'OK');
+      assert.ok(srRealJson.teams.some((t) => t.id === 86 && t.name === 'Real Madrid CF'));
+
+      const srNone = await fetch(`${P24_URL}/api/teams/search?q=EquipeInventeeXYZ`);
+      const srNoneJson = await srNone.json();
+      assert.equal(srNoneJson.teams.length, 0, 'Aucune équipe fictive ne doit être inventée');
+
+      // 24b. Not found -> HTTP 404 & Same team -> HTTP 400
+      const nfRes = await fetch(`${P24_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Real Madrid', away: 'EquipeInventeeXYZ' })
+      });
+      assert.equal(nfRes.status, 404);
+
+      const sameRes = await fetch(`${P24_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Real Madrid', away: 'Real Madrid' })
+      });
+      assert.equal(sameRes.status, 400);
+
+      // 24c. Ambiguous similar team names
+      const ambRes = await fetch(`${P24_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Manchester', away: 'FC Barcelona' })
+      });
+      assert.equal(ambRes.status, 200);
+      const ambJson = await ambRes.json();
+      assert.equal(ambJson.status, 'AMBIGUOUS');
+      assert.ok(ambJson.homeCandidates.length >= 2);
+
+      // 24d. Full 5/5 custom analysis
+      const customOkRes = await fetch(`${P24_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Real Madrid', away: 'FC Barcelona' })
+      });
+      assert.equal(customOkRes.status, 200);
+      const customOkText = await customOkRes.text();
+      assert.ok(!customOkText.includes(P24_KEY), 'FOOTBALL_DATA_API_KEY ne doit jamais fuiter dans /api/analyses/custom');
+      const customOk = JSON.parse(customOkText);
+      assert.equal(customOk.status, 'OK');
+      assert.equal(customOk.success, true);
+      assert.equal(customOk.homeTeam.id, 86);
+      assert.equal(customOk.awayTeam.id, 81);
+      assert.equal(customOk.reliability.complete5Matches, true);
+      assert.equal(customOk.reliability.reliable, true);
+      assert.ok(customOk.analysis.probabilities.homeWin.endsWith('%'));
+      assert.ok(customOk.analysis.doubleChance.choice1X.estimatedProbability.endsWith('%'));
+      assert.ok(customOk.analysis.goalsEstimation.over1_5.endsWith('%'));
+      assert.ok(customOk.analysis.goalsEstimation.over2_5.endsWith('%'));
+      assert.ok(customOk.analysis.goalsEstimation.bttsYes.endsWith('%'));
+      assert.equal(customOk.analysis.exactScoresEstimated.length, 3);
+      assert.ok(customOk.disclaimer.includes('non') || customOk.disclaimer.includes('jamais des garanties'));
+    } finally {
+      p24Proc.kill('SIGKILL');
+      fs.rmSync(P24_DATA, { recursive: true, force: true });
+    }
+
+    // 24e. Partial (< 5 matches) & Insufficient (< 2 matches) dans une fenêtre quota propre
+    const P24B_PORT = TEST_PORT + 25;
+    const P24B_URL = `http://127.0.0.1:${P24B_PORT}`;
+    const P24B_DATA = path.join(os.tmpdir(), `drabo73-p24b-${process.pid}`);
+    fs.mkdirSync(P24B_DATA, { recursive: true });
+    const p24bProc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DRABO_USE_DIST: 'true',
+        PORT: String(P24B_PORT),
+        DATA_DIR: P24B_DATA,
+        FOOTBALL_DATA_API_KEY: P24_KEY,
+        DRABO_TEST_FOOTBALL_BASE_URL: mockCustomUrl,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitForServer(P24B_URL);
+
+      const partialRes = await fetch(`${P24B_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Partial Club FC', away: 'FC Barcelona' })
+      });
+      const partialJson = await partialRes.json();
+      assert.equal(partialJson.status, 'OK');
+      assert.equal(partialJson.reliability.complete5Matches, false);
+      assert.equal(partialJson.reliability.reliable, false);
+      assert.ok(partialJson.reliability.warning && partialJson.reliability.warning.includes('3/5'));
+
+      const insuffRes = await fetch(`${P24B_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Tiny History FC', away: 'FC Barcelona' })
+      });
+      const insuffJson = await insuffRes.json();
+      assert.equal(insuffJson.status, 'OK');
+      assert.equal(insuffJson.analysis.insufficientData, true);
+      assert.equal(insuffJson.reliability.reliable, false);
+
+      // 24f. Android ZIP includes custom analysis UI & repo methods (v4.0.1 / versionCode 11)
+      const zip24 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.0-REPARE.zip');
+      const frag24 = execFileSync('unzip', ['-p', zip24, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
+      const xml24 = execFileSync('unzip', ['-p', zip24, 'app/src/main/res/layout/fragment_pronos.xml'], { encoding: 'utf8' });
+      const repo24 = execFileSync('unzip', ['-p', zip24, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
+      assert.ok(xml24.includes('cardCustomAnalysis') && xml24.includes('ANALYSE PERSONNALISÉE'));
+      assert.ok(frag24.includes('setupCustomAnalysisCard') && frag24.includes('analyzeCustomMatchup'));
+      assert.ok(repo24.includes('suspend fun analyzeCustomMatchup') && repo24.includes('/api/analyses/custom'));
+    } finally {
+      p24bProc.kill('SIGKILL');
+      mockCustomServer.close();
+      fs.rmSync(P24B_DATA, { recursive: true, force: true });
+    }
+    console.log('PASS 24: Analyse Personnalisée (/api/teams/search & /api/analyses/custom : 5/5 réel, ambigu, 404, 400 même équipe, partiel <5, insuffisant <2, zéro fuite API key, Android v4.0.1 / versionCode 11)');
+
+    // 25. Plus de pronostics quotidiens : fenêtre 10j, 13 compétitions, aucune troncature à 25, classement par fiabilité et résumé honnête
+    const { SUPPORTED_STANDINGS_COMPETITIONS: comps25, classifyAnalysisReliability: classify25 } = await import('../services/footballService.ts');
+    assert.equal(comps25.length, 13, 'SUPPORTED_STANDINGS_COMPETITIONS doit couvrir les 13 compétitions officielles football-data.org V4');
+    for (const reqCode of ['PL', 'FL1', 'PD', 'SA', 'BL1', 'PPL', 'DED', 'ELC', 'CL', 'BSA', 'CLI', 'EC', 'WC']) {
+      assert.ok(comps25.some((c) => c.code === reqCode), `Compétition manquante : ${reqCode}`);
+    }
+    assert.equal(classify25({ insufficientData: true }).reliabilityTier, 'INSUFFISANTE');
+    assert.equal(classify25({ insufficientData: false, hasComplete5History: true, confidence: { percentage: 82 } }).reliabilityTier, 'HAUTE');
+    assert.equal(classify25({ insufficientData: false, hasComplete5History: true, confidence: { percentage: 64 } }).reliabilityTier, 'MODEREE');
+    assert.equal(classify25({ insufficientData: false, hasComplete5History: false, sampleSizes: { homeFinishedMatches: 2, awayFinishedMatches: 2 }, confidence: { percentage: 48 } }).reliabilityTier, 'LIMITEE');
+
+    const P25_PORT = TEST_PORT + 26;
+    const P25_URL = `http://127.0.0.1:${P25_PORT}`;
+    const P25_DATA = path.join(os.tmpdir(), `drabo73-p25-${process.pid}`);
+    const P25_KEY = 'fedcba9876543210fedcba9876543210';
+    fs.mkdirSync(P25_DATA, { recursive: true });
+
+    const compsList25 = [
+      { code: 'PL', name: 'Premier League' },
+      { code: 'PD', name: 'Primera Division' },
+      { code: 'SA', name: 'Serie A' },
+      { code: 'PPL', name: 'Primeira Liga' },
+    ];
+    const upcoming32 = [];
+    const finishedPool25 = [];
+    const todayIso25 = new Date().toISOString().slice(0, 10);
+    for (let i = 0; i < 32; i++) {
+      const comp = compsList25[i % 4];
+      const hId = 5000 + i * 2;
+      const aId = 5001 + i * 2;
+      const dayOffset = i < 6 ? 0 : (i % 9) + 1;
+      const utcDate = new Date(Date.now() + dayOffset * 86400000 + 3600000).toISOString();
+      upcoming32.push({
+        id: 70000 + i,
+        utcDate,
+        status: 'SCHEDULED',
+        competition: { id: 2000 + (i % 4), code: comp.code, name: comp.name },
+        homeTeam: { id: hId, name: `TeamH${i}`, shortName: `TH${i}`, tla: `H${i}` },
+        awayTeam: { id: aId, name: `TeamA${i}`, shortName: `TA${i}`, tla: `A${i}` },
+      });
+      // Varier la complétude historique pour tester HAUTE (5M), LIMITÉE (2M) et INSUFFISANTE (0M)
+      const histCount = i < 12 ? 5 : i < 24 ? 2 : 0;
+      for (let j = 0; j < histCount; j++) {
+        finishedPool25.push({
+          id: 80000 + i * 20 + j,
+          utcDate: new Date(Date.now() - (j + 2) * 86400000).toISOString(),
+          status: 'FINISHED',
+          competition: { id: 2000 + (i % 4), code: comp.code, name: comp.name },
+          homeTeam: { id: hId, name: `TeamH${i}` },
+          awayTeam: { id: 9000 + j, name: `OppH${j}` },
+          score: { fullTime: { home: 2, away: 1 }, halfTime: { home: 1, away: 0 } },
+        });
+        finishedPool25.push({
+          id: 85000 + i * 20 + j,
+          utcDate: new Date(Date.now() - (j + 2) * 86400000).toISOString(),
+          status: 'FINISHED',
+          competition: { id: 2000 + (i % 4), code: comp.code, name: comp.name },
+          homeTeam: { id: 9500 + j, name: `OppA${j}` },
+          awayTeam: { id: aId, name: `TeamA${i}` },
+          score: { fullTime: { home: 1, away: 1 }, halfTime: { home: 0, away: 1 } },
+        });
+      }
+    }
+
+    const mock25Server = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Requests-Available-Minute': '9' });
+      if (u.searchParams.get('status') === 'FINISHED') {
+        res.end(JSON.stringify({ matches: finishedPool25 }));
+        return;
+      }
+      if (u.pathname.endsWith('/matches')) {
+        res.end(JSON.stringify({ matches: upcoming32 }));
+        return;
+      }
+      res.end(JSON.stringify({ matches: [] }));
+    });
+    await new Promise((resolve) => mock25Server.listen(0, '127.0.0.1', resolve));
+    const mock25Url = `http://127.0.0.1:${mock25Server.address().port}`;
+
+    const p25Proc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DRABO_USE_DIST: 'true',
+        PORT: String(P25_PORT),
+        DATA_DIR: P25_DATA,
+        FOOTBALL_DATA_API_KEY: P25_KEY,
+        DRABO_TEST_FOOTBALL_BASE_URL: mock25Url,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitForServer(P25_URL);
+
+      const up25 = await (await fetch(`${P25_URL}/api/matches/upcoming`)).json();
+      assert.equal(up25.windowDays, 10, '/api/matches/upcoming doit utiliser une fenêtre de 10 jours par défaut');
+      assert.equal(up25.total, 32);
+      assert.equal(up25.competitionsCount, 4);
+      assert.ok(up25.todayCount >= 6, `Au moins 6 matchs attendus aujourd'hui (${todayIso25}), reçu ${up25.todayCount}`);
+
+      // Appel PUBLIC (non-admin) -> doit retourner TOUS les 32 matchs (plus de troncature à 25 !)
+      const an25 = await (await fetch(`${P25_URL}/api/analyses`)).json();
+      assert.equal(an25.status, 'OK');
+      assert.equal(an25.windowDays, 10);
+      assert.equal(an25.analyses.length, 32, 'Tous les 32 matchs réels doivent être analysés (aucune troncature à 25)');
+      assert.equal(an25.summary.totalUpcoming, 32);
+      assert.equal(an25.summary.totalAnalyzed, 32);
+      assert.equal(an25.summary.analyzableCount, 24);
+      assert.equal(an25.summary.insufficientCount, 8);
+      assert.equal(an25.summary.competitionsCount, 4);
+      const rSum = an25.summary.byReliability;
+      assert.equal(rSum.HAUTE + rSum.MODEREE + rSum.LIMITEE + rSum.INSUFFISANTE, 32);
+      // Vérification du tri strict par fiabilité croissante (1 -> 2 -> 3 -> 4)
+      for (let i = 1; i < an25.analyses.length; i++) {
+        assert.ok(
+          an25.analyses[i - 1].reliabilityRank <= an25.analyses[i].reliabilityRank,
+          'Les analyses doivent être triées par niveau de fiabilité (HAUTE -> MODÉRÉE -> LIMITÉE -> INSUFFISANTE)'
+        );
+      }
+
+      // Android ZIP bulkLimit=200
+      const zip25 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.0-REPARE.zip');
+      const repo25 = execFileSync('unzip', ['-p', zip25, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
+      assert.ok(repo25.includes('val bulkLimit = 200'), 'Android PronoRepository.kt doit demander bulkLimit = 200');
+    } finally {
+      p25Proc.kill('SIGKILL');
+      mock25Server.close();
+      fs.rmSync(P25_DATA, { recursive: true, force: true });
+    }
+    console.log('PASS 25: Plus de pronostics quotidiens (fenêtre 10j, 13 compétitions, 32/32 matchs analysés sans troncature, tri strict HAUTE→MODÉRÉE→LIMITÉE→INSUFFISANTE, résumé honnête, Android bulkLimit=200)');
+
+    // 26. CORNERS VIP complet : 6 seuils (6.5→11.5), ACCOUNT_SUSPENDED, Analyse personnalisée avec corners réels, Combinés CORNERS VIP, UI & Android ZIP
+    const P26_PORT = TEST_PORT + 12;
+    const P26_URL = `http://127.0.0.1:${P26_PORT}`;
+    const P26_DATA = path.join(os.tmpdir(), `drabo73-p26-${process.pid}`);
+    fs.mkdirSync(P26_DATA, { recursive: true });
+    let p26Suspended = false;
+    const P26_KEY = 'MOCK_APIFOOTBALL_KEY_26_NEVER_LEAK_XYZ';
+
+    const makeP26FinishedMatch = (id, hId, hName, aId, aName, hGoals, aGoals) => ({
+      id,
+      utcDate: '2026-12-10T18:00:00Z',
+      status: 'FINISHED',
+      competition: { code: 'FL1', name: 'Ligue 1' },
+      homeTeam: { id: hId, name: hName, shortName: hName, tla: hName.slice(0, 3).toUpperCase() },
+      awayTeam: { id: aId, name: aName, shortName: aName, tla: aName.slice(0, 3).toUpperCase() },
+      score: { fullTime: { home: hGoals, away: aGoals }, halfTime: { home: 1, away: 0 } }
+    });
+
+    const mockFd26 = http.createServer((req, res) => {
+      const u = String(req.url || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (u.includes('/competitions/PL/teams') || u.includes('/competitions/FL1/teams')) {
+        res.end(JSON.stringify({
+          teams: [
+            { id: 524, name: 'Paris Saint-Germain FC', shortName: 'PSG', tla: 'PSG', crest: '' },
+            { id: 516, name: 'Olympique de Marseille', shortName: 'Marseille', tla: 'OM', crest: '' }
+          ]
+        }));
+        return;
+      }
+      if (u.includes('/competitions/') && u.includes('/teams')) {
+        res.end(JSON.stringify({ teams: [] }));
+        return;
+      }
+      if (u.includes('/teams/524/matches')) {
+        res.end(JSON.stringify({
+          matches: [
+            makeP26FinishedMatch(101, 524, 'Paris Saint-Germain FC', 10, 'Lens', 3, 1),
+            makeP26FinishedMatch(102, 11, 'Nice', 524, 'Paris Saint-Germain FC', 0, 2),
+            makeP26FinishedMatch(103, 524, 'Paris Saint-Germain FC', 12, 'Rennes', 2, 0),
+            makeP26FinishedMatch(104, 13, 'Lille', 524, 'Paris Saint-Germain FC', 1, 2),
+            makeP26FinishedMatch(105, 524, 'Paris Saint-Germain FC', 14, 'Lyon', 3, 0),
+          ]
+        }));
+        return;
+      }
+      if (u.includes('/teams/516/matches')) {
+        res.end(JSON.stringify({
+          matches: [
+            makeP26FinishedMatch(201, 516, 'Olympique de Marseille', 10, 'Lens', 2, 1),
+            makeP26FinishedMatch(202, 11, 'Nice', 516, 'Olympique de Marseille', 1, 1),
+            makeP26FinishedMatch(203, 516, 'Olympique de Marseille', 12, 'Rennes', 1, 0),
+            makeP26FinishedMatch(204, 13, 'Lille', 516, 'Olympique de Marseille', 2, 1),
+            makeP26FinishedMatch(205, 516, 'Olympique de Marseille', 14, 'Lyon', 2, 2),
+          ]
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ matches: [] }));
+    });
+    const mockAf26 = http.createServer((req, res) => {
+      const u = String(req.url || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (p26Suspended) {
+        res.end(JSON.stringify({ errors: { access: 'Your account is suspended, check on https://dashboard.api-football.com.' }, response: [] }));
+        return;
+      }
+      if (u.startsWith('/status')) {
+        res.end(JSON.stringify({ response: { subscription: { plan: 'Free', active: true }, requests: { current: 5, limit_day: 100 } }, errors: [] }));
+        return;
+      }
+      if (u.startsWith('/teams?search=')) {
+        const isPsg = u.toLowerCase().includes('paris');
+        res.end(JSON.stringify({ response: [{ team: { id: isPsg ? 85 : 81, name: isPsg ? 'Paris Saint Germain' : 'Marseille' } }], errors: [] }));
+        return;
+      }
+      if (u.startsWith('/fixtures?team=')) {
+        const isPsg = u.includes('team=85');
+        const baseId = isPsg ? 8500 : 8100;
+        const fixtures = [1, 2, 3, 4, 5].map((n) => ({
+          fixture: { id: baseId + n },
+          teams: { home: { id: isPsg ? 85 : 81 }, away: { id: 999 } }
+        }));
+        res.end(JSON.stringify({ response: fixtures, errors: [] }));
+        return;
+      }
+      if (u.startsWith('/fixtures/statistics?fixture=')) {
+        const fxNum = Number((u.match(/fixture=(\d+)/) || [])[1] || 0);
+        const isPsg = fxNum >= 8500;
+        res.end(JSON.stringify({
+          response: [
+            { team: { id: isPsg ? 85 : 81 }, statistics: [{ type: 'Corner Kicks', value: isPsg ? 6 : 4 }, { type: 'Total Shots', value: 14 }, { type: 'Shots on Goal', value: 5 }, { type: 'Yellow Cards', value: 2 }] },
+            { team: { id: 999 }, statistics: [{ type: 'Corner Kicks', value: isPsg ? 3 : 5 }, { type: 'Total Shots', value: 9 }, { type: 'Shots on Goal', value: 3 }, { type: 'Yellow Cards', value: 2 }] }
+          ],
+          errors: []
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ response: [], errors: [] }));
+    });
+    await new Promise((r) => mockFd26.listen(0, '127.0.0.1', r));
+    await new Promise((r) => mockAf26.listen(0, '127.0.0.1', r));
+    const fd26Url = `http://127.0.0.1:${mockFd26.address().port}`;
+    const af26Url = `http://127.0.0.1:${mockAf26.address().port}`;
+    const p26Proc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DRABO_USE_DIST: 'true',
+        PORT: String(P26_PORT),
+        DATA_DIR: P26_DATA,
+        FOOTBALL_DATA_API_KEY: 'abcdef0123456789abcdef0123456789',
+        DRABO_TEST_FOOTBALL_BASE_URL: fd26Url,
+        API_FOOTBALL_KEY: P26_KEY,
+        API_FOOTBALL_BASE_URL: af26Url,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitForServer(P26_URL);
+
+      // 26a. Analyse personnalisée avec corners réels (6 seuils 6.5->11.5, 1/X/2, HT honnête, zéro fuite clé)
+      const custRes26 = await fetch(`${P26_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Paris Saint-Germain', away: 'Olympique de Marseille', refresh: true })
+      });
+      assert.equal(custRes26.status, 200);
+      const custText26 = await custRes26.text();
+      assert.ok(!custText26.includes(P26_KEY), 'API_FOOTBALL_KEY ne doit jamais fuiter dans la réponse JSON');
+      const cust26 = JSON.parse(custText26);
+      assert.equal(cust26.analysis.cornersData.available, true, 'Analyse personnalisée doit attacher cornersData réel');
+      assert.deepEqual(cust26.analysis.cornersData.overUnderLines.map((l) => l.line), [6.5, 7.5, 8.5, 9.5, 10.5, 11.5]);
+      assert.equal(cust26.analysis.cornersData.firstHalfCorners.available, false);
+      assert.equal(cust26.analysis.cornersData.reliability, 'Élevée');
+
+      // 26b. Détection explicite ACCOUNT_SUSPENDED sur /api/corners/diagnostic et /api/vip/coupons
+      p26Suspended = true;
+      const diag26 = await (await fetch(`${P26_URL}/api/corners/diagnostic`)).json();
+      assert.equal(diag26.connected, false);
+      assert.equal(diag26.errorCode, 'ACCOUNT_SUSPENDED');
+      assert.ok(!JSON.stringify(diag26).includes(P26_KEY));
+
+      const coupons26 = await (await fetch(`${P26_URL}/api/vip/coupons`)).json();
+      assert.equal(coupons26.cornersVip.available, false, 'Aucun pick corners inventé quand aucune donnée réelle n’est disponible');
+      assert.deepEqual(coupons26.cornersVip.supportedLines, [6.5, 7.5, 8.5, 9.5, 10.5, 11.5]);
+      assert.deepEqual(coupons26.coupons.corners, []);
+
+      // 26c. Vérification statique UI Web (6.5->11.5 + CORNERS VIP + CustomMatchAnalysisPanel) & Android ZIP 64 fichiers
+      const cornersCardTxt = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'CornersPoissonCard.tsx'), 'utf8');
+      assert.ok(cornersCardTxt.includes('[6.5, 7.5, 8.5, 9.5, 10.5, 11.5]'), 'CornersPoissonCard doit afficher tous les 6 seuils 6.5→11.5');
+      const customPanelTxt = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'CustomMatchAnalysisPanel.tsx'), 'utf8');
+      assert.ok(customPanelTxt.includes('CornersPoissonCard'), 'CustomMatchAnalysisPanel doit afficher les résultats corners');
+      const appTxt26 = fs.readFileSync(path.join(ROOT_DIR, 'src', 'App.tsx'), 'utf8');
+      assert.ok(appTxt26.includes('CORNERS VIP'), 'App.tsx doit inclure la carte CORNERS VIP');
+
+      const zip26 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.0-REPARE.zip');
+      const repo26 = execFileSync('unzip', ['-p', zip26, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
+      const frag26 = execFileSync('unzip', ['-p', zip26, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
+      assert.ok(repo26.includes('CORNERS VIP (6.5 → 11.5)') && repo26.includes('cornersSummaryText') && !repo26.includes(P26_KEY));
+      assert.ok(frag26.includes('CORNERS VIP') && frag26.includes('Plus de 11.5 corners') && frag26.includes('Moins de 6.5 corners'));
+    } finally {
+      p26Proc.kill('SIGKILL');
+      mockFd26.close();
+      mockAf26.close();
+      fs.rmSync(P26_DATA, { recursive: true, force: true });
+    }
+    console.log('PASS 26: CORNERS VIP complet (6 seuils 6.5→11.5, ACCOUNT_SUSPENDED, Analyse personnalisée avec corners réels, /api/vip/coupons, UI Web & Android ZIP 64 fichiers, zéro fuite clé)');
+
+    // 27. Poisson cohérent (clean-sheet sans effondrement à 0.15 + O+U=100.0% exact), Smouha vs Pyramids (fallback réel API-Football v3 & ACCOUNT_SUSPENDED), alias /api/custom-analysis & /api/health routes
+    const cleanSheetHist = [];
+    for (let i = 1; i <= 5; i++) {
+      cleanSheetHist.push({
+        id: 7100 + i,
+        utcDate: `2026-12-0${i}T18:00:00Z`,
+        status: 'FINISHED',
+        homeTeam: { id: 7001, name: 'CleanDom' },
+        awayTeam: { id: 7200 + i, name: `OppD${i}` },
+        score: { fullTime: { home: 3, away: 0 }, halfTime: { home: 1, away: 0 } }
+      });
+      cleanSheetHist.push({
+        id: 7300 + i,
+        utcDate: `2026-12-0${i}T20:00:00Z`,
+        status: 'FINISHED',
+        homeTeam: { id: 7400 + i, name: `OppE${i}` },
+        awayTeam: { id: 7002, name: 'CleanExt' },
+        score: { fullTime: { home: 0, away: 2 }, halfTime: { home: 0, away: 1 } }
+      });
+    }
+    const csAnalysis = genStats(
+      { id: 7777, utcDate: '2026-12-23T20:00:00Z', competition: { name: 'Ligue Clean' }, homeTeam: { id: 7001, name: 'CleanDom' }, awayTeam: { id: 7002, name: 'CleanExt' } },
+      cleanSheetHist
+    );
+    // Moyennes : Dom BP=3.0 / BC=0.0, Ext BP=2.0 / BC=0.0 -> (3+0)/2*1.06 = 1.59, (2+0)/2*0.94 = 0.94 -> Total ~ 2.53 (jamais 0.30 !)
+    assert.ok(csAnalysis.goalsEstimation.expectedTotalGoals > 2.0 && csAnalysis.goalsEstimation.expectedTotalGoals < 3.2, `Poisson clean-sheet cohérent attendu ~2.53, reçu ${csAnalysis.goalsEstimation.expectedTotalGoals}`);
+    for (const ln of csAnalysis.goalsEstimation.overUnderLines) {
+      assert.equal(Number((ln.overPct + ln.underPct).toFixed(1)), 100.0, `Over+Under ${ln.line} doit égaler 100.0% exactement`);
+    }
+
+    // 27b. Smouha vs Pyramids (hors 13 compétitions gratuites football-data.org V4) via relais API-Football v3 réel & ACCOUNT_SUSPENDED + alias /api/custom-analysis
+    const P27_PORT = TEST_PORT + 13;
+    const P27_URL = `http://127.0.0.1:${P27_PORT}`;
+    const P27_DATA = path.join(os.tmpdir(), `drabo73-p27-${process.pid}`);
+    fs.mkdirSync(P27_DATA, { recursive: true });
+    let p27AfSuspended = false;
+    const mockFd27 = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ teams: [], matches: [] }));
+    });
+    const mockAf27 = http.createServer((req, res) => {
+      const u = String(req.url || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (p27AfSuspended) {
+        res.end(JSON.stringify({ errors: { access: 'Your account is suspended, check on https://dashboard.api-football.com.' }, response: [] }));
+        return;
+      }
+      if (u.startsWith('/teams?search=')) {
+        const isSmouha = u.toLowerCase().includes('smouha');
+        res.end(JSON.stringify({ response: [{ team: { id: isSmouha ? 1044 : 1033, name: isSmouha ? 'Smouha SC' : 'Pyramids FC', logo: null } }], errors: [] }));
+        return;
+      }
+      if (u.startsWith('/fixtures?team=')) {
+        const isSmouha = u.includes('team=1044');
+        const tId = isSmouha ? 1044 : 1033;
+        const base = isSmouha ? 5000 : 6000;
+        const arr = [1, 2, 3, 4, 5].map((n) => ({
+          fixture: { id: base + n, date: `2026-12-0${n}T17:00:00Z` },
+          league: { id: 233, name: 'Premier League (Egypt)' },
+          teams: { home: { id: tId, name: isSmouha ? 'Smouha SC' : 'Pyramids FC' }, away: { id: 9999, name: 'Al Ittihad' } },
+          goals: { home: isSmouha ? 1 : 2, away: 1 },
+          score: { halftime: { home: 0, away: 0 } }
+        }));
+        res.end(JSON.stringify({ response: arr, errors: [] }));
+        return;
+      }
+      if (u.startsWith('/fixtures/statistics?fixture=')) {
+        const fx = Number((u.match(/fixture=(\d+)/) || [])[1] || 0);
+        const tId = fx < 6000 ? 1044 : 1033;
+        res.end(JSON.stringify({
+          response: [
+            { team: { id: tId }, statistics: [{ type: 'Corner Kicks', value: fx < 6000 ? 5 : 6 }] },
+            { team: { id: 9999 }, statistics: [{ type: 'Corner Kicks', value: 4 }] }
+          ],
+          errors: []
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ response: [], errors: [] }));
+    });
+    await new Promise((r) => mockFd27.listen(0, '127.0.0.1', r));
+    await new Promise((r) => mockAf27.listen(0, '127.0.0.1', r));
+    const p27Proc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DRABO_USE_DIST: 'true',
+        PORT: String(P27_PORT),
+        DATA_DIR: P27_DATA,
+        FOOTBALL_DATA_API_KEY: 'abcdef0123456789abcdef0123456789',
+        DRABO_TEST_FOOTBALL_BASE_URL: `http://127.0.0.1:${mockFd27.address().port}`,
+        API_FOOTBALL_KEY: 'MOCK_KEY_27_NEVER_EXPOSED_XYZ',
+        API_FOOTBALL_BASE_URL: `http://127.0.0.1:${mockAf27.address().port}`,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitForServer(P27_URL);
+      const h27 = await (await fetch(`${P27_URL}/api/health`)).json();
+      for (const rt of ['/api/analyses/custom', '/api/custom-analysis', '/api/teams/search', '/api/corners/diagnostic', '/api/standings']) {
+        assert.ok(h27.routes.includes(rt), `/api/health routes doit lister ${rt}`);
+      }
+      // Smouha vs Pyramids via alias /api/custom-analysis avec relais réel API-Football v3 actif
+      const spOk = await (await fetch(`${P27_URL}/api/custom-analysis`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Smouha', away: 'Pyramids', refresh: true })
+      })).json();
+      assert.equal(spOk.success, true, 'Smouha vs Pyramids doit fonctionner via relais réel API-Football v3');
+      assert.equal(spOk.homeTeam.name, 'Smouha SC');
+      assert.equal(spOk.awayTeam.name, 'Pyramids FC');
+      assert.equal(spOk.analysis.cornersData.available, true);
+      assert.equal(spOk.analysis.halfTimePrediction.available, true);
+      assert.equal(spOk.analysis.halfTimePrediction.exactScores[0].score, '0 - 0');
+
+      // Smouha vs Pyramids lorsque API-Football v3 est suspendu -> erreur honnête 503 ACCOUNT_SUSPENDED
+      p27AfSuspended = true;
+      const spSuspRes = await fetch(`${P27_URL}/api/analyses/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ home: 'Smouha', away: 'Pyramids', refresh: true })
+      });
+      assert.equal(spSuspRes.status, 503);
+      const spSusp = await spSuspRes.json();
+      assert.equal(spSusp.error, 'ACCOUNT_SUSPENDED');
+      assert.ok(!JSON.stringify(spSusp).includes('MOCK_KEY_27_NEVER_EXPOSED_XYZ'));
+    } finally {
+      p27Proc.kill('SIGKILL');
+      mockFd27.close();
+      mockAf27.close();
+      fs.rmSync(P27_DATA, { recursive: true, force: true });
+    }
+    console.log('PASS 27: Poisson cohérent (clean-sheet ~2.53 sans effondrement, O+U=100.0% exact), Smouha vs Pyramids (relais API-Football v3 réel + ACCOUNT_SUSPENDED), alias /api/custom-analysis & /api/health routes');
+
+    // 28. Vérification des archives ZIP V4.0.1, des workflows APK v4.0.1 (versionCode 11) et de /api/health version 4.0.1
+    const health28 = await (await fetch(`${BASE_URL}/api/health`)).json();
+    assert.equal(health28.version, '4.0.1', '/api/health doit retourner version 4.0.1');
+    const status28 = await (await fetch(`${BASE_URL}/api/status`)).json();
+    assert.equal(status28.version, '4.0.1', '/api/status doit retourner version 4.0.1');
+
+    for (const dl28 of [
+      '/DRABO73-ANDROID-V4.0.1.zip',
+      '/DRABO73-SERVEUR-V4.0.1.zip',
+    ]) {
+      const r28 = await fetch(`${BASE_URL}${dl28}`);
+      assert.equal(r28.status, 200, `${dl28} doit retourner HTTP 200`);
+      assert.ok((r28.headers.get('content-type') || '').includes('application/zip'), `${dl28} doit être servi en application/zip`);
+      assert.ok((r28.headers.get('content-disposition') || '').includes(dl28.slice(1)), `${dl28} Content-Disposition doit correspondre à v4.0.1`);
+      const buf28 = Buffer.from(await r28.arrayBuffer());
+      assert.ok(buf28.length > 50000 && buf28[0] === 0x50 && buf28[1] === 0x4b, `${dl28} doit être un ZIP valide`);
+    }
+
+    const and401 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.1.zip');
+    const and401List = execFileSync('unzip', ['-Z1', and401], { encoding: 'utf8' }).trim().split(/\r?\n/).filter((p) => p && !p.endsWith('/'));
+    assert.equal(and401List.length, 64, 'DRABO73-ANDROID-V4.0.1.zip doit contenir exactement 64 fichiers');
+    const gradle401 = execFileSync('unzip', ['-p', and401, 'app/build.gradle.kts'], { encoding: 'utf8' });
+    assert.ok(gradle401.includes('versionCode = 11') && gradle401.includes('versionName = "4.0.1"'), 'Android v4.0.1 doit avoir versionCode = 11 et versionName = "4.0.1"');
+    const strings401 = execFileSync('unzip', ['-p', and401, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
+    assert.ok(strings401.includes('<string name="version_label">Version 4.0.1</string>'), 'strings.xml doit afficher Version 4.0.1');
+    const wfAnd401 = execFileSync('unzip', ['-p', and401, '.github/workflows/android-apk.yml'], { encoding: 'utf8' });
+    assert.ok(wfAnd401.includes('DRABO73-ANDROID-V4.0.1*.zip') && wfAnd401.includes('versionCode = 11') && wfAnd401.includes('v4.0.1-debug-apk'), 'workflow Android doit cibler v4.0.1 / versionCode 11');
+    const andDump401 = execFileSync('unzip', ['-p', and401, 'app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt'], { encoding: 'utf8' });
+    assert.ok(!andDump401.includes('FOOTBALL_DATA_API_KEY') && !andDump401.includes('API_FOOTBALL_KEY'), 'Aucune clé API dans Constants.kt v4.0.1');
+
+    const srv401 = path.join(ROOT_DIR, 'public', 'DRABO73-SERVEUR-V4.0.1.zip');
+    const srv401List = execFileSync('unzip', ['-Z1', srv401], { encoding: 'utf8' }).trim().split(/\r?\n/).filter((p) => p && !p.endsWith('/'));
+    for (const reqFile of [
+      'server.ts',
+      'server/githubSync.ts',
+      'services/footballService.ts',
+      'services/footballService.js',
+      'package.json',
+      'vite.config.ts',
+      'render.yaml',
+      'src/App.tsx',
+      'src/components/CornersPoissonCard.tsx',
+      'src/components/CustomMatchAnalysisPanel.tsx',
+      '.github/workflows/android-apk.yml',
+      'public/DRABO73-ANDROID-V4.0.1.zip',
+    ]) {
+      assert.ok(srv401List.includes(reqFile), `DRABO73-SERVEUR-V4.0.1.zip doit contenir ${reqFile}`);
+    }
+    assert.ok(!srv401List.some((p) => /(^|\/)\.env($|\.)/.test(p) && !p.endsWith('.env.example')), 'DRABO73-SERVEUR-V4.0.1.zip ne doit contenir aucun fichier .env secret');
+    assert.ok(!srv401List.some((p) => p.startsWith('data/')), 'DRABO73-SERVEUR-V4.0.1.zip ne doit contenir aucun fichier data/');
+    const srvTs401 = execFileSync('unzip', ['-p', srv401, 'server.ts'], { encoding: 'utf8' });
+    assert.ok(srvTs401.includes('/api/custom-analysis') && srvTs401.includes('/api/analyses/custom') && srvTs401.includes('/api/teams/search') && srvTs401.includes('/api/corners/diagnostic'), 'server.ts dans V4.0.1.zip doit inclure toutes les routes custom & corners');
+    const fbTs401 = execFileSync('unzip', ['-p', srv401, 'services/footballService.ts'], { encoding: 'utf8' });
+    assert.ok(fbTs401.includes('ACCOUNT_SUSPENDED') && fbTs401.includes('tryCustomMatchupViaApiFootball'), 'footballService.ts dans V4.0.1.zip doit inclure ACCOUNT_SUSPENDED et tryCustomMatchupViaApiFootball');
+    const srvWf401 = execFileSync('unzip', ['-p', srv401, '.github/workflows/android-apk.yml'], { encoding: 'utf8' });
+    assert.ok(srvWf401.includes('versionCode = 11') && srvWf401.includes('versionName = "4.0.1"') && srvWf401.includes('v4.0.1-debug-apk'), 'workflow serveur android-apk.yml doit cibler v4.0.1 / versionCode 11');
+    console.log(`PASS 28: Archives V4.0.1 vérifiées (DRABO73-ANDROID-V4.0.1.zip: ${and401List.length} fichiers v4.0.1/v11, DRABO73-SERVEUR-V4.0.1.zip: ${srv401List.length} fichiers sans secrets, /api/health & /api/status v4.0.1)`);
 
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {

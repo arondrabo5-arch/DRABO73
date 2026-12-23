@@ -547,7 +547,7 @@ interface PublishedCouponPick {
 interface PublishedVipCoupon {
   id: string;
   title: string;
-  category: 'SECURITE' | 'DUO' | 'TRIO' | 'VIP_GOLD';
+  category: 'SECURITE' | 'DUO' | 'TRIO' | 'VIP_GOLD' | 'CORNERS_VIP';
   picks: PublishedCouponPick[];
   totalOdds?: string;
   note?: string;
@@ -643,7 +643,7 @@ const publishedCoupons: PublishedVipCoupon[] = initialVipStore.publishedCoupons;
 // ================= API ROUTES =================
 
 /**
- * Diagnostic et Statut du Serveur DRABO73 VIP PRONOS V4.0.0
+ * Diagnostic et Statut du Serveur DRABO73 VIP PRONOS V4.0.1
  */
 app.get('/api/status', async (req, res) => {
   try {
@@ -661,7 +661,7 @@ app.get('/api/status', async (req, res) => {
       app: 'DRABO73 VIP PRONOS',
       application: 'DRABO73 VIP PRONOS',
       slogan: 'LA CONFIANCE RESTE',
-      version: '4.0.0',
+      version: '4.0.1',
       server: 'server.ts',
       backendEntry: 'server.ts',
       entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
@@ -732,7 +732,7 @@ app.get('/api/health', (_req, res) => {
     app: 'DRABO73 VIP PRONOS',
     application: 'DRABO73 VIP PRONOS',
     slogan: 'LA CONFIANCE RESTE',
-    version: '4.0.0',
+    version: '4.0.1',
     backendEntry: 'server.ts',
     entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
     server: 'server.ts',
@@ -754,7 +754,13 @@ app.get('/api/health', (_req, res) => {
       '/api/matches/history',
       '/api/football-diagnostic',
       '/api/analyses',
+      '/api/analyses/custom',
+      '/api/custom-analysis',
       '/api/analyses/:matchId',
+      '/api/teams/search',
+      '/api/corners/status',
+      '/api/corners/diagnostic',
+      '/api/standings',
       '/api/owner/access',
       '/api/owner/verify',
       '/api/vip/owner-status',
@@ -966,10 +972,12 @@ async function handleBulkAnalysesRequest(req: express.Request, res: express.Resp
     }
 
     const rawLimit = String(req.query.limit || '').trim().toLowerCase();
-    const maxAllowed = isOwner ? 120 : 40;
-    const requestedLimit = rawLimit === 'all' ? maxAllowed : (Number(req.query.limit) || (isOwner ? 120 : 25));
+    const maxAllowed = 200;
+    const requestedLimit = rawLimit === 'all' ? maxAllowed : (Number(req.query.limit) || (isOwner ? 200 : 120));
     const limit = Math.min(maxAllowed, Math.max(1, requestedLimit));
-    const result = await footballService.getBulkAnalyses(limit, { bypassCache });
+    const rawDays = Number(req.query.days);
+    const days = Number.isFinite(rawDays) && rawDays >= 1 && rawDays <= 30 ? Math.floor(rawDays) : 10;
+    const result = await footballService.getBulkAnalyses(limit, { bypassCache, days });
     if (result.status === 'ERROR') {
       return sendApiError(res, result.httpStatus || 503, result);
     }
@@ -1000,6 +1008,81 @@ async function handleBulkAnalysesRequest(req: express.Request, res: express.Resp
 
 app.get('/api/analyses', handleBulkAnalysesRequest);
 app.get('/api/analysis', handleBulkAnalysesRequest);
+
+/**
+ * Recherche officielle d'équipes sur football-data.org API V4 (/api/teams/search?q=...)
+ */
+app.get('/api/teams/search', async (req, res) => {
+  try {
+    const q = String(req.query.q || req.query.query || '').trim();
+    const limit = Math.min(20, Math.max(1, Number(req.query.limit) || 10));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const result = await footballService.searchTeams(q, { limit, bypassCache });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, result.httpStatus || 400, result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de la recherche des équipes.',
+      teams: []
+    });
+  }
+});
+
+/**
+ * Analyse personnalisée entre deux équipes saisies manuellement (/api/analyses/custom)
+ */
+async function handleCustomAnalysisRequest(req: express.Request, res: express.Response) {
+  try {
+    const isOwner = Boolean(verifyOwnerBearerToken(req));
+    const src = req.method === 'POST' ? (req.body || {}) : (req.query || {});
+    const home = String(src.home || src.homeTeam || '').trim();
+    const away = String(src.away || src.awayTeam || '').trim();
+    const homeId = src.homeId ?? src.homeTeamId ?? null;
+    const awayId = src.awayId ?? src.awayTeamId ?? null;
+    const bypassCache = src.refresh === '1' || src.refresh === 'true' || src.refresh === true || src.bypassCache === true;
+
+    const result: any = await footballService.analyzeCustomMatchup(
+      { home, away, homeId, awayId },
+      { bypassCache }
+    );
+    if (result.status === 'ERROR') {
+      return sendApiError(res, result.httpStatus || 503, result);
+    }
+    return res.json({
+      ...result,
+      ...(isOwner ? {
+        isOwner: true,
+        role: 'ADMIN',
+        vipPlan: 'ADMIN_LIFETIME',
+        vipLifetime: true,
+        unlimitedAnalyses: true,
+        dailyAnalysisLimit: null,
+        adsDisabled: true,
+        requiresPayment: false,
+        paymentBypassed: true
+      } : {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de l’analyse personnalisée.'
+    });
+  }
+}
+
+app.get('/api/analyses/custom', handleCustomAnalysisRequest);
+app.post('/api/analyses/custom', handleCustomAnalysisRequest);
+app.get('/api/analysis/custom', handleCustomAnalysisRequest);
+app.post('/api/analysis/custom', handleCustomAnalysisRequest);
+app.get('/api/custom-analysis', handleCustomAnalysisRequest);
+app.post('/api/custom-analysis', handleCustomAnalysisRequest);
 
 async function handleSingleAnalysisRequest(req: express.Request, res: express.Response) {
   try {
@@ -1285,7 +1368,7 @@ app.get('/api/vip/coupons', async (req, res) => {
     const headerVipCode = String(req.headers['x-vip-code'] || '').trim();
     const activeVipMember = !isOwner && headerVipCode ? findActiveVipUserByCode(headerVipCode) : null;
     const isUnlocked = isOwner || Boolean(activeVipMember);
-    const bulk = await footballService.getBulkAnalyses(isOwner ? 120 : 25);
+    const bulk = await footballService.getBulkAnalyses(200);
     if (bulk.status === 'ERROR') {
       return sendApiError(res, bulk.httpStatus || 503, bulk);
     }
@@ -1326,6 +1409,116 @@ app.get('/api/vip/coupons', async (req, res) => {
       confidence: a.confidence?.percentage || 0,
       locked: !isUnlocked
     }));
+
+    // CORNERS VIP : strictement basé sur les matchs réels avec cornersData.available === true (API-Football v3)
+    const cornersReliabilityRank = (rel: string): number => {
+      const low = String(rel || '').toLowerCase();
+      if (low.includes('élev') || low.includes('elev') || low.includes('haute')) return 1;
+      if (low.includes('modér') || low.includes('moder')) return 2;
+      if (low.includes('limit')) return 3;
+      return 4;
+    };
+    const pickBestCornerMarket = (cd: any): { pick: string; line: number; side: 'OVER' | 'UNDER'; probabilityPct: number } | null => {
+      const lines = Array.isArray(cd?.overUnderLines) ? cd.overUnderLines : [];
+      if (lines.length === 0) return null;
+      const supported = [6.5, 7.5, 8.5, 9.5, 10.5, 11.5];
+      let best: { pick: string; line: number; side: 'OVER' | 'UNDER'; probabilityPct: number } | null = null;
+      for (const l of lines) {
+        const lineVal = Number(l?.line);
+        if (!supported.includes(lineVal)) continue;
+        const overPct = Number(l?.overPct ?? 0);
+        const underPct = Number(l?.underPct ?? 0);
+        if (!best || overPct > best.probabilityPct) {
+          if (overPct >= 55 && overPct >= underPct && lineVal <= 9.5) {
+            best = { pick: `Plus de ${lineVal} corners`, line: lineVal, side: 'OVER', probabilityPct: overPct };
+          }
+        }
+        if (!best || underPct > best.probabilityPct) {
+          if (underPct >= 55 && underPct > overPct && lineVal >= 8.5) {
+            best = { pick: `Moins de ${lineVal} corners`, line: lineVal, side: 'UNDER', probabilityPct: underPct };
+          }
+        }
+      }
+      if (!best) {
+        const mid = lines.find((x: any) => Number(x?.line) === 8.5) || lines[0];
+        const ov = Number(mid?.overPct ?? 0);
+        const un = Number(mid?.underPct ?? 0);
+        best = ov >= un
+          ? { pick: `Plus de ${mid.line} corners`, line: Number(mid.line), side: 'OVER', probabilityPct: ov }
+          : { pick: `Moins de ${mid.line} corners`, line: Number(mid.line), side: 'UNDER', probabilityPct: un };
+      }
+      return best;
+    };
+
+    const cornersEligible = (bulk.analyses || [])
+      .filter((a: any) => a.cornersData?.available === true && Array.isArray(a.cornersData.overUnderLines) && a.cornersData.overUnderLines.length > 0)
+      .map((a: any) => {
+        const bestCorner = pickBestCornerMarket(a.cornersData);
+        return { a, bestCorner, rRank: cornersReliabilityRank(a.cornersData.reliability) };
+      })
+      .filter((x: any) => x.bestCorner !== null)
+      .sort((x: any, y: any) => {
+        if (x.rRank !== y.rRank) return x.rRank - y.rRank;
+        return Number(y.bestCorner.probabilityPct) - Number(x.bestCorner.probabilityPct);
+      });
+
+    const cornersCoupons = cornersEligible.slice(0, 5).map(({ a, bestCorner }: any) => ({
+      matchId: a.matchId,
+      matchName: a.matchName,
+      competition: a.competition,
+      market: 'CORNERS',
+      line: bestCorner.line,
+      side: bestCorner.side,
+      expectedTotal: a.cornersData.expectedCorners?.total ?? null,
+      expectedHome: a.cornersData.expectedCorners?.home ?? null,
+      expectedAway: a.cornersData.expectedCorners?.away ?? null,
+      probabilityPct: isUnlocked ? bestCorner.probabilityPct : null,
+      reliability: a.cornersData.reliability || 'Modérée',
+      firstHalfStatus: a.cornersData.firstHalfCorners?.statusLabel || 'Données insuffisantes',
+      pick: isUnlocked ? `${bestCorner.pick} (${bestCorner.probabilityPct.toFixed(1)}%)` : 'VIP REQUIS',
+      confidence: Math.round(bestCorner.probabilityPct),
+      locked: !isUnlocked
+    }));
+
+    // Intégration prudente d'une sélection corners vérifiée dans le combiné Trio si fiabilité élevée/modérée
+    const verifiedCornerForCombo = cornersEligible.find((x: any) => x.rRank <= 2 && Number(x.bestCorner.probabilityPct) >= 60);
+    if (verifiedCornerForCombo && !trio.some((t: any) => t.matchId === verifiedCornerForCombo.a.matchId)) {
+      const vc = verifiedCornerForCombo;
+      trio.push({
+        matchId: vc.a.matchId,
+        matchName: vc.a.matchName,
+        competition: vc.a.competition,
+        market: 'CORNERS',
+        pick: isUnlocked ? `${vc.bestCorner.pick} (${vc.bestCorner.probabilityPct.toFixed(1)}%)` : 'VIP REQUIS',
+        confidence: Math.round(vc.bestCorner.probabilityPct),
+        locked: !isUnlocked
+      } as any);
+    }
+
+    const cornersProviderMeta = footballService.getCornersProviderStatus();
+    const cornersReasonCode = cornersCoupons.length > 0
+      ? null
+      : (cornersProviderMeta.configured
+          ? (cornersProviderMeta.cacheStats?.lastErrorCode || 'NO_REAL_CORNERS_DATA')
+          : 'API_KEY_MISSING');
+    const cornersReason = cornersCoupons.length > 0
+      ? null
+      : (cornersReasonCode === 'ACCOUNT_SUSPENDED'
+          ? 'Compte API-Football v3 suspendu : réactivez-le sur https://dashboard.api-football.com et mettez à jour API_FOOTBALL_KEY sur Render.'
+          : cornersProviderMeta.configured
+            ? (cornersProviderMeta.cacheStats?.lastError || 'Aucune statistique réelle de corners disponible sur les matchs actuels via API-Football v3. Zéro pick inventé.')
+            : 'Clé serveur API_FOOTBALL_KEY absente sur Render. Aucun pick corners inventé.');
+    const cornersVip = {
+      available: cornersCoupons.length > 0,
+      statusLabel: cornersCoupons.length > 0 ? 'CORNERS VIP DISPONIBLE' : 'DONNÉES INDISPONIBLES',
+      provider: cornersProviderMeta.configured ? 'API-Football v3' : null,
+      providerConfigured: cornersProviderMeta.configured,
+      supportedLines: [6.5, 7.5, 8.5, 9.5, 10.5, 11.5],
+      reasonCode: cornersReasonCode,
+      reason: cornersReason,
+      locked: !isUnlocked,
+      picks: cornersCoupons
+    };
 
     const todayKey = getOuagaDateKeyNow();
     const mappedPublished = publishedCoupons.map((c) => {
@@ -1369,11 +1562,13 @@ app.get('/api/vip/coupons', async (req, res) => {
       coupons: {
         securite,
         duo,
-        trio
+        trio,
+        corners: cornersCoupons
       },
+      cornersVip,
       publishedCoupons: mappedPublished,
       publishedTodayCount: publishedCoupons.filter((c) => c.dateKey === todayKey).length,
-      source: 'football-data.org API v4 (Zéro Démo)'
+      source: 'football-data.org API v4 & API-Football v3 (Zéro Démo)'
     });
   } catch (err: any) {
     return res.status(500).json({
@@ -1391,7 +1586,7 @@ app.post('/api/vip/coupons', requireOwner, (req, res) => {
   const body = (req.body && typeof req.body === 'object') ? req.body : {};
   const title = String(body.title || '').trim().slice(0, 120);
   const rawCat = String(body.category || 'VIP_GOLD').trim().toUpperCase();
-  const allowedCats: PublishedVipCoupon['category'][] = ['SECURITE', 'DUO', 'TRIO', 'VIP_GOLD'];
+  const allowedCats: PublishedVipCoupon['category'][] = ['SECURITE', 'DUO', 'TRIO', 'VIP_GOLD', 'CORNERS_VIP'];
   const category: PublishedVipCoupon['category'] = allowedCats.includes(rawCat as any)
     ? (rawCat as PublishedVipCoupon['category'])
     : 'VIP_GOLD';
@@ -2314,8 +2509,8 @@ app.post('/api/github/sync', async (req, res) => {
     typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
       ? req.body.commitMessage.trim().slice(0, 200)
       : isAndroidRepo
-        ? 'DRABO73-ANDROID V4.0.0 — Workflow APK corrigé & archive REPARE vérifiée'
-        : 'DRABO73 V4.0.0 — Analyses Corners & 1ère MT, ADMIN ARON73 & VIP à vie';
+        ? 'DRABO73-ANDROID V4.0.1 — 64 fichiers (versionCode 11), Analyse Personnalisée, 13 ligues, 200 analyses & workflow APK réparé'
+        : 'DRABO73 V4.0.1 — 13 compétitions, fenêtre 10j, 200 analyses classées par fiabilité & Analyse Personnalisée';
   try {
     const result = await syncProjectToGitHub(session.accessToken, {
       owner: DEFAULT_GITHUB_OWNER,
@@ -2378,8 +2573,11 @@ function serveZipArchive(res: express.Response, canonicalName: string, fallbackN
   return res.sendFile(found);
 }
 
+app.get('/DRABO73-SERVEUR-V4.0.1.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-SERVEUR-V4.0.1.zip', ['DRABO73-SERVEUR-V4.0.0-REPARE.zip', 'DRABO73-SERVEUR-WEB-V4.0.0.zip'])
+);
 app.get('/DRABO73-SERVEUR-V4.0.0-REPARE.zip', (_req, res) =>
-  serveZipArchive(res, 'DRABO73-SERVEUR-V4.0.0-REPARE.zip', ['DRABO73-SERVEUR-WEB-V4.0.0.zip'])
+  serveZipArchive(res, 'DRABO73-SERVEUR-V4.0.0-REPARE.zip', ['DRABO73-SERVEUR-V4.0.1.zip', 'DRABO73-SERVEUR-WEB-V4.0.0.zip'])
 );
 app.get('/DRABO73-SERVEUR-WEB-V4.0.0.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73-SERVEUR-V4.0.0-REPARE.zip', 'DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
@@ -2390,8 +2588,11 @@ app.get('/DRABO73_V4_SERVER_WEB_COMPLET.zip', (_req, res) =>
 app.get('/DRABO73_Render_Full_Deploy_FINAL.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
 );
+app.get('/DRABO73-ANDROID-V4.0.1.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.1.zip', ['DRABO73-ANDROID-V4.0.0-REPARE.zip', 'DRABO73-ANDROID-V4.0.0.zip'])
+);
 app.get('/DRABO73-ANDROID-V4.0.0-REPARE.zip', (_req, res) =>
-  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.0-REPARE.zip', ['DRABO73-ANDROID-V4.0.0.zip'])
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.0-REPARE.zip', ['DRABO73-ANDROID-V4.0.1.zip', 'DRABO73-ANDROID-V4.0.0.zip'])
 );
 app.get('/DRABO73-ANDROID-V4.0.0.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-ANDROID-V4.0.0.zip', ['DRABO73-ANDROID-V4.0.0-REPARE.zip', 'DRABO73_V4_ANDROID_63_FICHIERS.zip', 'DRABO73_VIP_PRONOS_Android_Studio.zip'])
@@ -2485,7 +2686,7 @@ async function startServer() {
   }
 
   app.listen(PORT, () => {
-    console.log(`[DRABO73 VIP PRONOS V4.0.0] Serveur actif sur le port ${PORT}`);
+    console.log(`[DRABO73 VIP PRONOS V4.0.1] Serveur actif sur le port ${PORT}`);
     console.log(`[DRABO73 VIP PRONOS] Slogan : LA CONFIANCE RESTE`);
     console.log(`[DRABO73 VIP PRONOS] Serveur Render : https://drabo73-we6c.onrender.com`);
   });

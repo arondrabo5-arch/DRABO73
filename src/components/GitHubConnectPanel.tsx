@@ -255,7 +255,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
           repo: targetRepo,
           commitMessage:
             targetRepo === 'DRABO73-ANDROID'
-              ? 'DRABO73-ANDROID V4.0.0 — Workflow APK corrigé & archive REPARE vérifiée'
+              ? 'DRABO73-ANDROID V4.0.1 — 64 fichiers (versionCode 11), Analyse Personnalisée, 13 ligues, 200 analyses & workflow APK réparé'
               : commitMessage.trim(),
         }),
       });

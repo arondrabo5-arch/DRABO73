@@ -15,7 +15,7 @@ jobs:
       - name: Extract Android ZIP if uploaded directly on mobile
         run: |
           if [ ! -f app/build.gradle.kts ]; then
-            ZIP_FILE=$(ls -1t DRABO73-ANDROID-V4.0.0*.zip *.zip 2>/dev/null | head -n 1 || true)
+            ZIP_FILE=$(ls -1t DRABO73-ANDROID-V4.0.1*.zip DRABO73-ANDROID-V4.0.0*.zip *.zip 2>/dev/null | head -n 1 || true)
             if [ -z "$ZIP_FILE" ]; then
               echo "ERREUR: Aucun projet Android ni archive ZIP trouvé."
               exit 1
@@ -27,8 +27,8 @@ jobs:
       - name: Verify project package, MatchAnalysis and resources
         run: |
           grep -q 'applicationId = "com.drabo73.vip.pronos"' app/build.gradle.kts
-          grep -q 'versionCode = 10' app/build.gradle.kts
-          grep -q 'versionName = "4.0.0"' app/build.gradle.kts
+          grep -q 'versionCode = 11' app/build.gradle.kts
+          grep -q 'versionName = "4.0.1"' app/build.gradle.kts
           grep -q 'https://drabo73-we6c.onrender.com' app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt
           grep -q 'MatchAnalysisCalculator' app/src/main/java/com/drabo73/vip/pronos/data/model/MatchAnalysis.kt
           grep -q 'var autoMatchAnalysis: MatchAnalysis? = null' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
@@ -41,7 +41,17 @@ jobs:
           distribution: 'temurin'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERREUR: sdkmanager introuvable dans $SDK_ROOT"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Setup Gradle 8.4
         uses: gradle/actions/setup-gradle@v4
@@ -99,6 +109,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.signing.outputs.has_release_key == 'true' && 'DRABO73-VIP-PRONOS-v4.0.0-release-signed-apk' || 'DRABO73-VIP-PRONOS-v4.0.0-debug-apk' }}
+          name: ${{ steps.signing.outputs.has_release_key == 'true' && 'DRABO73-VIP-PRONOS-v4.0.1-release-signed-apk' || 'DRABO73-VIP-PRONOS-v4.0.1-debug-apk' }}
           path: ${{ env.APK_PATH }}
           if-no-files-found: error

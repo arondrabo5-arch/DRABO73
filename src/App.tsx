@@ -7,6 +7,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GitHubConnectPanel } from './components/GitHubConnectPanel';
 import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat } from './components/CornersPoissonCard';
 import { PromoCodesBar } from './components/PromoCodesBar';
+import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
 import {
   Download,
   Smartphone,
@@ -115,6 +116,12 @@ interface MatchAnalysis {
   insufficientData?: boolean;
   hasComplete5History?: boolean;
   dataCompletenessNote?: string;
+  reliabilityTier?: 'HAUTE' | 'MODEREE' | 'LIMITEE' | 'INSUFFISANTE';
+  reliabilityRank?: number;
+  reliabilityLabel?: string;
+  reliabilityReason?: string;
+  ouagaDateKey?: string;
+  isTodayOuaga?: boolean;
   reason?: string;
   sampleSizes?: {
     homeFinishedMatches: number;
@@ -1344,7 +1351,7 @@ function loadPersistedSettings(): AppSettings {
     if (!raw) return DEFAULT_APP_SETTINGS;
     const parsed = JSON.parse(raw);
     return {
-      apiTarget: parsed?.apiTarget === 'local' ? 'local' : 'render',
+      apiTarget: 'render',
       renderServerUrl: sanitizeServerUrl(parsed?.renderServerUrl || RENDER_BASE_URL),
       initialBankroll: Number.isFinite(Number(parsed?.initialBankroll)) && Number(parsed?.initialBankroll) >= 0 ? Number(parsed.initialBankroll) : 50000,
       defaultStake: Number.isFinite(Number(parsed?.defaultStake)) && Number(parsed?.defaultStake) > 0 ? Number(parsed.defaultStake) : 2000,
@@ -1695,7 +1702,7 @@ export default function App() {
   const [ownerAuthMeta, setOwnerAuthMeta] = useState<{ ownerPasscodeConfigured: boolean; ownerSetupRequired: boolean; ownerAuthMode?: string } | null>(null);
   const ownerPasscodeInputRef = useRef<HTMLInputElement | null>(null);
   const ownerAuthBaseRef = useRef<string | null>(null);
-  const [serverCoupons, setServerCoupons] = useState<{ securite: any[]; duo: any[]; trio: any[]; paymentBypassed?: boolean } | null>(null);
+  const [serverCoupons, setServerCoupons] = useState<{ securite: any[]; duo: any[]; trio: any[]; corners?: any[]; cornersVip?: any; paymentBypassed?: boolean } | null>(null);
   const [isVip, setIsVip] = useState<boolean>(() => {
     try {
       return localStorage.getItem('drabo73_is_vip') === 'true';
@@ -1735,6 +1742,17 @@ export default function App() {
   const [selectedAnalysis, setSelectedAnalysis] = useState<MatchAnalysis | null>(null);
   const [isLoadingSelectedAnalysis, setIsLoadingSelectedAnalysis] = useState<boolean>(false);
   const [selectedAnalysisError, setSelectedAnalysisError] = useState<string | null>(null);
+  const [reliabilityFilter, setReliabilityFilter] = useState<'ALL' | 'HAUTE' | 'MODEREE' | 'LIMITEE'>('ALL');
+  const [analysisTabMode, setAnalysisTabMode] = useState<'ALL' | 'POISSON' | 'CUSTOM' | 'CORNERS'>('ALL');
+  const [cornersDiagLoading, setCornersDiagLoading] = useState<boolean>(false);
+  const [cornersDiagResult, setCornersDiagResult] = useState<{
+    connected: boolean;
+    configured: boolean;
+    errorCode?: string | null;
+    error?: string | null;
+    message?: string | null;
+    checkedAtUtc?: string | null;
+  } | null>(null);
   const latestAnalysisRequestRef = useRef<number>(0);
   const clientAnalysisCacheRef = useRef<Map<number, { timestamp: number; analysis: MatchAnalysis; rateLimitNote?: string | null }>>(new Map());
   const inFlightAnalysisPromiseRef = useRef<Map<number, Promise<void>>>(new Map());
@@ -1790,6 +1808,42 @@ export default function App() {
   const effectiveTarget: 'local' | 'render' = IS_HOSTED_ON_RENDER ? 'render' : apiTarget;
   const effectiveBaseUrl = IS_HOSTED_ON_RENDER ? '' : (effectiveTarget === 'render' ? activeRenderUrl : '');
 
+  const runCornersLiveDiagnostic = async () => {
+    setCornersDiagLoading(true);
+    try {
+      const res = await fetch(`${effectiveBaseUrl}/api/corners/diagnostic?refresh=1`, {
+        headers: { Accept: 'application/json' }
+      });
+      const json = await res.json().catch(() => null);
+      if (!json) {
+        setCornersDiagResult({
+          connected: false,
+          configured: false,
+          errorCode: `HTTP_${res.status}`,
+          message: `Réponse inattendue du serveur (HTTP ${res.status}).`
+        });
+      } else {
+        setCornersDiagResult({
+          connected: Boolean(json.connected),
+          configured: Boolean(json.configured),
+          errorCode: json.errorCode || null,
+          error: json.error || null,
+          message: json.message || null,
+          checkedAtUtc: json.checkedAtUtc || null
+        });
+      }
+    } catch (err: any) {
+      setCornersDiagResult({
+        connected: false,
+        configured: false,
+        errorCode: 'NETWORK_ERROR',
+        message: `Erreur réseau lors du test API-Football v3 (${err?.message || 'connexion interrompue'}).`
+      });
+    } finally {
+      setCornersDiagLoading(false);
+    }
+  };
+
   // Modal de souscription Orange Money / Moov Money
   const [showSubscriptionModal, setShowSubscriptionModal] = useState<boolean>(false);
   const [selectedPlan, setSelectedPlan] = useState<VipPlan>(VIP_PLANS[1]);
@@ -1824,7 +1878,7 @@ export default function App() {
   useEffect(() => {
     try {
       const nextSettings: AppSettings = {
-        apiTarget,
+        apiTarget: 'render',
         renderServerUrl: activeRenderUrl,
         initialBankroll,
         defaultStake,
@@ -1834,7 +1888,7 @@ export default function App() {
       };
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(nextSettings));
     } catch {}
-  }, [apiTarget, activeRenderUrl, initialBankroll, defaultStake, currencyUnit, matchStatusFilter, autoRefreshEnabled]);
+  }, [activeRenderUrl, initialBankroll, defaultStake, currencyUnit, matchStatusFilter, autoRefreshEnabled]);
 
   const [showAddBetModal, setShowAddBetModal] = useState<boolean>(false);
   const [editingBetId, setEditingBetId] = useState<string | null>(null);
@@ -2019,6 +2073,8 @@ export default function App() {
           securite: Array.isArray(json.coupons.securite) ? json.coupons.securite : [],
           duo: Array.isArray(json.coupons.duo) ? json.coupons.duo : [],
           trio: Array.isArray(json.coupons.trio) ? json.coupons.trio : [],
+          corners: Array.isArray(json.coupons.corners) ? json.coupons.corners : [],
+          cornersVip: json.cornersVip || null,
           paymentBypassed: Boolean(json.paymentBypassed)
         });
       }
@@ -2641,7 +2697,7 @@ export default function App() {
 
         if (upcomingList.length > 0 && rateLimitCooldownUntilRef.current <= Date.now()) {
           try {
-            const bulkLimit = isOwnerAdmin && ownerToken ? 120 : 40;
+            const bulkLimit = 200;
             const bulkUrl = `${base}/api/analyses?limit=${bulkLimit}${forceRefresh ? '&refresh=1' : ''}`;
             const bulkHeaders: Record<string, string> = { Accept: 'application/json' };
             if (ownerToken) {
@@ -2877,7 +2933,7 @@ export default function App() {
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
                   ? `Route /api/analyses/${match.id} absente sur ce déploiement (HTTP 404) : calcul Poisson effectué uniquement sur les matchs terminés réels déjà chargés.`
-                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.0 pour corriger le fetch IPv4).`
+                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.1 pour corriger le fetch IPv4).`
               );
             } else {
               const hCount = localFallback.sampleSizes?.homeFinishedMatches ?? 0;
@@ -2890,8 +2946,8 @@ export default function App() {
               });
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
-                  ? `Render exécute encore l'ancienne version sans /api/analyses/:matchId (HTTP 404 Route introuvable). Déployez DRABO73-SERVEUR-WEB-V4.0.0.zip pour charger les 5 derniers matchs réels de ${match.homeTeam.name} (ID ${match.homeTeam.id}) et ${match.awayTeam.name} (ID ${match.awayTeam.id}).`
-                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.0 (repli HTTPS IPv4) sur Render puis réessayez.`
+                  ? `Render exécute encore l'ancienne version sans /api/analyses/:matchId (HTTP 404 Route introuvable). Déployez DRABO73-SERVEUR-V4.0.1.zip pour charger les 5 derniers matchs réels de ${match.homeTeam.name} (ID ${match.homeTeam.id}) et ${match.awayTeam.name} (ID ${match.awayTeam.id}).`
+                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.1 (repli HTTPS IPv4) sur Render puis réessayez.`
               );
             }
           } else {
@@ -3050,7 +3106,7 @@ export default function App() {
         if (pDiff !== 0) return pDiff;
         return new Date(a.utcDate).getTime() - new Date(b.utcDate).getTime();
       })
-      .slice(0, 10);
+      .slice(0, 20);
   }, [matches, selectedDateFilter, todayOuagaKey]);
 
   // Authentification Propriétaire sécurisée côté serveur (POST /api/vip/owner-verify)
@@ -3218,7 +3274,7 @@ export default function App() {
         void fetchServerCoupons(null, undefined, undefined, normalizedCode);
       } else if (res?.status === 404) {
         setVipCodeError(
-          'Service de validation VIP (/api/vip/activate-code) introuvable sur Render (HTTP 404). Déployez DRABO73-SERVEUR-V4.0.0-REPARE.zip sur GitHub/Render.'
+          'Service de validation VIP (/api/vip/activate-code) introuvable sur Render (HTTP 404). Déployez DRABO73-SERVEUR-V4.0.1.zip sur GitHub/Render.'
         );
       } else {
         setVipCodeError(
@@ -3448,12 +3504,12 @@ export default function App() {
     document.body.removeChild(a);
   };
 
-  // Téléchargement ZIP Android
+  // Téléchargement ZIP Android V4.0.1 (versionCode 11)
   const handleDownloadZip = async () =>
-    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.0-REPARE.zip', 'DRABO73-ANDROID-V4.0.0-REPARE.zip', true);
+    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.1.zip', 'DRABO73-ANDROID-V4.0.1.zip', true);
 
   const handleDownloadBackendFixZip = async () =>
-    triggerArchiveDownload('/DRABO73-SERVEUR-V4.0.0-REPARE.zip', 'DRABO73-SERVEUR-V4.0.0-REPARE.zip', false);
+    triggerArchiveDownload('/DRABO73-SERVEUR-V4.0.1.zip', 'DRABO73-SERVEUR-V4.0.1.zip', false);
 
   const handleDownloadApk = async () =>
     triggerArchiveDownload('/DRABO73-VIP-PRONOS-v4.0.0.apk', 'DRABO73-VIP-PRONOS-v4.0.0.apk', true);
@@ -3592,7 +3648,7 @@ export default function App() {
               className="flex items-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 text-black px-4 py-2 rounded-xl text-xs font-bold shadow-lg shadow-[#d4af37]/20 transition-all border border-[#fff2be]/40"
             >
               <Download className="w-4 h-4 text-black" />
-              <span>DRABO73-ANDROID-V4.0.0-REPARE.zip</span>
+              <span>DRABO73-ANDROID-V4.0.1.zip</span>
             </button>
           </div>
         </div>
@@ -3845,7 +3901,7 @@ export default function App() {
                     <div className="absolute inset-x-0 top-[53px] bottom-[58px] bg-[#0a0a0e]/98 backdrop-blur-md z-40 overflow-y-auto p-3.5 space-y-3 border-b border-[#d4af37]/30">
                       <div className="flex items-center justify-between bg-[#15151c] border border-[#2f2716] rounded-2xl p-3">
                         <div className="min-w-0">
-                          <div className="text-xs font-black text-[#f3cf55]">MENU DRABO73 VIP V4.0.0</div>
+                          <div className="text-xs font-black text-[#f3cf55]">MENU DRABO73 VIP V4.0.1</div>
                           <div className="text-[10px] text-gray-400 truncate">
                             {isOwnerAdmin
                               ? '👑 ADMIN • VIP ILLIMITÉ (ARON73 / DRABO ARON)'
@@ -3897,7 +3953,7 @@ export default function App() {
 
                       <div className="bg-[#14141b] border border-[#2a2417] rounded-xl p-3 flex items-center justify-between gap-2 text-[10px]">
                         <div className="min-w-0">
-                          <div className="font-bold text-white">Source : {effectiveTarget === 'local' ? 'Local (/api)' : 'Render V4.0.0'}</div>
+                          <div className="font-bold text-white">Source : {effectiveTarget === 'local' ? 'Local (/api)' : 'Render V4.0.1'}</div>
                           <div className="text-gray-400 truncate">football-data.org v4 exclusif</div>
                         </div>
                         <button
@@ -4646,10 +4702,15 @@ export default function App() {
                                 <div>
                                   <span className={`font-bold ${isTempRateLimit ? 'text-[#f5d77f]' : 'text-red-400'}`}>
                                     {isTempRateLimit
-                                      ? 'Pause temporaire HTTP 429 (ce n’est pas une absence de matchs) : '
-                                      : 'Erreur serveur / API : '}
+                                      ? `Pause temporaire HTTP 429 — ${effectiveTarget === 'render' ? 'Render' : 'Serveur local AI Studio'} (ce n’est pas une absence de matchs) : `
+                                      : `Erreur serveur / API (${effectiveTarget === 'render' ? activeRenderUrl : 'Serveur local AI Studio /api'}) : `}
                                   </span>
                                   {activeMatchError}
+                                  {!IS_HOSTED_ON_RENDER && effectiveTarget === 'local' && /400|INVALID_API_KEY/i.test(activeMatchError) && (
+                                    <span className="block mt-1 text-[#f5d77f]">
+                                      Note : cette erreur provient du serveur local AI Studio. Cliquez sur « Basculer Serveur Render (/api) » ci-dessous pour utiliser la production Render.
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="flex flex-wrap gap-1.5">
                                   <button
@@ -4909,7 +4970,40 @@ export default function App() {
 
                     {/* 3. ANALYSES DES MATCHS (Modèle Statistique Poisson — 5 derniers matchs réels) */}
                     {phoneScreen === 'analyses' && (() => {
-                      const selectableMatches = matches.length > 0 ? matches : historyMatches;
+                      const baseSelectableMatches = matches.length > 0 ? matches : historyMatches;
+                      const analysisByMatchId = new Map<number, MatchAnalysis>();
+                      for (const a of analyses) {
+                        analysisByMatchId.set(Number(a.matchId), a);
+                      }
+                      const getLocalTier = (m: RealMatch): { tier: 'HAUTE' | 'MODEREE' | 'LIMITEE' | 'INSUFFISANTE'; rank: number; score: number } => {
+                        const a = analysisByMatchId.get(Number(m.id));
+                        if (!a || a.insufficientData) return { tier: 'INSUFFISANTE', rank: 4, score: 0 };
+                        const score = Number(a.confidence?.percentage ?? 0);
+                        if (a.reliabilityTier) {
+                          const rk = a.reliabilityRank ?? (a.reliabilityTier === 'HAUTE' ? 1 : a.reliabilityTier === 'MODEREE' ? 2 : a.reliabilityTier === 'LIMITEE' ? 3 : 4);
+                          return { tier: a.reliabilityTier, rank: rk, score };
+                        }
+                        if (a.hasComplete5History && score >= 75) return { tier: 'HAUTE', rank: 1, score };
+                        if (a.hasComplete5History || score >= 55) return { tier: 'MODEREE', rank: 2, score };
+                        return { tier: 'LIMITEE', rank: 3, score };
+                      };
+                      const tierCounts = { ALL: baseSelectableMatches.length, HAUTE: 0, MODEREE: 0, LIMITEE: 0, INSUFFISANTE: 0 };
+                      const compSet = new Set<string>();
+                      for (const m of baseSelectableMatches) {
+                        const t = getLocalTier(m).tier;
+                        tierCounts[t]++;
+                        compSet.add(m.competition?.code || m.competition?.name || 'AUTRE');
+                      }
+                      const todayRealCount = baseSelectableMatches.filter((m) => getMatchOuagaDateKey(m) === todayOuagaKey).length;
+                      const selectableMatches = [...baseSelectableMatches]
+                        .filter((m) => reliabilityFilter === 'ALL' || getLocalTier(m).tier === reliabilityFilter)
+                        .sort((a, b) => {
+                          const ta = getLocalTier(a);
+                          const tb = getLocalTier(b);
+                          if (ta.rank !== tb.rank) return ta.rank - tb.rank;
+                          if (tb.score !== ta.score) return tb.score - ta.score;
+                          return new Date(a.utcDate).getTime() - new Date(b.utcDate).getTime();
+                        });
                       return (
                       <div className="p-3.5 space-y-3">
                         <div className="bg-[#17171e] border border-[#2f2716] rounded-xl p-3 flex items-start justify-between gap-2">
@@ -4940,7 +5034,194 @@ export default function App() {
                           </button>
                         </div>
 
-                        {matchesError && (
+                        {/* 4 boutons clairs pour chaque type d'analyse */}
+                        <div className="grid grid-cols-4 gap-1.5" role="tablist" aria-label="Types d'analyse">
+                          {([
+                            { key: 'ALL', label: 'Tout' },
+                            { key: 'POISSON', label: 'Poisson' },
+                            { key: 'CUSTOM', label: 'Perso.' },
+                            { key: 'CORNERS', label: 'Corners' },
+                          ] as const).map((mode) => (
+                            <button
+                              key={mode.key}
+                              type="button"
+                              role="tab"
+                              aria-selected={analysisTabMode === mode.key}
+                              onClick={() => setAnalysisTabMode(mode.key)}
+                              className={`py-2 px-1 rounded-xl text-[10px] font-black uppercase tracking-wide border transition-all ${
+                                analysisTabMode === mode.key
+                                  ? 'bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] text-black border-[#fff2be]/50 shadow-md shadow-[#d4af37]/20'
+                                  : 'bg-[#121218] text-gray-300 border-[#2f2716] hover:border-[#d4af37]/60 hover:text-[#f5d77f]'
+                              }`}
+                            >
+                              {mode.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'CUSTOM') && (
+                          <CustomMatchAnalysisPanel
+                            apiBaseUrl={effectiveBaseUrl}
+                            cooldownSecondsLeft={cooldownSecondsLeft}
+                            onRateLimit={registerRateLimit}
+                            targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                          />
+                        )}
+
+                        {/* Carte spéciale CORNERS VIP (API-Football v3 — zéro donnée inventée) */}
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'CORNERS') && (() => {
+                          const realCornerAnalyses = analyses
+                            .filter((a) => a.cornersData?.available && a.cornersData.expectedCorners && Array.isArray(a.cornersData.overUnderLines) && a.cornersData.overUnderLines.length > 0)
+                            .sort((a, b) => {
+                              const rank = (r?: string) => {
+                                const low = String(r || '').toLowerCase();
+                                if (low.includes('élev') || low.includes('haute')) return 1;
+                                if (low.includes('modér')) return 2;
+                                return 3;
+                              };
+                              return rank(a.cornersData.reliability) - rank(b.cornersData.reliability);
+                            });
+                          const firstUnavailable = analyses.find((a) => a.cornersData && !a.cornersData.available)?.cornersData;
+                          const cornersSuspended =
+                            firstUnavailable?.reasonCode === 'ACCOUNT_SUSPENDED' ||
+                            serverCoupons?.cornersVip?.reasonCode === 'ACCOUNT_SUSPENDED';
+                          const focusMatch = realCornerAnalyses[0]
+                            ? baseSelectableMatches.find((m) => m.id === realCornerAnalyses[0].matchId)
+                            : baseSelectableMatches[0];
+
+                          return (
+                            <div className="bg-gradient-to-br from-[#1b160b] via-[#121218] to-[#0d0d12] border border-[#d4af37]/60 rounded-xl p-3 space-y-2 shadow-lg shadow-black/40">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5">
+                                  <Crown className="w-3.5 h-3.5 text-[#f3cf55]" />
+                                  <h4 className="text-[11px] font-black text-[#f3cf55] uppercase tracking-wider">
+                                    CORNERS VIP
+                                  </h4>
+                                </div>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[8px] font-bold border ${
+                                    realCornerAnalyses.length > 0
+                                      ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                                      : 'bg-amber-950/70 text-amber-300 border-amber-500/40'
+                                  }`}
+                                >
+                                  {realCornerAnalyses.length > 0
+                                    ? `${realCornerAnalyses.length} MATCH(S) RÉEL(S)`
+                                    : 'DONNÉES INDISPONIBLES'}
+                                </span>
+                              </div>
+                              <p className="text-[9px] text-gray-300 leading-snug">
+                                Seuils analysés : <strong className="text-[#f5d77f]">6.5 • 7.5 • 8.5 • 9.5 • 10.5 • 11.5</strong> (Plus/Moins, Dom/Ext, Total, 1ère MT si disponible, loi de Poisson via API-Football v3).
+                              </p>
+                              {realCornerAnalyses.length > 0 ? (
+                                <div className="space-y-1.5">
+                                  {realCornerAnalyses.slice(0, 4).map((a) => {
+                                    const cd = a.cornersData;
+                                    const line85 = cd.overUnderLines?.find((l: any) => l.line === 8.5);
+                                    const line95 = cd.overUnderLines?.find((l: any) => l.line === 9.5);
+                                    const linked = baseSelectableMatches.find((m) => m.id === a.matchId);
+                                    return (
+                                      <button
+                                        key={`cvip_${a.matchId}`}
+                                        type="button"
+                                        onClick={() => linked && void selectMatchForAnalysis(linked)}
+                                        className="w-full text-left bg-[#0d0d12] border border-[#2f2716] hover:border-[#d4af37]/60 rounded-lg p-2 space-y-1 transition-colors"
+                                      >
+                                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                                          <span className="font-bold text-white truncate">{a.matchName}</span>
+                                          <span className="text-[8px] px-1.5 py-0.5 rounded bg-[#261f0e] text-[#f5d77f] font-bold shrink-0">
+                                            {cd.reliability || 'Modérée'}
+                                          </span>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px] font-mono text-gray-300">
+                                          <span>Total att. : <strong className="text-[#f5d77f]">{cd.expectedCorners?.total}</strong></span>
+                                          {hasVipAccess ? (
+                                            <>
+                                              {line85 && <span>+8.5 : <strong className="text-emerald-300">{line85.overPct.toFixed(1)}%</strong></span>}
+                                              {line95 && <span>-9.5 : <strong className="text-amber-300">{line95.underPct.toFixed(1)}%</strong></span>}
+                                            </>
+                                          ) : (
+                                            <span className="text-[#f5d77f] font-bold">VIP REQUIS</span>
+                                          )}
+                                          <span className="text-gray-400">1ère MT : N/D</span>
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div className="bg-[#0d0d12] border border-[#3a3019] rounded-lg p-2 text-[9px] space-y-1">
+                                  <div className={`font-bold ${cornersSuspended ? 'text-red-300' : 'text-amber-300'}`}>
+                                    {cornersSuspended
+                                      ? '⚠️ Compte API-Football v3 suspendu — aucune statistique réelle reçue.'
+                                      : 'ℹ️ Aucune statistique réelle de corners chargée pour le moment.'}
+                                  </div>
+                                  <div className="text-gray-400 leading-snug">
+                                    {cornersSuspended
+                                      ? 'Réactivez le compte sur dashboard.api-football.com puis mettez à jour API_FOOTBALL_KEY sur Render. Aucun chiffre de corners n’est inventé.'
+                                      : 'Ouvrez un match pour consulter le diagnostic API-Football v3 ou utiliser la saisie manuelle Poisson (seuils 6.5 à 11.5).'}
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5 pt-1">
+                                    <button
+                                      type="button"
+                                      disabled={cornersDiagLoading}
+                                      onClick={() => void runCornersLiveDiagnostic()}
+                                      className="px-2.5 py-1 rounded bg-[#1d190f] border border-[#d4af37]/60 text-[#f5d77f] font-bold text-[9px] flex items-center gap-1 disabled:opacity-50"
+                                    >
+                                      <RefreshCw className={`w-3 h-3 ${cornersDiagLoading ? 'animate-spin' : ''}`} />
+                                      <span>{cornersDiagLoading ? 'Test...' : 'Tester API-Football'}</span>
+                                    </button>
+                                    {focusMatch && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setAnalysisTabMode('POISSON');
+                                          void selectMatchForAnalysis(focusMatch);
+                                        }}
+                                        className="px-2.5 py-1 rounded bg-[#261f0e] border border-[#d4af37]/50 text-[#f5d77f] font-bold text-[9px]"
+                                      >
+                                        Calculateur Corners →
+                                      </button>
+                                    )}
+                                  </div>
+                                  {cornersDiagResult && (
+                                    <div
+                                      className={`mt-1.5 p-2 rounded border text-[9px] leading-snug ${
+                                        cornersDiagResult.connected
+                                          ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+                                          : cornersDiagResult.errorCode === 'ACCOUNT_SUSPENDED'
+                                            ? 'bg-red-950/60 border-red-500/40 text-red-200'
+                                            : 'bg-amber-950/60 border-amber-500/40 text-amber-200'
+                                      }`}
+                                    >
+                                      <div className="font-bold">
+                                        {cornersDiagResult.connected
+                                          ? '✓ API-Football v3 connecté'
+                                          : `✕ API-Football v3 non connecté${cornersDiagResult.errorCode ? ` (${cornersDiagResult.errorCode})` : ''}`}
+                                      </div>
+                                      <div>{cornersDiagResult.message || cornersDiagResult.error || 'Aucune donnée retournée.'}</div>
+                                      {cornersDiagResult.checkedAtUtc && (
+                                        <div className="text-[8px] opacity-80 font-mono mt-0.5">
+                                          Vérifié : {cornersDiagResult.checkedAtUtc.slice(0, 19).replace('T', ' ')} UTC
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {analysisTabMode === 'CORNERS' && selectedAnalysis?.cornersData && (
+                          <CornersPoissonCard
+                            matchId={selectedAnalysis.matchId}
+                            matchName={selectedAnalysis.matchName}
+                            cornersData={selectedAnalysis.cornersData}
+                          />
+                        )}
+
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'POISSON') && matchesError && (
                           <div className="p-2.5 bg-[#291717] border border-red-500/40 rounded-xl text-[10px] text-red-200 space-y-1.5">
                             <div><strong className="text-red-400">Erreur API : </strong>{matchesError}</div>
                             <div className="flex flex-wrap gap-1.5">
@@ -4967,7 +5248,7 @@ export default function App() {
                           </div>
                         )}
 
-                        {selectedAnalysisError && (
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'POISSON') && selectedAnalysisError && (
                           <div className="p-2.5 bg-red-950/60 border border-red-500/40 rounded-lg text-[10px] text-red-100 space-y-1.5">
                             <div>⚠️ {selectedAnalysisError}</div>
                             <div className="flex flex-wrap gap-1.5">
@@ -4999,42 +5280,102 @@ export default function App() {
                           </div>
                         )}
 
-                        {/* Sélecteur de match réel */}
-                        {selectableMatches.length > 0 ? (
-                          <div className="bg-[#121218] border border-[#2b2516] rounded-xl p-2.5 space-y-1.5">
-                            <label className="text-[10px] font-bold text-[#f5d77f] block">
-                              Sélectionner un match officiel ({selectableMatches.length} disponibles{matches.length === 0 ? ' • terminés récents' : ''}) :
-                            </label>
-                            <select
-                              value={selectedAnalysisMatchId ?? ''}
-                              onChange={(e) => {
-                                const id = Number(e.target.value);
-                                const found = selectableMatches.find(m => m.id === id);
-                                if (found) void selectMatchForAnalysis(found, false);
-                              }}
-                              className="w-full bg-[#0a0a0e] border border-[#3a311c] rounded-lg px-2.5 py-2 text-[11px] text-white font-semibold focus:outline-none focus:border-[#d4af37]"
-                            >
-                              {selectableMatches.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  [{m.competition.code || m.competition.name}] {m.homeTeam.shortName || m.homeTeam.name} vs {m.awayTeam.shortName || m.awayTeam.name}
-                                </option>
-                              ))}
-                            </select>
-                            <div className="flex gap-1.5 overflow-x-auto pt-1 pb-0.5">
-                              {selectableMatches.slice(0, 8).map((m) => (
+                        {/* Sélecteur de match réel classé par fiabilité */}
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'POISSON') && (baseSelectableMatches.length > 0 ? (
+                          <div className="bg-[#121218] border border-[#2b2516] rounded-xl p-2.5 space-y-2">
+                            <div className="grid grid-cols-3 gap-1.5 text-center">
+                              <div className="bg-[#0a0a0e] border border-[#2a2417] rounded-lg py-1 px-1.5">
+                                <div className="text-[8px] text-gray-400 uppercase font-bold">Aujourd’hui</div>
+                                <div className="text-[11px] font-black text-[#f3cf55]">{todayRealCount}</div>
+                              </div>
+                              <div className="bg-[#0a0a0e] border border-[#2a2417] rounded-lg py-1 px-1.5">
+                                <div className="text-[8px] text-gray-400 uppercase font-bold">Total (10j)</div>
+                                <div className="text-[11px] font-black text-white">{baseSelectableMatches.length}</div>
+                              </div>
+                              <div className="bg-[#0a0a0e] border border-[#2a2417] rounded-lg py-1 px-1.5">
+                                <div className="text-[8px] text-gray-400 uppercase font-bold">Championnats</div>
+                                <div className="text-[11px] font-black text-emerald-300">{compSet.size}</div>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {([
+                                { key: 'ALL', label: `Tous (${tierCounts.ALL})` },
+                                { key: 'HAUTE', label: `Haute (${tierCounts.HAUTE})` },
+                                { key: 'MODEREE', label: `Modérée (${tierCounts.MODEREE})` },
+                                { key: 'LIMITEE', label: `Limitée (${tierCounts.LIMITEE})` }
+                              ] as const).map((tab) => (
                                 <button
-                                  key={m.id}
+                                  key={tab.key}
                                   type="button"
-                                  onClick={() => void selectMatchForAnalysis(m, false)}
-                                  className={`shrink-0 px-2 py-1 rounded-lg text-[9px] font-bold border transition-all ${
-                                    selectedAnalysisMatchId === m.id
+                                  onClick={() => setReliabilityFilter(tab.key)}
+                                  className={`px-2 py-0.5 rounded text-[9px] font-bold border transition-all ${
+                                    reliabilityFilter === tab.key
                                       ? 'bg-[#d4af37] text-black border-[#f5d77f]'
                                       : 'bg-[#1a1a22] text-gray-300 border-[#2c2516]'
                                   }`}
                                 >
-                                  {m.homeTeam.tla || m.homeTeam.shortName?.slice(0, 3)} vs {m.awayTeam.tla || m.awayTeam.shortName?.slice(0, 3)}
+                                  {tab.label}
                                 </button>
                               ))}
+                            </div>
+                            <label className="text-[10px] font-bold text-[#f5d77f] block">
+                              Matchs officiels classés par fiabilité ({selectableMatches.length} affichés{matches.length === 0 ? ' • terminés récents' : ''}) :
+                            </label>
+                            <div className="flex gap-1.5 items-center">
+                              <select
+                                value={selectedAnalysisMatchId ?? ''}
+                                onChange={(e) => {
+                                  const id = Number(e.target.value);
+                                  const found = selectableMatches.find(m => m.id === id);
+                                  if (found) void selectMatchForAnalysis(found, false);
+                                }}
+                                className="flex-1 min-w-0 bg-[#0a0a0e] border border-[#3a311c] rounded-lg px-2.5 py-2 text-[11px] text-white font-semibold focus:outline-none focus:border-[#d4af37]"
+                              >
+                                {selectableMatches.map((m) => {
+                                  const t = getLocalTier(m);
+                                  const tag = t.tier === 'HAUTE' ? '★' : t.tier === 'MODEREE' ? '◆' : t.tier === 'LIMITEE' ? '•' : '○';
+                                  return (
+                                    <option key={m.id} value={m.id}>
+                                      {tag} [{m.competition.code || m.competition.name}] {m.homeTeam.shortName || m.homeTeam.name} vs {m.awayTeam.shortName || m.awayTeam.name}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={isLoadingSelectedAnalysis || cooldownSecondsLeft > 0}
+                                onClick={() => {
+                                  const target = selectableMatches.find(m => m.id === selectedAnalysisMatchId) || selectableMatches[0];
+                                  if (target) void selectMatchForAnalysis(target, false, undefined, true);
+                                }}
+                                className="shrink-0 px-2.5 py-2 rounded-lg bg-gradient-to-r from-[#f5d77f] to-[#d4af37] text-black font-black text-[10px] uppercase disabled:opacity-50"
+                              >
+                                Analyser
+                              </button>
+                            </div>
+                            <div className="flex gap-1.5 overflow-x-auto pt-1 pb-0.5">
+                              {selectableMatches.map((m) => {
+                                const t = getLocalTier(m);
+                                const dotColor =
+                                  t.tier === 'HAUTE' ? 'bg-emerald-400' :
+                                  t.tier === 'MODEREE' ? 'bg-[#f3cf55]' :
+                                  t.tier === 'LIMITEE' ? 'bg-amber-400' : 'bg-gray-500';
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    onClick={() => void selectMatchForAnalysis(m, false)}
+                                    className={`shrink-0 px-2 py-1 rounded-lg text-[9px] font-bold border transition-all flex items-center gap-1 ${
+                                      selectedAnalysisMatchId === m.id
+                                        ? 'bg-[#d4af37] text-black border-[#f5d77f]'
+                                        : 'bg-[#1a1a22] text-gray-300 border-[#2c2516]'
+                                    }`}
+                                  >
+                                    <span className={`w-1.5 h-1.5 rounded-full ${selectedAnalysisMatchId === m.id ? 'bg-black' : dotColor}`} />
+                                    <span>{m.homeTeam.tla || m.homeTeam.shortName?.slice(0, 3)} vs {m.awayTeam.tla || m.awayTeam.shortName?.slice(0, 3)}</span>
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
                         ) : !isLoadingMatches && !matchesError && (
@@ -5048,10 +5389,10 @@ export default function App() {
                               Actualiser les matchs réels
                             </button>
                           </div>
-                        )}
+                        ))}
 
                         {/* État de chargement (ne bloque plus la vue si un match ou sélecteur est déjà prêt) */}
-                        {(isLoadingSelectedAnalysis || (isLoadingMatches && selectableMatches.length === 0)) && (
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'POISSON') && (isLoadingSelectedAnalysis || (isLoadingMatches && selectableMatches.length === 0)) && (
                           <div className="bg-[#17171e] border border-[#2f2716] p-5 rounded-xl text-center space-y-2">
                             <RefreshCw className="w-5 h-5 text-[#f5d77f] animate-spin mx-auto" />
                             <div className="text-xs font-bold text-[#f5d77f]">
@@ -5064,7 +5405,7 @@ export default function App() {
                         )}
 
                         {/* Détail de l'analyse sélectionnée */}
-                        {!isLoadingSelectedAnalysis && selectedAnalysis && (
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'POISSON') && !isLoadingSelectedAnalysis && selectedAnalysis && (
                           <div className="bg-[#17171e] border border-[#2f2716] p-3.5 rounded-xl space-y-3">
                             <div className="flex items-center justify-between">
                               <span className="text-[10px] font-semibold text-[#f5d77f]">{selectedAnalysis.competition}</span>
@@ -5090,6 +5431,58 @@ export default function App() {
                               </div>
                             ) : (
                               <>
+                                {/* Synthèse rapide des 6 marchés principaux */}
+                                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[9px]">
+                                  <div className="bg-[#111116] border border-[#d4af37]/35 rounded-lg p-1.5">
+                                    <div className="text-[7px] text-gray-400 uppercase font-bold">1 / N / 2</div>
+                                    <div className="text-[#f5d77f] font-mono font-bold truncate">
+                                      {selectedAnalysis.probabilities
+                                        ? `${selectedAnalysis.probabilities.homeWin} / ${selectedAnalysis.probabilities.draw} / ${selectedAnalysis.probabilities.awayWin}`
+                                        : 'N/D'}
+                                    </div>
+                                  </div>
+                                  <div className="bg-[#111116] border border-[#d4af37]/35 rounded-lg p-1.5">
+                                    <div className="text-[7px] text-gray-400 uppercase font-bold">Score probable #1</div>
+                                    <div className="text-white font-mono font-black">
+                                      {selectedAnalysis.exactScoresEstimated?.[0]
+                                        ? `${selectedAnalysis.exactScoresEstimated[0].score} (${selectedAnalysis.exactScoresEstimated[0].probability})`
+                                        : 'N/D'}
+                                    </div>
+                                  </div>
+                                  <div className="bg-[#111116] border border-[#2f2716] rounded-lg p-1.5">
+                                    <div className="text-[7px] text-gray-400 uppercase font-bold">Plus / Moins 2.5</div>
+                                    <div className="font-mono font-bold text-emerald-300 truncate">
+                                      {selectedAnalysis.goalsEstimation?.over2_5
+                                        ? `+${selectedAnalysis.goalsEstimation.over2_5} / -${selectedAnalysis.goalsEstimation.under2_5 || 'N/D'}`
+                                        : 'N/D'}
+                                    </div>
+                                  </div>
+                                  <div className="bg-[#111116] border border-[#2f2716] rounded-lg p-1.5">
+                                    <div className="text-[7px] text-gray-400 uppercase font-bold">BTTS OUI / NON</div>
+                                    <div className="font-mono font-bold text-white truncate">
+                                      {selectedAnalysis.goalsEstimation?.bttsYes
+                                        ? `${selectedAnalysis.goalsEstimation.bttsYes} / ${selectedAnalysis.goalsEstimation.bttsNo || 'N/D'}`
+                                        : 'N/D'}
+                                    </div>
+                                  </div>
+                                  <div className="bg-[#111116] border border-[#2f2716] rounded-lg p-1.5">
+                                    <div className="text-[7px] text-gray-400 uppercase font-bold">1ère Mi-Temps</div>
+                                    <div className={`font-mono font-bold truncate ${selectedAnalysis.halfTimePrediction?.available ? 'text-[#f5d77f]' : 'text-amber-300'}`}>
+                                      {selectedAnalysis.halfTimePrediction?.available
+                                        ? (selectedAnalysis.halfTimePrediction.exactScores?.[0]?.score || selectedAnalysis.halfTimePrediction.probabilities?.over0_5 || 'Dispo')
+                                        : 'Insuffisant'}
+                                    </div>
+                                  </div>
+                                  <div className="bg-[#111116] border border-[#2f2716] rounded-lg p-1.5">
+                                    <div className="text-[7px] text-gray-400 uppercase font-bold">Corners</div>
+                                    <div className={`font-mono font-bold truncate ${selectedAnalysis.cornersData?.available ? 'text-emerald-300' : 'text-amber-300'}`}>
+                                      {selectedAnalysis.cornersData?.available && selectedAnalysis.cornersData.expectedCorners
+                                        ? `Att. ${selectedAnalysis.cornersData.expectedCorners.total}`
+                                        : 'Indisponible'}
+                                    </div>
+                                  </div>
+                                </div>
+
                                 {/* SECTION 1 : MATCH COMPLET */}
                                 <div className="flex items-center gap-2 pt-0.5">
                                   <span className="h-px flex-1 bg-[#d4af37]/30" />
@@ -5716,7 +6109,7 @@ export default function App() {
                                       </div>
                                       {hasVipAccess ? (
                                         trioItems.map((c: any) => (
-                                          <div key={`trio_${c.matchId}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
+                                          <div key={`trio_${c.matchId}_${c.market || 'dc'}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
                                             <span className="truncate">{c.matchName}</span>
                                             <span className="text-[#f5d77f] font-semibold shrink-0">{c.pick} ({c.confidence}%)</span>
                                           </div>
@@ -5727,13 +6120,48 @@ export default function App() {
                                     </div>
                                   )}
 
+                                  {/* Section CORNERS VIP intégrée aux combinés (API-Football v3 réel uniquement) */}
+                                  <div className="bg-[#101015] border border-[#d4af37]/40 rounded-lg p-2 space-y-1">
+                                    <div className="text-[10px] font-bold text-[#f5d77f] flex items-center justify-between">
+                                      <span>🚩 CORNERS VIP (6.5 → 11.5)</span>
+                                      {!hasVipAccess ? (
+                                        <Lock className="w-3 h-3 text-[#f5d77f]" />
+                                      ) : (
+                                        <span className="text-[8px] font-bold text-gray-300">
+                                          {serverCoupons?.cornersVip?.available ? 'API-Football v3' : 'DONNÉES INDISPONIBLES'}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {Array.isArray(serverCoupons?.corners) && serverCoupons.corners.length > 0 ? (
+                                      hasVipAccess ? (
+                                        serverCoupons.corners.map((c: any) => (
+                                          <div key={`cv_${c.matchId}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
+                                            <span className="truncate">{c.matchName}</span>
+                                            <span className="text-[#f5d77f] font-semibold shrink-0">{c.pick} • {c.reliability}</span>
+                                          </div>
+                                        ))
+                                      ) : (
+                                        <div className="text-[10px] text-gray-400">
+                                          {serverCoupons.corners.length} sélection(s) corners vérifiée(s) — Réservé VIP &amp; ARON73
+                                        </div>
+                                      )
+                                    ) : (
+                                      <div className="text-[9px] text-amber-300/90 leading-snug">
+                                        {serverCoupons?.cornersVip?.reason || 'DONNÉES INDISPONIBLES : aucune statistique réelle API-Football v3 disponible pour les matchs actuels. Zéro pick corners inventé.'}
+                                      </div>
+                                    )}
+                                  </div>
+
                                   <a
                                     href={`https://wa.me/?text=${encodeURIComponent(
                                       [
-                                        '👑 DRABO73 VIP PRONOS V4.0.0 — « LA CONFIANCE RESTE »',
+                                        '👑 DRABO73 VIP PRONOS V4.0.1 — « LA CONFIANCE RESTE »',
                                         securiteItems.length > 0 ? `\n🛡️ Coupon Sécurité:\n${securiteItems.map((c: any) => `• ${c.matchName} -> ${c.pick}`).join('\n')}` : '',
                                         hasVipAccess && duoItems.length > 0 ? `\n⭐ Coupon Duo:\n${duoItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.confidence}%)`).join('\n')}` : '',
                                         hasVipAccess && trioItems.length > 0 ? `\n👑 Coupon Trio:\n${trioItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.confidence}%)`).join('\n')}` : '',
+                                        hasVipAccess && Array.isArray(serverCoupons?.corners) && serverCoupons.corners.length > 0
+                                          ? `\n🚩 CORNERS VIP:\n${serverCoupons.corners.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.reliability})`).join('\n')}`
+                                          : '',
                                       ].filter(Boolean).join('\n')
                                     )}`}
                                     target="_blank"
@@ -6775,7 +7203,7 @@ export default function App() {
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Version :</span>
-                            <span className="text-white">4.0.0 VIP (Zéro Démo)</span>
+                            <span className="text-white">4.0.1 VIP (Zéro Démo)</span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Package Android :</span>
@@ -7243,7 +7671,7 @@ export default function App() {
                   <div>
                     <div className="font-semibold text-white">Synchronisation GitHub (branche main) &amp; Render</div>
                     <div className="text-[11px] text-gray-300">
-                      Tous les fichiers corrigés sont prêts dans <strong className="text-white">DRABO73-SERVEUR-WEB-V4.0.0.zip</strong> pour votre dépôt <code className="text-white">arondrabo5-arch/DRABO73</code>.
+                      Tous les fichiers corrigés sont prêts dans <strong className="text-white">DRABO73-SERVEUR-V4.0.1.zip</strong> pour votre dépôt <code className="text-white">arondrabo5-arch/DRABO73</code>.
                     </div>
                   </div>
                 </div>
@@ -7301,7 +7729,7 @@ export default function App() {
                     Méthode Simple sur Téléphone Infinix (Sans commandes) :
                   </div>
                   <ol className="list-decimal list-inside text-[11px] text-gray-200 space-y-1">
-                    <li>Téléchargez <strong>DRABO73-SERVEUR-WEB-V4.0.0.zip</strong> puis décompressez-le dans votre gestionnaire de fichiers Infinix (activez <em>Afficher les fichiers cachés</em> pour voir le dossier <code className="text-white">.github/</code>).</li>
+                    <li>Téléchargez <strong>DRABO73-SERVEUR-V4.0.1.zip</strong> puis décompressez-le dans votre gestionnaire de fichiers Infinix (activez <em>Afficher les fichiers cachés</em> pour voir le dossier <code className="text-white">.github/</code>).</li>
                     <li>Ouvrez <code className="text-[#f5d77f]">github.com/arondrabo5-arch/DRABO73</code> dans Chrome (mode bureau), cliquez sur <strong>Add file &gt; Upload files</strong> et sélectionnez les fichiers extraits (<code className="text-white">server.ts</code>, <code className="text-white">server.js</code>, <code className="text-white">package.json</code>, <code className="text-white">render.yaml</code>, <code className="text-white">.github/</code>, <code className="text-white">services/</code>, <code className="text-white">src/</code>).</li>
                     <li>Appuyez sur <strong>Commit changes</strong> (branche <code className="text-white">main</code>).</li>
                     <li>Ouvrez <code className="text-[#f5d77f]">dashboard.render.com</code> &gt; service <strong>drabo73-we6c</strong> &gt; <strong>Manual Deploy &gt; Clear build cache &amp; deploy</strong>.</li>
@@ -7313,7 +7741,7 @@ export default function App() {
                     Alternative PC (Git) : Mettre à jour votre dépôt GitHub (Frontend + Backend)
                   </div>
                   <div className="text-[#f5d77f] space-y-1">
-                    <div># Extrayez DRABO73-SERVEUR-WEB-V4.0.0.zip dans votre dépôt local DRABO73</div>
+                    <div># Extrayez DRABO73-SERVEUR-V4.0.1.zip dans votre dépôt local DRABO73</div>
                     <div>git status</div>
                     <div>git add server.ts server.js services/ package.json render.yaml .node-version .github/ index.html vite.config.ts tsconfig.json src public .env.example README.md</div>
                     <div>git commit -m "feat(analyses): poisson model /api/analyses + DRABO ARON lifetime admin"</div>
@@ -7358,10 +7786,10 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-base font-black text-white">
-                    APK Android DRABO73 VIP PRONOS v4.0.0 (versionCode 10)
+                    Sources Android V4.0.1 (versionCode 11) &amp; APK précompilé v4.0.0 (v10)
                   </h3>
                   <p className="text-xs text-[#d4af37]">
-                    Compilation Gradle 8.4 + JDK 17 + Android SDK 34 vérifiée
+                    Workflow GitHub Actions v4.0.1 (Gradle 8.4 + JDK 17 + Android SDK 34)
                   </p>
                 </div>
               </div>
@@ -7372,7 +7800,7 @@ export default function App() {
                   <span>APK DRABO73-VIP-PRONOS-v4.0.0.apk compilé, signé (v2) et vérifié</span>
                 </p>
                 <p>
-                  Sources mises à jour (<strong>64 fichiers</strong> dont <code className="text-white">MatchAnalysis.kt</code>) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.0-REPARE.zip</code> : <code className="text-white">versionCode = 10</code>, <code className="text-white">versionName = 4.0.0</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
+                  Sources mises à jour (<strong>64 fichiers</strong> dont <code className="text-white">MatchAnalysis.kt</code>) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.1.zip</code> : <code className="text-white">versionCode = 11</code>, <code className="text-white">versionName = 4.0.1</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>. L&apos;APK précompilé local reste en <strong>v4.0.0 (versionCode 10)</strong> jusqu&apos;à la compilation GitHub Actions de la v4.0.1.
                 </p>
                 <p className="text-emerald-200/90">
                   Signature APK v2 validée via <code className="text-white">apksigner</code> et manifeste/DEX contrôlés via <code className="text-white">aapt2</code> (9 écrans complets, thème noir &amp; or <code className="text-white">LA CONFIANCE RESTE</code>, <code className="text-white">Africa/Ouagadougou</code>, reconnaissance <code className="text-white">ARON73</code>).
@@ -7430,21 +7858,21 @@ export default function App() {
                     className="bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger DRABO73-VIP-PRONOS-v4.0.0.apk</span>
+                    <span>Télécharger DRABO73-VIP-PRONOS-v4.0.0.apk (précompilé v10)</span>
                   </button>
                   <button
                     onClick={handleDownloadZip}
                     className="bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger DRABO73-ANDROID-V4.0.0-REPARE.zip</span>
+                    <span>Télécharger DRABO73-ANDROID-V4.0.1.zip</span>
                   </button>
                   <button
                     onClick={handleDownloadBackendFixZip}
                     className="bg-[#1b1810] hover:bg-[#2a2414] border border-[#d4af37]/50 text-[#f5d77f] font-semibold text-xs px-4 py-2.5 rounded-xl flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>DRABO73-SERVEUR-V4.0.0-REPARE.zip</span>
+                    <span>DRABO73-SERVEUR-V4.0.1.zip</span>
                   </button>
                 </div>
               </div>

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GitHubUserProfile } from './oauthHelpers.ts';
+import { ANDROID_FILES } from '../src/androidFilesData.ts';
 
 export const DEFAULT_GITHUB_OWNER = 'arondrabo5-arch';
 export const DEFAULT_GITHUB_REPO = 'DRABO73';
@@ -259,21 +260,41 @@ export function listSyncableProjectFiles(rootDir: string): Array<{ relPath: stri
   return results.sort((a, b) => a.relPath.localeCompare(b.relPath));
 }
 
-function listAndroidSyncFiles(rootDir: string): Array<{ relPath: string; absPath: string }> {
+function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffer: Buffer }> {
   const resolvedRoot = path.resolve(rootDir);
-  const candidates: Array<{ relPath: string; localRel: string }> = [
-    { relPath: '.github/workflows/android-apk.yml', localRel: 'public/android-apk.yml' },
-    { relPath: 'DRABO73-ANDROID-V4.0.0-REPARE.zip', localRel: 'public/DRABO73-ANDROID-V4.0.0-REPARE.zip' },
-  ];
-  const files: Array<{ relPath: string; absPath: string }> = [];
-  for (const item of candidates) {
-    const absPath = path.resolve(resolvedRoot, item.localRel);
-    if (!absPath.startsWith(resolvedRoot + path.sep)) continue;
-    if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
-      files.push({ relPath: item.relPath, absPath });
-    }
+  const entries: Array<{ relPath: string; buffer: Buffer }> = [];
+  const seen = new Set<string>();
+
+  // 1. Publie directement les 64 fichiers Android (dont app/build.gradle.kts v4.0.1, PronoRepository.kt, PronosFragment.kt, Constants.kt, workflow réparé)
+  for (const [key, item] of Object.entries(ANDROID_FILES)) {
+    const relPath = String(item?.path || key).replace(/^\/+/, '');
+    if (!relPath || seen.has(relPath)) continue;
+    seen.add(relPath);
+    entries.push({
+      relPath,
+      buffer: Buffer.from(String(item?.content ?? ''), 'utf8'),
+    });
   }
-  return files;
+
+  // 2. Garantit le workflow public/android-apk.yml le plus récent
+  const workflowAbs = path.resolve(resolvedRoot, 'public/android-apk.yml');
+  if (workflowAbs.startsWith(resolvedRoot + path.sep) && fs.existsSync(workflowAbs) && fs.statSync(workflowAbs).isFile()) {
+    const existingIdx = entries.findIndex((e) => e.relPath === '.github/workflows/android-apk.yml');
+    const wfBuf = fs.readFileSync(workflowAbs);
+    if (existingIdx >= 0) entries[existingIdx] = { relPath: '.github/workflows/android-apk.yml', buffer: wfBuf };
+    else entries.push({ relPath: '.github/workflows/android-apk.yml', buffer: wfBuf });
+  }
+
+  // 3. Archive ZIP v4.0.1 (versionCode 11) en complément
+  const zipV401 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.1.zip');
+  const zipLegacy = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.0-REPARE.zip');
+  if (zipV401.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV401) && fs.statSync(zipV401).isFile()) {
+    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.1.zip', buffer: fs.readFileSync(zipV401) });
+  } else if (zipLegacy.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipLegacy) && fs.statSync(zipLegacy).isFile()) {
+    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.0-REPARE.zip', buffer: fs.readFileSync(zipLegacy) });
+  }
+
+  return entries.sort((a, b) => a.relPath.localeCompare(b.relPath));
 }
 
 export async function syncProjectToGitHub(
@@ -296,8 +317,8 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.0 — Workflow APK corrigé & archive REPARE vérifiée'
-      : 'Sync DRABO73 VIP PRONOS V4.0.0 (Corners, 1ère MT, ADMIN ARON73)';
+      ? 'DRABO73-ANDROID V4.0.1 — 64 fichiers (versionCode 11), Analyse Personnalisée, 13 ligues, 200 analyses & workflow APK réparé'
+      : 'DRABO73 V4.0.1 — 13 compétitions, fenêtre 10j, 200 analyses classées par fiabilité & Analyse Personnalisée';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 
   // 1. Vérifie que le dépôt EXISTE et que l'utilisateur a les droits d'écriture (ne crée JAMAIS de nouveau dépôt)
@@ -345,20 +366,22 @@ export async function syncProjectToGitHub(
     }
   }
 
-  const localFiles =
+  const localEntries =
     syncMode === 'android'
-      ? listAndroidSyncFiles(options.rootDir)
-      : listSyncableProjectFiles(options.rootDir);
-  if (localFiles.length === 0) {
+      ? listAndroidSyncEntries(options.rootDir)
+      : listSyncableProjectFiles(options.rootDir).map((file) => ({
+          relPath: file.relPath,
+          buffer: fs.readFileSync(file.absPath),
+        }));
+  if (localEntries.length === 0) {
     throw new Error('Aucun fichier valide trouvé à synchroniser.');
   }
   const changedFiles: Array<{ relPath: string; buffer: Buffer }> = [];
 
-  for (const file of localFiles) {
-    const buffer = fs.readFileSync(file.absPath);
-    const localSha = computeGitBlobSha(buffer);
-    if (remoteBlobMap.get(file.relPath) !== localSha) {
-      changedFiles.push({ relPath: file.relPath, buffer });
+  for (const entry of localEntries) {
+    const localSha = computeGitBlobSha(entry.buffer);
+    if (remoteBlobMap.get(entry.relPath) !== localSha) {
+      changedFiles.push({ relPath: entry.relPath, buffer: entry.buffer });
     }
   }
 
@@ -373,7 +396,7 @@ export async function syncProjectToGitHub(
       commitSha: parentSha,
       commitUrl: `https://github.com/${owner}/${repo}/commit/${parentSha}`,
       filesUploaded: 0,
-      filesScanned: localFiles.length,
+      filesScanned: localEntries.length,
       commitMessage: 'Aucun fichier modifié : le dépôt GitHub est déjà à jour.',
     };
   }
@@ -476,7 +499,7 @@ export async function syncProjectToGitHub(
     commitSha,
     commitUrl: verifyRes.data?.html_url || newCommitRes.data.html_url || `https://github.com/${owner}/${repo}/commit/${commitSha}`,
     filesUploaded: treeEntries.length,
-    filesScanned: localFiles.length,
+    filesScanned: localEntries.length,
     commitMessage,
   };
 }

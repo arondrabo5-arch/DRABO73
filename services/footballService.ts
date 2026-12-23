@@ -1328,8 +1328,8 @@ export async function getRealMatches(options: any = {}) {
   }
 
   const offsetFromToday = diffDaysBetweenIsoDates(todayIso, dateFromStr);
-  if (isSingleDayRequest && !options.competitions && !options.status && offsetFromToday >= 0 && offsetFromToday <= 6) {
-    const futureIso = addDaysToIsoDate(todayIso, 7);
+  if (isSingleDayRequest && !options.competitions && !options.status && offsetFromToday >= 0 && offsetFromToday <= 9) {
+    const futureIso = addDaysToIsoDate(todayIso, 10);
     const sharedRes: any = await fetchMatchesWindow(todayIso, futureIso, undefined, undefined, bypassCache);
     if (sharedRes?.status !== 'OK') return sharedRes;
     const dayOnly = normalizeAndDeduplicateMatches(
@@ -1385,13 +1385,13 @@ export async function getRealMatches(options: any = {}) {
 }
 
 /**
- * Matchs à venir et en direct sur les 7 prochains jours (/api/matches/upcoming)
+ * Matchs à venir et en direct sur les 10 prochains jours (/api/matches/upcoming — fenêtre max officielle football-data.org V4 en 1 seul appel)
  */
 export async function getUpcomingMatches(options: any = {}) {
   const bypassCache = isRefreshRequested(options);
   const todayIso = formatOuagadougouDate(new Date());
   const parsedDays = Number(options.days);
-  const spanDays = Number.isFinite(parsedDays) && parsedDays >= 1 && parsedDays <= 30 ? Math.floor(parsedDays) : 7;
+  const spanDays = Number.isFinite(parsedDays) && parsedDays >= 1 && parsedDays <= 30 ? Math.floor(parsedDays) : 10;
   const futureIso = addDaysToIsoDate(todayIso, spanDays);
   const rawFrom = typeof options.dateFrom === 'string' ? options.dateFrom.trim() : '';
   const rawTo = typeof options.dateTo === 'string' ? options.dateTo.trim() : '';
@@ -1407,13 +1407,29 @@ export async function getUpcomingMatches(options: any = {}) {
       return exclusiveBound ? (dk >= dateFromStr && dk < dateToStr) : dk === dateFromStr;
     })
   );
+  const compMap = new Map<string, { code: string; name: string; count: number }>();
+  let todayCount = 0;
+  for (const m of cleaned) {
+    const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
+    if (dk === todayIso) todayCount++;
+    const code = String(m?.competition?.code || m?.competition?.name || 'AUTRE').trim();
+    const name = String(m?.competition?.name || code).trim();
+    const existing = compMap.get(code);
+    if (existing) existing.count++;
+    else compMap.set(code, { code, name, count: 1 });
+  }
+  const competitionsBreakdown = Array.from(compMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   return {
     ...res,
     timezone: 'Africa/Ouagadougou',
     today: todayIso,
+    todayCount,
     date: dateFromStr,
     dateFrom: dateFromStr,
     dateTo: dateToStr,
+    windowDays: spanDays,
+    competitionsCount: competitionsBreakdown.length,
+    competitionsBreakdown,
     total: cleaned.length,
     matches: cleaned
   };
@@ -2692,13 +2708,15 @@ export function computePoissonDistribution(lambdaHome: number, lambdaAway: numbe
   const overUnderLines = goalLines.map((line) => {
     const k = Math.floor(line);
     const underExact = poissonCdfRaw(k, lambdaTotal);
+    const underPct = Number((underExact * 100).toFixed(1));
+    const overPct = Number((100 - underPct).toFixed(1));
     const overExact = Math.max(0, Math.min(1, 1 - underExact));
     return {
       line,
       overRaw: overExact * 100,
       underRaw: underExact * 100,
-      overPct: Number((overExact * 100).toFixed(1)),
-      underPct: Number((underExact * 100).toFixed(1)),
+      overPct,
+      underPct,
     };
   });
 
@@ -2757,26 +2775,26 @@ export function computePoissonDistribution(lambdaHome: number, lambdaAway: numbe
     over3_5Raw: over3_5Exact * 100,
     over4_5Raw: over4_5Exact * 100,
     bttsRaw: bttsExact * 100,
-    over0_5Pct: Number((over0_5Exact * 100).toFixed(1)),
-    over1_5Pct: Number((over1_5Exact * 100).toFixed(1)),
-    over2_5Pct: Number((over2_5Exact * 100).toFixed(1)),
-    over3_5Pct: Number((over3_5Exact * 100).toFixed(1)),
-    over4_5Pct: Number((over4_5Exact * 100).toFixed(1)),
-    under0_5Pct: Number(((1 - over0_5Exact) * 100).toFixed(1)),
-    under1_5Pct: Number(((1 - over1_5Exact) * 100).toFixed(1)),
-    under2_5Pct: Number(((1 - over2_5Exact) * 100).toFixed(1)),
-    under3_5Pct: Number(((1 - over3_5Exact) * 100).toFixed(1)),
-    under4_5Pct: Number(((1 - over4_5Exact) * 100).toFixed(1)),
+    over0_5Pct: overUnderLines[0].overPct,
+    over1_5Pct: overUnderLines[1].overPct,
+    over2_5Pct: overUnderLines[2].overPct,
+    over3_5Pct: overUnderLines[3].overPct,
+    over4_5Pct: overUnderLines[4].overPct,
+    under0_5Pct: overUnderLines[0].underPct,
+    under1_5Pct: overUnderLines[1].underPct,
+    under2_5Pct: overUnderLines[2].underPct,
+    under3_5Pct: overUnderLines[3].underPct,
+    under4_5Pct: overUnderLines[4].underPct,
     overUnderLines,
     requestedGoalMarkets: [
-      { key: 'over_0_5', label: 'Plus de 0.5 but', line: 0.5, side: 'OVER', probabilityPct: Number((over0_5Exact * 100).toFixed(1)) },
-      { key: 'over_1_5', label: 'Plus de 1.5 buts', line: 1.5, side: 'OVER', probabilityPct: Number((over1_5Exact * 100).toFixed(1)) },
-      { key: 'over_2_5', label: 'Plus de 2.5 buts', line: 2.5, side: 'OVER', probabilityPct: Number((over2_5Exact * 100).toFixed(1)) },
-      { key: 'over_3_5', label: 'Plus de 3.5 buts', line: 3.5, side: 'OVER', probabilityPct: Number((over3_5Exact * 100).toFixed(1)) },
-      { key: 'under_1_5', label: 'Moins de 1.5 buts', line: 1.5, side: 'UNDER', probabilityPct: Number(((1 - over1_5Exact) * 100).toFixed(1)) },
-      { key: 'under_2_5', label: 'Moins de 2.5 buts', line: 2.5, side: 'UNDER', probabilityPct: Number(((1 - over2_5Exact) * 100).toFixed(1)) },
-      { key: 'under_3_5', label: 'Moins de 3.5 buts', line: 3.5, side: 'UNDER', probabilityPct: Number(((1 - over3_5Exact) * 100).toFixed(1)) },
-      { key: 'under_4_5', label: 'Moins de 4.5 buts', line: 4.5, side: 'UNDER', probabilityPct: Number(((1 - over4_5Exact) * 100).toFixed(1)) }
+      { key: 'over_0_5', label: 'Plus de 0.5 but', line: 0.5, side: 'OVER', probabilityPct: overUnderLines[0].overPct },
+      { key: 'over_1_5', label: 'Plus de 1.5 buts', line: 1.5, side: 'OVER', probabilityPct: overUnderLines[1].overPct },
+      { key: 'over_2_5', label: 'Plus de 2.5 buts', line: 2.5, side: 'OVER', probabilityPct: overUnderLines[2].overPct },
+      { key: 'over_3_5', label: 'Plus de 3.5 buts', line: 3.5, side: 'OVER', probabilityPct: overUnderLines[3].overPct },
+      { key: 'under_1_5', label: 'Moins de 1.5 buts', line: 1.5, side: 'UNDER', probabilityPct: overUnderLines[1].underPct },
+      { key: 'under_2_5', label: 'Moins de 2.5 buts', line: 2.5, side: 'UNDER', probabilityPct: overUnderLines[2].underPct },
+      { key: 'under_3_5', label: 'Moins de 3.5 buts', line: 3.5, side: 'UNDER', probabilityPct: overUnderLines[3].underPct },
+      { key: 'under_4_5', label: 'Moins de 4.5 buts', line: 4.5, side: 'UNDER', probabilityPct: overUnderLines[4].underPct }
     ],
     bttsPct: Number((bttsExact * 100).toFixed(1)),
     bttsNoPct: Number((100 - Number((bttsExact * 100).toFixed(1))).toFixed(1)),
@@ -2980,13 +2998,17 @@ export function getCornersProviderStatus() {
     supportedLines: [6.5, 7.5, 8.5, 9.5, 10.5, 11.5],
     requestedLabels: [
       'Plus de 6.5 corners',
+      'Moins de 6.5 corners',
       'Plus de 7.5 corners',
+      'Moins de 7.5 corners',
       'Plus de 8.5 corners',
-      'Plus de 9.5 corners',
-      'Plus de 10.5 corners',
       'Moins de 8.5 corners',
+      'Plus de 9.5 corners',
       'Moins de 9.5 corners',
-      'Moins de 10.5 corners'
+      'Plus de 10.5 corners',
+      'Moins de 10.5 corners',
+      'Plus de 11.5 corners',
+      'Moins de 11.5 corners'
     ],
     message: isValidConfigured
       ? 'Source réelle API-Football v3 configurée côté serveur pour les statistiques historiques de corners (cache 30 min actif).'
@@ -3015,7 +3037,14 @@ function classifyApiFootballError(httpStatus: number | null, errText: string | n
   if (httpStatus === 429 || low.includes('request limit') || low.includes('quota') || low.includes('rate limit') || low.includes('too many requests')) {
     return { code: 'QUOTA_EXCEEDED', message: errText || `Quota API-Football v3 atteint (HTTP ${httpStatus ?? 429}).`, transient: true };
   }
-  if (httpStatus === 401 || httpStatus === 403 || low.includes('api key') || low.includes('token') || low.includes('suspended') || low.includes('access')) {
+  if (low.includes('suspended')) {
+    return {
+      code: 'ACCOUNT_SUSPENDED',
+      message: errText || 'Compte API-Football v3 suspendu. Vérifiez votre abonnement sur https://dashboard.api-football.com et mettez à jour API_FOOTBALL_KEY sur Render.',
+      transient: false
+    };
+  }
+  if (httpStatus === 401 || httpStatus === 403 || low.includes('api key') || low.includes('token') || low.includes('access')) {
     return { code: 'INVALID_API_KEY', message: errText || `Clé API-Football v3 invalide ou non autorisée (HTTP ${httpStatus ?? 401}).`, transient: false };
   }
   if (httpStatus && httpStatus >= 500) {
@@ -3225,7 +3254,7 @@ export async function fetchExternalCornersSamples(
         if (!statsRes.data) {
           statsErrCode = statsRes.errorCode;
           statsErrMsg = statsRes.errorMessage;
-          if (statsRes.errorCode === 'QUOTA_EXCEEDED' || statsRes.errorCode === 'INVALID_API_KEY') break;
+          if (statsRes.errorCode === 'QUOTA_EXCEEDED' || statsRes.errorCode === 'INVALID_API_KEY' || statsRes.errorCode === 'ACCOUNT_SUSPENDED') break;
           continue;
         }
         const rows = Array.isArray(statsRes.data?.response) ? statsRes.data.response : [];
@@ -3515,11 +3544,13 @@ export function computeCornersAnalysis(
     const unavailableReliabilityExplanation =
       resolvedReasonCode === 'API_KEY_MISSING'
         ? 'Confiance indisponible : la clé serveur API_FOOTBALL_KEY n’est pas configurée pour récupérer les statistiques réelles de corners.'
-        : resolvedReasonCode === 'QUOTA_EXCEEDED'
-          ? 'Confiance indisponible : le quota API-Football v3 est temporairement épuisé.'
-          : resolvedReasonCode === 'INVALID_API_KEY'
-            ? 'Confiance indisponible : la clé serveur API-Football v3 a été refusée.'
-            : `Confiance indisponible : minimum 3 matchs terminés avec corners requis par équipe (${validHome.length}/5 Dom, ${validAway.length}/5 Ext actuellement).`;
+        : resolvedReasonCode === 'ACCOUNT_SUSPENDED'
+          ? 'Confiance indisponible : le compte API-Football v3 est actuellement suspendu (reactivez-le sur dashboard.api-football.com puis mettez à jour API_FOOTBALL_KEY sur Render).'
+          : resolvedReasonCode === 'QUOTA_EXCEEDED'
+            ? 'Confiance indisponible : le quota API-Football v3 est temporairement épuisé.'
+            : resolvedReasonCode === 'INVALID_API_KEY'
+              ? 'Confiance indisponible : la clé serveur API-Football v3 a été refusée.'
+              : `Confiance indisponible : minimum 3 matchs terminés avec corners requis par équipe (${validHome.length}/5 Dom, ${validAway.length}/5 Ext actuellement).`;
     return {
       available: false,
       insufficientData: true,
@@ -3604,13 +3635,17 @@ export function computeCornersAnalysis(
   const findLine = (line: number) => overUnderLines.find((l) => l.line === line)!;
   const requestedMarkets: RequestedMarketEntry[] = [
     { key: 'over_6_5', label: 'Plus de 6.5 corners', line: 6.5, side: 'OVER', probabilityPct: findLine(6.5).overPct },
+    { key: 'under_6_5', label: 'Moins de 6.5 corners', line: 6.5, side: 'UNDER', probabilityPct: findLine(6.5).underPct },
     { key: 'over_7_5', label: 'Plus de 7.5 corners', line: 7.5, side: 'OVER', probabilityPct: findLine(7.5).overPct },
+    { key: 'under_7_5', label: 'Moins de 7.5 corners', line: 7.5, side: 'UNDER', probabilityPct: findLine(7.5).underPct },
     { key: 'over_8_5', label: 'Plus de 8.5 corners', line: 8.5, side: 'OVER', probabilityPct: findLine(8.5).overPct },
-    { key: 'over_9_5', label: 'Plus de 9.5 corners', line: 9.5, side: 'OVER', probabilityPct: findLine(9.5).overPct },
-    { key: 'over_10_5', label: 'Plus de 10.5 corners', line: 10.5, side: 'OVER', probabilityPct: findLine(10.5).overPct },
     { key: 'under_8_5', label: 'Moins de 8.5 corners', line: 8.5, side: 'UNDER', probabilityPct: findLine(8.5).underPct },
+    { key: 'over_9_5', label: 'Plus de 9.5 corners', line: 9.5, side: 'OVER', probabilityPct: findLine(9.5).overPct },
     { key: 'under_9_5', label: 'Moins de 9.5 corners', line: 9.5, side: 'UNDER', probabilityPct: findLine(9.5).underPct },
-    { key: 'under_10_5', label: 'Moins de 10.5 corners', line: 10.5, side: 'UNDER', probabilityPct: findLine(10.5).underPct }
+    { key: 'over_10_5', label: 'Plus de 10.5 corners', line: 10.5, side: 'OVER', probabilityPct: findLine(10.5).overPct },
+    { key: 'under_10_5', label: 'Moins de 10.5 corners', line: 10.5, side: 'UNDER', probabilityPct: findLine(10.5).underPct },
+    { key: 'over_11_5', label: 'Plus de 11.5 corners', line: 11.5, side: 'OVER', probabilityPct: findLine(11.5).overPct },
+    { key: 'under_11_5', label: 'Moins de 11.5 corners', line: 11.5, side: 'UNDER', probabilityPct: findLine(11.5).underPct }
   ];
 
   const minSample = Math.min(validHome.length, validAway.length);
@@ -3890,22 +3925,12 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
     };
   }
 
-  // Paramètres λ NON ARRONDIS calculés strictement à partir des moyennes brutes de matchs FINISHED réels
-  const rawPoolAvg = (
-    homeStats.avgGoalsForRaw +
-    homeStats.avgGoalsAgainstRaw +
-    awayStats.avgGoalsForRaw +
-    awayStats.avgGoalsAgainstRaw
-  ) / 4;
-  const baselineGoalsRaw = Math.min(2.2, Math.max(0.75, rawPoolAvg > 0 ? rawPoolAvg : 1.25));
-
-  const homeAttackFactor = homeStats.avgGoalsForRaw / baselineGoalsRaw;
-  const awayDefenseFactor = awayStats.avgGoalsAgainstRaw / baselineGoalsRaw;
-  const awayAttackFactor = awayStats.avgGoalsForRaw / baselineGoalsRaw;
-  const homeDefenseFactor = homeStats.avgGoalsAgainstRaw / baselineGoalsRaw;
-
-  const lambdaHomeRaw = Math.min(4.5, Math.max(0.15, baselineGoalsRaw * homeAttackFactor * awayDefenseFactor * 1.08));
-  const lambdaAwayRaw = Math.min(4.5, Math.max(0.15, baselineGoalsRaw * awayAttackFactor * homeDefenseFactor * 0.94));
+  // Paramètres λ cohérents avec les moyennes historiques réelles (moyenne additive + léger facteur dom/ext)
+  // Évite l'effondrement à 0.15 lors de séries sans but encaissé (clean sheets) et préserve la somme attendue.
+  const expectedBaseHome = (homeStats.avgGoalsForRaw + awayStats.avgGoalsAgainstRaw) / 2;
+  const expectedBaseAway = (awayStats.avgGoalsForRaw + homeStats.avgGoalsAgainstRaw) / 2;
+  const lambdaHomeRaw = Math.min(4.5, Math.max(0.15, expectedBaseHome * 1.06));
+  const lambdaAwayRaw = Math.min(4.5, Math.max(0.15, expectedBaseAway * 0.94));
 
   const poisson = computePoissonDistribution(lambdaHomeRaw, lambdaAwayRaw);
 
@@ -4224,15 +4249,64 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
   };
 }
 
+export type ReliabilityTier = 'HAUTE' | 'MODEREE' | 'LIMITEE' | 'INSUFFISANTE';
+
 /**
- * Calcule les analyses Poisson pour la liste des prochains matchs (/api/analyses)
- * Enrichit l'historique des 14 derniers jours via les matchs terminés des compétitions actives (cachés 10 min)
- * afin d'éviter "0 match terminé" lors des trêves internationales tout en respectant la limite 10 req/min.
+ * Classe chaque analyse Poisson selon la qualité réelle de ses données (jamais une promesse de gain).
  */
-export async function getBulkAnalyses(limit = 25, options: { bypassCache?: boolean; refresh?: boolean | string } = {}) {
+export function classifyAnalysisReliability(analysis: any): {
+  reliabilityTier: ReliabilityTier;
+  reliabilityRank: number;
+  reliabilityLabel: string;
+  reliabilityReason: string;
+} {
+  if (!analysis || analysis.insufficientData) {
+    return {
+      reliabilityTier: 'INSUFFISANTE',
+      reliabilityRank: 4,
+      reliabilityLabel: 'Données insuffisantes',
+      reliabilityReason: analysis?.reason || 'Moins de 2 matchs réels terminés par équipe.'
+    };
+  }
+  const hCount = Number(analysis?.sampleSizes?.homeFinishedMatches ?? analysis?.homeForm?.matchesCount ?? 0);
+  const aCount = Number(analysis?.sampleSizes?.awayFinishedMatches ?? analysis?.awayForm?.matchesCount ?? 0);
+  const complete5 = Boolean(analysis?.hasComplete5History || (hCount >= 5 && aCount >= 5));
+  const score = Number(analysis?.confidence?.percentage ?? 0);
+  if (complete5 && score >= 75) {
+    return {
+      reliabilityTier: 'HAUTE',
+      reliabilityRank: 1,
+      reliabilityLabel: 'Fiabilité haute',
+      reliabilityReason: `5/5 matchs officiels par équipe • indice qualité ${score}/100`
+    };
+  }
+  if (complete5 || score >= 55) {
+    return {
+      reliabilityTier: 'MODEREE',
+      reliabilityRank: 2,
+      reliabilityLabel: 'Fiabilité modérée',
+      reliabilityReason: `${hCount}/5 & ${aCount}/5 matchs officiels • indice qualité ${score}/100`
+    };
+  }
+  return {
+    reliabilityTier: 'LIMITEE',
+    reliabilityRank: 3,
+    reliabilityLabel: 'Fiabilité limitée',
+    reliabilityReason: `Historique partiel (${hCount}/5 & ${aCount}/5) • indice qualité ${score}/100`
+  };
+}
+
+/**
+ * Calcule les analyses Poisson pour TOUS les prochains matchs réels (/api/analyses)
+ * Enrichit en priorité les compétitions ayant le plus de matchs à analyser tout en respectant strictement la limite 9 req/min.
+ */
+export async function getBulkAnalyses(limit = 120, options: { bypassCache?: boolean; refresh?: boolean | string; days?: number } = {}) {
   const bypassCache = isRefreshRequested(options);
-  const safeLimit = Math.min(120, Math.max(1, Number(limit) || 25));
-  const bulkCacheKey = `bulk_analyses_${safeLimit}`;
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 120));
+  const spanDays = Number.isFinite(Number(options.days)) && Number(options.days) >= 1 && Number(options.days) <= 30
+    ? Math.floor(Number(options.days))
+    : 10;
+  const bulkCacheKey = `bulk_analyses_${safeLimit}_${spanDays}d`;
   if (!bypassCache) {
     const cachedBulk = getCached(bulkCacheKey, CACHE_TTL_MATCHES_MS);
     if (cachedBulk) {
@@ -4241,7 +4315,7 @@ export async function getBulkAnalyses(limit = 25, options: { bypassCache?: boole
   }
 
   return runDeduplicated(bypassCache ? `${bulkCacheKey}:refresh` : bulkCacheKey, async () => {
-    const upcomingResult = await getUpcomingMatches({ bypassCache });
+    const upcomingResult = await getUpcomingMatches({ bypassCache, days: spanDays });
     if (upcomingResult.status === 'ERROR') {
       if (upcomingResult.httpStatus === 429 || upcomingResult.error === 'RATE_LIMIT_EXCEEDED') {
         const staleBulk = getStaleCached(bulkCacheKey);
@@ -4309,19 +4383,20 @@ export async function getBulkAnalyses(limit = 25, options: { bypassCache?: boole
 
     addFinished(historyResult.matches || []);
 
-    // Identifier les compétitions des premiers matchs qui n'ont pas encore 2 matchs terminés par équipe
-    const compCodesNeeded: string[] = [];
-    const seenComp = new Set<string>();
+    // Prioriser les compétitions ayant le PLUS de matchs réels nécessitant un enrichissement d'historique
+    const compNeedCount = new Map<string, number>();
     for (const m of upcomingMatches.slice(0, safeLimit)) {
       const code = m.competition?.code;
-      if (!code || seenComp.has(code)) continue;
+      if (!code) continue;
       const hCheck = computeTeamLast5Stats(m.homeTeam?.id, m.homeTeam?.name, combinedFinished);
       const aCheck = computeTeamLast5Stats(m.awayTeam?.id, m.awayTeam?.name, combinedFinished);
       if (hCheck.matchesCount < 2 || aCheck.matchesCount < 2) {
-        seenComp.add(code);
-        compCodesNeeded.push(code);
+        compNeedCount.set(code, (compNeedCount.get(code) || 0) + 1);
       }
     }
+    const compCodesNeeded = Array.from(compNeedCount.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([code]) => code);
 
     let liveCalls = 0;
     let rateLimitHit = false;
@@ -4369,9 +4444,27 @@ export async function getBulkAnalyses(limit = 25, options: { bypassCache?: boole
       }
     }
 
-    const analyses = upcomingMatches.slice(0, safeLimit).map((m: any) =>
-      generateStatisticalAnalysis(m, combinedFinished)
-    );
+    const todayOuaga = formatOuagadougouDate(new Date());
+    const analyses = upcomingMatches
+      .slice(0, safeLimit)
+      .map((m: any) => {
+        const raw = generateStatisticalAnalysis(m, combinedFinished);
+        const tier = classifyAnalysisReliability(raw);
+        const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
+        return {
+          ...raw,
+          ...tier,
+          ouagaDateKey: dk,
+          isTodayOuaga: dk === todayOuaga
+        };
+      })
+      .sort((a: any, b: any) => {
+        if (a.reliabilityRank !== b.reliabilityRank) return a.reliabilityRank - b.reliabilityRank;
+        const aScore = Number(a?.confidence?.percentage ?? 0);
+        const bScore = Number(b?.confidence?.percentage ?? 0);
+        if (bScore !== aScore) return bScore - aScore;
+        return new Date(a.utcDate || 0).getTime() - new Date(b.utcDate || 0).getTime();
+      });
 
     if (rateLimitHit && analyses.every((a: any) => a.insufficientData)) {
       return {
@@ -4385,20 +4478,62 @@ export async function getBulkAnalyses(limit = 25, options: { bypassCache?: boole
       };
     }
 
+    const byReliability = { HAUTE: 0, MODEREE: 0, LIMITEE: 0, INSUFFISANTE: 0 };
+    const compStatsMap = new Map<string, { code: string; name: string; total: number; analyzable: number }>();
+    let analyzableCount = 0;
+    let todayMatchesCount = 0;
+    let todayAnalyzableCount = 0;
+    for (const a of analyses as any[]) {
+      if (a.reliabilityTier === 'HAUTE') byReliability.HAUTE++;
+      else if (a.reliabilityTier === 'MODEREE') byReliability.MODEREE++;
+      else if (a.reliabilityTier === 'LIMITEE') byReliability.LIMITEE++;
+      else byReliability.INSUFFISANTE++;
+      if (!a.insufficientData) analyzableCount++;
+      if (a.isTodayOuaga) {
+        todayMatchesCount++;
+        if (!a.insufficientData) todayAnalyzableCount++;
+      }
+      const cName = String(a.competition || 'Compétition Officielle').trim();
+      const matchedUpcoming = upcomingMatches.find((m: any) => Number(m.id) === Number(a.matchId));
+      const cCode = String(matchedUpcoming?.competition?.code || cName).trim();
+      const existing = compStatsMap.get(cCode);
+      if (existing) {
+        existing.total++;
+        if (!a.insufficientData) existing.analyzable++;
+      } else {
+        compStatsMap.set(cCode, { code: cCode, name: cName, total: 1, analyzable: a.insufficientData ? 0 : 1 });
+      }
+    }
+    const competitionsBreakdown = Array.from(compStatsMap.values()).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+
     const payload = {
       status: 'OK',
       success: true,
       model: 'Poisson',
+      timezone: 'Africa/Ouagadougou',
+      today: todayOuaga,
+      windowDays: spanDays,
       totalAnalyses: analyses.length,
       historyMatchesUsed: combinedFinished.length,
       competitionsEnriched: compDiagnostics,
+      summary: {
+        totalUpcoming: upcomingMatches.length,
+        totalAnalyzed: analyses.length,
+        analyzableCount,
+        insufficientCount: analyses.length - analyzableCount,
+        todayMatchesCount,
+        todayAnalyzableCount,
+        competitionsCount: competitionsBreakdown.length,
+        competitionsBreakdown,
+        byReliability
+      },
       rateLimit: getRateLimitSnapshot(),
       rateLimitNote: rateLimitHit
         ? `Quota API football-data.org momentanément atteint (réessayez dans ${retryAfterSeconds || 60}s pour l'enrichissement complet).`
         : null,
       retryAfterSeconds: rateLimitHit ? (retryAfterSeconds || 60) : undefined,
       analyses,
-      disclaimer: 'Estimations statistiques, jamais des garanties. Analyses Poisson calculées uniquement sur les matchs réels terminés disponibles. Aucune statistique inventée. LA CONFIANCE RESTE.'
+      disclaimer: 'Estimations statistiques classées par niveau de fiabilité des données, jamais des garanties. Analyses Poisson calculées uniquement sur les matchs réels terminés disponibles. Aucune statistique inventée. LA CONFIANCE RESTE.'
     };
     if (!rateLimitHit) {
       setCached(bulkCacheKey, payload, CACHE_TTL_MATCHES_MS);
@@ -4418,6 +4553,9 @@ export const SUPPORTED_STANDINGS_COMPETITIONS = [
   { code: 'ELC', name: 'Championship' },
   { code: 'CL', name: 'UEFA Champions League' },
   { code: 'BSA', name: 'Brasileirão Série A' },
+  { code: 'CLI', name: 'Copa Libertadores' },
+  { code: 'EC', name: 'European Championship' },
+  { code: 'WC', name: 'FIFA World Cup' },
 ] as const;
 
 const ALLOWED_STANDINGS_CODES = new Set<string>(SUPPORTED_STANDINGS_COMPETITIONS.map((c) => c.code));
@@ -4569,4 +4707,900 @@ export async function getCompetitionStandings(
   });
 }
 
+// ================= ANALYSE PERSONNALISÉE : RECHERCHE D'ÉQUIPES & POISSON 5M =================
 
+export interface OfficialTeamSummary {
+  id: number;
+  name: string;
+  shortName: string;
+  tla: string;
+  crest: string | null;
+  competitionCode: string | null;
+  competitionName: string | null;
+}
+
+const CACHE_TTL_TEAM_DIR_MS = 6 * 60 * 60 * 1000; // 6 heures par compétition
+const TEAM_SEARCH_COMPETITIONS = ['PL', 'PD', 'SA', 'BL1', 'FL1', 'PPL', 'DED', 'ELC', 'CL', 'BSA', 'CLI', 'EC', 'WC'] as const;
+
+const TEAM_SEARCH_ALIASES: Record<string, string[]> = {
+  psg: ['paris saint germain', 'paris sg'],
+  om: ['olympique de marseille', 'marseille'],
+  ol: ['olympique lyonnais', 'lyon'],
+  asse: ['saint etienne'],
+  barca: ['fc barcelona', 'barcelona'],
+  barça: ['fc barcelona', 'barcelona'],
+  real: ['real madrid'],
+  rma: ['real madrid'],
+  atletico: ['atletico de madrid', 'atletico madrid'],
+  atm: ['atletico de madrid', 'atletico madrid'],
+  'man city': ['manchester city'],
+  mcfc: ['manchester city'],
+  'man utd': ['manchester united'],
+  'man united': ['manchester united'],
+  mufc: ['manchester united'],
+  spurs: ['tottenham hotspur'],
+  wolves: ['wolverhampton wanderers'],
+  bayern: ['bayern munchen', 'fc bayern munchen'],
+  bvb: ['borussia dortmund'],
+  dortmund: ['borussia dortmund'],
+  juve: ['juventus'],
+  inter: ['internazionale milano', 'inter milan', 'fc internazionale'],
+  milan: ['ac milan'],
+  naples: ['ssc napoli', 'napoli'],
+  sporting: ['sporting clube de portugal', 'sporting cp'],
+  benfica: ['sl benfica'],
+  porto: ['fc porto'],
+  ajax: ['afc ajax'],
+  psv: ['psv'],
+  arsenal: ['arsenal fc'],
+  liverpool: ['liverpool fc'],
+  chelsea: ['chelsea fc'],
+};
+
+function normalizeTeamQuery(raw: string): string {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function registerTeamInMap(map: Map<number, OfficialTeamSummary>, rawTeam: any, compCode?: string | null, compName?: string | null) {
+  const id = Number(rawTeam?.id);
+  const name = String(rawTeam?.name || '').trim();
+  if (!Number.isFinite(id) || id <= 0 || !name) return;
+  const existing = map.get(id);
+  map.set(id, {
+    id,
+    name,
+    shortName: String(rawTeam?.shortName || existing?.shortName || name).trim(),
+    tla: String(rawTeam?.tla || existing?.tla || '').trim(),
+    crest: rawTeam?.crest ? String(rawTeam.crest) : (existing?.crest || null),
+    competitionCode: compCode || existing?.competitionCode || null,
+    competitionName: compName || existing?.competitionName || null,
+  });
+}
+
+function scoreTeamMatch(team: OfficialTeamSummary, rawNorm: string): number {
+  if (!rawNorm) return 0;
+  const nameNorm = normalizeTeamQuery(team.name);
+  const shortNorm = normalizeTeamQuery(team.shortName);
+  const tlaNorm = normalizeTeamQuery(team.tla);
+  const aliases = TEAM_SEARCH_ALIASES[rawNorm] || [];
+  const targets = [rawNorm, ...aliases];
+
+  let best = 0;
+  for (const q of targets) {
+    if (!q) continue;
+    if (nameNorm === q || shortNorm === q || (tlaNorm && tlaNorm === q)) {
+      best = Math.max(best, 100);
+      continue;
+    }
+    const strippedName = nameNorm.replace(/\b(fc|cf|sc|ac|as|sl|ssc|afc|sv|tsg|vfb|vfl|rc|cd|ud|ca|club|de)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (strippedName === q) {
+      best = Math.max(best, 96);
+      continue;
+    }
+    if (shortNorm.startsWith(q) || nameNorm.startsWith(q)) {
+      best = Math.max(best, 88);
+      continue;
+    }
+    const qTokens = q.split(' ').filter((t) => t.length >= 2);
+    if (qTokens.length > 0 && qTokens.every((tok) => nameNorm.includes(tok) || shortNorm.includes(tok))) {
+      best = Math.max(best, q.length >= 4 ? 82 : 70);
+      continue;
+    }
+    if (q.length >= 3 && (nameNorm.includes(q) || shortNorm.includes(q))) {
+      best = Math.max(best, 72);
+    }
+  }
+  return best;
+}
+
+async function fetchCompetitionTeamsCached(
+  compCode: string,
+  apiKey: string,
+  bypassCache = false
+): Promise<{ ok: boolean; teams: OfficialTeamSummary[]; httpStatus?: number; error?: string; message?: string }> {
+  const code = String(compCode || '').trim().toUpperCase();
+  const cacheKey = `comp_teams_${code}`;
+  if (!bypassCache) {
+    const cached = getCached(cacheKey, CACHE_TTL_TEAM_DIR_MS);
+    if (cached && Array.isArray(cached.teams)) {
+      return { ok: true, teams: cached.teams };
+    }
+  }
+
+  return runDeduplicated(bypassCache ? `${cacheKey}:refresh` : cacheKey, async () => {
+    const url = `${FOOTBALL_DATA_BASE_URL}/competitions/${encodeURIComponent(code)}/teams`;
+    const fetched = await scheduleFootballDataFetch(url, apiKey, `/competitions/${code}/teams`);
+    if (fetched.kind === 'rate_limited') {
+      const stale = getStaleCached(cacheKey, 24 * 60 * 60 * 1000);
+      if (stale && Array.isArray(stale.teams)) {
+        return { ok: true, teams: stale.teams };
+      }
+      return { ok: false, teams: [], httpStatus: 429, error: 'RATE_LIMIT_EXCEEDED', message: fetched.message };
+    }
+    if (fetched.kind === 'network_error') {
+      return { ok: false, teams: [], httpStatus: 503, error: 'NETWORK_ERROR', message: fetched.error.message };
+    }
+    const res = fetched.response;
+    if (res.status !== 200) {
+      const errText = await res.text();
+      const apiMessage = parseFootballDataErrorMessage(errText, res.status, res.headers?.get?.('content-type'));
+      if (res.status === 429) {
+        const stale = getStaleCached(cacheKey, 24 * 60 * 60 * 1000);
+        if (stale && Array.isArray(stale.teams)) {
+          return { ok: true, teams: stale.teams };
+        }
+      }
+      const tokenRejected = isInvalidTokenErrorResponse(res.status, apiMessage);
+      return {
+        ok: false,
+        teams: [],
+        httpStatus: res.status,
+        error: tokenRejected ? 'INVALID_API_KEY' : res.status === 429 ? 'RATE_LIMIT_EXCEEDED' : res.status === 403 ? 'FORBIDDEN' : `HTTP_${res.status}`,
+        message: apiMessage || `Erreur HTTP ${res.status} sur /competitions/${code}/teams`
+      };
+    }
+    const parsed = await safeParseJsonResponse(res, `/competitions/${code}/teams`);
+    if (!parsed.ok) {
+      return { ok: false, teams: [], httpStatus: parsed.httpStatus, error: parsed.error, message: parsed.message };
+    }
+    const compName = String(parsed.data?.competition?.name || code).trim();
+    const rawTeams = Array.isArray(parsed.data?.teams) ? parsed.data.teams : [];
+    const list: OfficialTeamSummary[] = [];
+    for (const t of rawTeams) {
+      const id = Number(t?.id);
+      const name = String(t?.name || '').trim();
+      if (!Number.isFinite(id) || id <= 0 || !name) continue;
+      list.push({
+        id,
+        name,
+        shortName: String(t?.shortName || name).trim(),
+        tla: String(t?.tla || '').trim(),
+        crest: t?.crest ? String(t.crest) : null,
+        competitionCode: code,
+        competitionName: compName,
+      });
+    }
+    setCached(cacheKey, { teams: list }, CACHE_TTL_TEAM_DIR_MS);
+    return { ok: true, teams: list };
+  });
+}
+
+function collectSeedTeamsFromCache(map: Map<number, OfficialTeamSummary>) {
+  for (const [key, entry] of Object.entries(cacheStore)) {
+    const data = entry?.data;
+    if (!data) continue;
+    if (key.startsWith('comp_teams_') && Array.isArray(data.teams)) {
+      for (const t of data.teams) {
+        registerTeamInMap(map, t, t.competitionCode, t.competitionName);
+      }
+    } else if (Array.isArray(data.matches)) {
+      for (const m of data.matches) {
+        registerTeamInMap(map, m?.homeTeam, m?.competition?.code, m?.competition?.name);
+        registerTeamInMap(map, m?.awayTeam, m?.competition?.code, m?.competition?.name);
+      }
+    } else if (Array.isArray(data.table)) {
+      const cc = data?.competition?.code || null;
+      const cn = data?.competition?.name || null;
+      for (const r of data.table) {
+        registerTeamInMap(map, { id: r?.teamId, name: r?.teamName, shortName: r?.shortName, tla: r?.tla, crest: r?.crest }, cc, cn);
+      }
+    }
+  }
+}
+
+export async function searchTeams(
+  rawQuery: string,
+  options: { limit?: number; bypassCache?: boolean; allowNetworkScan?: boolean } = {}
+): Promise<{
+  status: 'OK' | 'ERROR';
+  success: boolean;
+  httpStatus?: number;
+  error?: string;
+  query: string;
+  count: number;
+  teams: Array<OfficialTeamSummary & { score: number }>;
+  rateLimited?: boolean;
+  retryAfterSeconds?: number;
+  competitionsScanned?: string[];
+  cacheHit?: boolean;
+  message: string;
+}> {
+  const apiKey = getApiKey();
+  const query = String(rawQuery || '').trim().slice(0, 80);
+  const norm = normalizeTeamQuery(query);
+  const limit = Math.min(20, Math.max(1, Number(options.limit) || 10));
+
+  if (!apiKey) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 503,
+      error: 'API_KEY_MISSING',
+      query,
+      count: 0,
+      teams: [],
+      message: 'Clé FOOTBALL_DATA_API_KEY non définie sur le serveur Render.'
+    };
+  }
+  if (!norm || norm.length < 2) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 400,
+      error: 'INVALID_TEAM_QUERY',
+      query,
+      count: 0,
+      teams: [],
+      message: 'Veuillez saisir au moins 2 caractères pour rechercher une équipe.'
+    };
+  }
+
+  const bypassCache = isRefreshRequested(options);
+  const allowNetworkScan = options.allowNetworkScan !== false;
+  const teamMap = new Map<number, OfficialTeamSummary>();
+  collectSeedTeamsFromCache(teamMap);
+
+  const scoreAndRank = () => {
+    const scored: Array<OfficialTeamSummary & { score: number }> = [];
+    for (const t of teamMap.values()) {
+      const s = scoreTeamMatch(t, norm);
+      if (s > 0) scored.push({ ...t, score: s });
+    }
+    scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    return scored;
+  };
+
+  let ranked = scoreAndRank();
+  const negCacheKey = `team_search_miss_${norm}`;
+  if (!bypassCache && allowNetworkScan && ranked.length === 0 && getCached(negCacheKey, 10 * 60 * 1000)) {
+    return {
+      status: 'OK',
+      success: true,
+      query,
+      count: 0,
+      teams: [],
+      competitionsScanned: [],
+      cacheHit: true,
+      message: `Aucune équipe officielle trouvée pour « ${query} » dans les compétitions football-data.org V4 accessibles.`
+    };
+  }
+  let rateLimited = false;
+  let retryAfterSeconds: number | undefined;
+  const competitionsScanned: string[] = [];
+
+  // Si aucune correspondance exacte/forte en cache, scanner les compétitions officielles football-data.org V4 (cachées 6h)
+  if (allowNetworkScan && (ranked.length === 0 || ranked[0].score < 88)) {
+    const liveMatchesRes = await getUpcomingMatches({ bypassCache: false });
+    if (liveMatchesRes.status === 'OK' && Array.isArray(liveMatchesRes.matches)) {
+      for (const m of liveMatchesRes.matches) {
+        registerTeamInMap(teamMap, m?.homeTeam, m?.competition?.code, m?.competition?.name);
+        registerTeamInMap(teamMap, m?.awayTeam, m?.competition?.code, m?.competition?.name);
+      }
+      ranked = scoreAndRank();
+    } else if (liveMatchesRes.error === 'INVALID_API_KEY' || liveMatchesRes.httpStatus === 401) {
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: liveMatchesRes.httpStatus || 400,
+        error: liveMatchesRes.error,
+        query,
+        count: 0,
+        teams: [],
+        message: liveMatchesRes.message || 'Clé FOOTBALL_DATA_API_KEY invalide.'
+      };
+    }
+
+    let liveCompCalls = 0;
+    for (const code of TEAM_SEARCH_COMPETITIONS) {
+      if (ranked.length > 0 && ranked[0].score >= 96) break;
+      const cachedComp = !bypassCache && Boolean(getCached(`comp_teams_${code}`, CACHE_TTL_TEAM_DIR_MS));
+      if (!cachedComp) {
+        const snap = getRateLimitSnapshot();
+        if (snap.cooldownActive) {
+          rateLimited = true;
+          retryAfterSeconds = snap.retryAfterSeconds;
+          break;
+        }
+        if (snap.requestsInCurrentMinute >= MAX_OUTBOUND_PER_WINDOW - 1) {
+          if (ranked.length === 0) {
+            rateLimited = true;
+            retryAfterSeconds = snap.retryAfterSeconds || 60;
+          }
+          break;
+        }
+        if (liveCompCalls >= 4) {
+          break;
+        }
+      }
+
+      const compTeams = await fetchCompetitionTeamsCached(code, apiKey, bypassCache);
+      if (!cachedComp) liveCompCalls++;
+      competitionsScanned.push(code);
+
+      if (compTeams.ok) {
+        for (const t of compTeams.teams) {
+          registerTeamInMap(teamMap, t, t.competitionCode, t.competitionName);
+        }
+        ranked = scoreAndRank();
+      } else if (compTeams.error === 'INVALID_API_KEY' || compTeams.httpStatus === 401) {
+        return {
+          status: 'ERROR',
+          success: false,
+          httpStatus: compTeams.httpStatus || 400,
+          error: compTeams.error,
+          query,
+          count: 0,
+          teams: [],
+          message: compTeams.message || 'Clé FOOTBALL_DATA_API_KEY invalide.'
+        };
+      } else if (compTeams.httpStatus === 429) {
+        rateLimited = true;
+        retryAfterSeconds = getRateLimitSnapshot().retryAfterSeconds || 60;
+        break;
+      }
+    }
+  }
+
+  const sliced = ranked.slice(0, limit);
+  if (sliced.length === 0 && !rateLimited && allowNetworkScan) {
+    setCached(negCacheKey, { miss: true }, 10 * 60 * 1000);
+  }
+  return {
+    status: 'OK',
+    success: true,
+    query,
+    count: sliced.length,
+    teams: sliced,
+    ...(rateLimited ? { rateLimited: true, retryAfterSeconds: retryAfterSeconds || 60 } : {}),
+    competitionsScanned,
+    message:
+      sliced.length > 0
+        ? `${sliced.length} équipe(s) officielle(s) trouvée(s) sur football-data.org V4.`
+        : rateLimited
+          ? `Limite API football-data.org atteinte pendant la recherche. Réessayez dans ${retryAfterSeconds || 60}s.`
+          : `Aucune équipe officielle trouvée pour « ${query} » dans les compétitions football-data.org V4 accessibles.`
+  };
+}
+
+async function fetchTeamProfileById(
+  teamId: number,
+  apiKey: string
+): Promise<OfficialTeamSummary | null> {
+  const seed = new Map<number, OfficialTeamSummary>();
+  collectSeedTeamsFromCache(seed);
+  if (seed.has(teamId)) return seed.get(teamId)!;
+
+  const cacheKey = `team_profile_${teamId}`;
+  const cached = getCached(cacheKey, CACHE_TTL_TEAM_DIR_MS);
+  if (cached?.team) return cached.team;
+
+  const url = `${FOOTBALL_DATA_BASE_URL}/teams/${teamId}`;
+  const fetched = await scheduleFootballDataFetch(url, apiKey, `/teams/${teamId}`);
+  if (fetched.kind !== 'response' || fetched.response.status !== 200) return null;
+  const parsed = await safeParseJsonResponse(fetched.response, `/teams/${teamId}`);
+  if (!parsed.ok || !parsed.data?.id) return null;
+  const team: OfficialTeamSummary = {
+    id: Number(parsed.data.id),
+    name: String(parsed.data.name || '').trim(),
+    shortName: String(parsed.data.shortName || parsed.data.name || '').trim(),
+    tla: String(parsed.data.tla || '').trim(),
+    crest: parsed.data.crest ? String(parsed.data.crest) : null,
+    competitionCode: parsed.data.runningCompetitions?.[0]?.code || null,
+    competitionName: parsed.data.runningCompetitions?.[0]?.name || null,
+  };
+  setCached(cacheKey, { team }, CACHE_TTL_TEAM_DIR_MS);
+  return team;
+}
+
+export async function analyzeCustomMatchup(
+  input: {
+    home?: string;
+    away?: string;
+    homeId?: number | string | null;
+    awayId?: number | string | null;
+  },
+  options: { bypassCache?: boolean; refresh?: boolean | string } = {}
+) {
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 503,
+      error: 'API_KEY_MISSING',
+      message: 'Clé FOOTBALL_DATA_API_KEY non définie sur le serveur Render.'
+    };
+  }
+
+  const homeQuery = String(input.home || '').trim().slice(0, 80);
+  const awayQuery = String(input.away || '').trim().slice(0, 80);
+  const explicitHomeId = isValidNumericId(input.homeId) ? Number(input.homeId) : null;
+  const explicitAwayId = isValidNumericId(input.awayId) ? Number(input.awayId) : null;
+  const bypassCache = isRefreshRequested(options);
+
+  if (!explicitHomeId && normalizeTeamQuery(homeQuery).length < 2) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 400,
+      error: 'INVALID_HOME_TEAM',
+      message: 'Veuillez saisir le nom de l’équipe à domicile (minimum 2 caractères).'
+    };
+  }
+  if (!explicitAwayId && normalizeTeamQuery(awayQuery).length < 2) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 400,
+      error: 'INVALID_AWAY_TEAM',
+      message: 'Veuillez saisir le nom de l’équipe à l’extérieur (minimum 2 caractères).'
+    };
+  }
+
+  // Résolution officielle des deux équipes sur football-data.org V4
+  let homeTeam: OfficialTeamSummary | null = null;
+  let awayTeam: OfficialTeamSummary | null = null;
+  let homeCandidates: Array<OfficialTeamSummary & { score: number }> = [];
+  let awayCandidates: Array<OfficialTeamSummary & { score: number }> = [];
+
+  if (explicitHomeId) {
+    homeTeam = await fetchTeamProfileById(explicitHomeId, apiKey);
+    if (!homeTeam) {
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: 404,
+        error: 'HOME_TEAM_NOT_FOUND',
+        message: `Équipe à domicile introuvable (#${explicitHomeId}) sur football-data.org V4.`
+      };
+    }
+  } else {
+    const hSearch = await searchTeams(homeQuery, { limit: 8, bypassCache: false });
+    if (hSearch.status === 'ERROR') return hSearch;
+    homeCandidates = hSearch.teams;
+    if (homeCandidates.length === 0) {
+      if (hSearch.rateLimited) {
+        return {
+          status: 'ERROR',
+          success: false,
+          httpStatus: 429,
+          error: 'RATE_LIMIT_EXCEEDED',
+          retryAfterSeconds: hSearch.retryAfterSeconds,
+          message: hSearch.message,
+          homeCandidates: []
+        };
+      }
+      // Fallback réel via API-Football v3 si le club est hors des 13 compétitions gratuites football-data.org v4 (ex: Smouha, Pyramids)
+      const afFallback = await tryCustomMatchupViaApiFootball(homeQuery, awayQuery, { bypassCache });
+      if (afFallback) return afFallback;
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: 404,
+        error: 'HOME_TEAM_NOT_FOUND',
+        message: `Équipe à domicile « ${homeQuery} » introuvable dans les 13 compétitions gratuites football-data.org V4 (PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC). Aucune équipe inventée.`,
+        homeCandidates: []
+      };
+    }
+    const exactHome = homeCandidates[0].score >= 96 || homeCandidates.length === 1;
+    if (exactHome) {
+      homeTeam = homeCandidates[0];
+    }
+  }
+
+  if (explicitAwayId) {
+    awayTeam = await fetchTeamProfileById(explicitAwayId, apiKey);
+    if (!awayTeam) {
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: 404,
+        error: 'AWAY_TEAM_NOT_FOUND',
+        message: `Équipe à l’extérieur introuvable (#${explicitAwayId}) sur football-data.org V4.`
+      };
+    }
+  } else {
+    const aSearch = await searchTeams(awayQuery, { limit: 8, bypassCache: false });
+    if (aSearch.status === 'ERROR') return aSearch;
+    awayCandidates = aSearch.teams;
+    if (awayCandidates.length === 0) {
+      if (aSearch.rateLimited) {
+        return {
+          status: 'ERROR',
+          success: false,
+          httpStatus: 429,
+          error: 'RATE_LIMIT_EXCEEDED',
+          retryAfterSeconds: aSearch.retryAfterSeconds,
+          message: aSearch.message,
+          homeCandidates: homeTeam ? [homeTeam] : homeCandidates,
+          awayCandidates: []
+        };
+      }
+      const afFallback = await tryCustomMatchupViaApiFootball(homeQuery, awayQuery, { bypassCache });
+      if (afFallback) return afFallback;
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: 404,
+        error: 'AWAY_TEAM_NOT_FOUND',
+        message: `Équipe à l’extérieur « ${awayQuery} » introuvable dans les 13 compétitions gratuites football-data.org V4 (PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC). Aucune équipe inventée.`,
+        homeCandidates: homeTeam ? [homeTeam] : homeCandidates,
+        awayCandidates: []
+      };
+    }
+    const exactAway = awayCandidates[0].score >= 96 || awayCandidates.length === 1;
+    if (exactAway) {
+      awayTeam = awayCandidates[0];
+    }
+  }
+
+  // Désambiguïsation propre si plusieurs équipes similaires correspondent
+  if (!homeTeam || !awayTeam) {
+    const needsHome = !homeTeam;
+    const needsAway = !awayTeam;
+    return {
+      status: 'AMBIGUOUS',
+      success: false,
+      httpStatus: 200,
+      error: 'AMBIGUOUS_TEAM',
+      message:
+        needsHome && needsAway
+          ? 'Plusieurs équipes officielles correspondent aux deux noms. Sélectionnez les équipes exactes.'
+          : needsHome
+            ? `Plusieurs équipes correspondent à « ${homeQuery} ». Choisissez l’équipe à domicile exacte.`
+            : `Plusieurs équipes correspondent à « ${awayQuery} ». Choisissez l’équipe à l’extérieur exacte.`,
+      homeTeam,
+      awayTeam,
+      homeCandidates: needsHome ? homeCandidates : (homeTeam ? [homeTeam] : []),
+      awayCandidates: needsAway ? awayCandidates : (awayTeam ? [awayTeam] : []),
+    };
+  }
+
+  if (homeTeam.id === awayTeam.id) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 400,
+      error: 'SAME_TEAM',
+      message: 'Veuillez sélectionner deux équipes différentes pour l’analyse personnalisée.'
+    };
+  }
+
+  const cacheKey = `custom_analysis_${homeTeam.id}_vs_${awayTeam.id}`;
+  if (!bypassCache) {
+    const cached = getCached(cacheKey, CACHE_TTL_ANALYSIS_MS);
+    if (cached) {
+      return { ...cached, rateLimit: getRateLimitSnapshot() };
+    }
+  }
+
+  return runDeduplicated(bypassCache ? `${cacheKey}:refresh` : cacheKey, async () => {
+    const homeLast5 = await fetchTeamLast5FinishedMatches(homeTeam!.id, { bypassCache });
+    if (homeLast5.error === 'INVALID_API_KEY' || homeLast5.httpStatus === 401) {
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: homeLast5.httpStatus || 400,
+        error: homeLast5.error,
+        message: homeLast5.message
+      };
+    }
+    const awayLast5 = await fetchTeamLast5FinishedMatches(awayTeam!.id, { bypassCache });
+    if (awayLast5.error === 'INVALID_API_KEY' || awayLast5.httpStatus === 401) {
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: awayLast5.httpStatus || 400,
+        error: awayLast5.error,
+        message: awayLast5.message
+      };
+    }
+
+    const combinedFinished: any[] = [];
+    const seenIds = new Set<number>();
+    for (const m of [...(homeLast5.matches || []), ...(awayLast5.matches || [])]) {
+      if (m && m.id && m.status === 'FINISHED' && !seenIds.has(m.id)) {
+        seenIds.add(m.id);
+        combinedFinished.push(m);
+      }
+    }
+
+    const rateLimitedHit = homeLast5.httpStatus === 429 || awayLast5.httpStatus === 429;
+    const retryAfterSeconds = homeLast5.retryAfterSeconds || awayLast5.retryAfterSeconds || (rateLimitedHit ? (getRateLimitSnapshot().retryAfterSeconds || 60) : undefined);
+    const homeCount = (homeLast5.matches || []).length;
+    const awayCount = (awayLast5.matches || []).length;
+
+    if (rateLimitedHit && (homeCount < 2 || awayCount < 2)) {
+      const stale = getStaleCached(cacheKey);
+      if (stale) {
+        return {
+          ...stale,
+          rateLimited: true,
+          retryAfterSeconds,
+          staleWarning: `Analyse réelle en cache servie temporairement (limite HTTP 429 — reprise dans ${retryAfterSeconds || 60}s).`
+        };
+      }
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: 429,
+        error: 'RATE_LIMIT_EXCEEDED',
+        retryAfterSeconds: retryAfterSeconds || 60,
+        message: `Limite API football-data.org (HTTP 429) atteinte. Patientez ${retryAfterSeconds || 60}s avant de relancer l’analyse.`
+      };
+    }
+
+    const syntheticMatchId = 900000000 + ((homeTeam!.id * 1009 + awayTeam!.id) % 99000000);
+    const syntheticFixture = {
+      id: syntheticMatchId,
+      utcDate: new Date().toISOString(),
+      status: 'CUSTOM_ANALYSIS',
+      competition: {
+        code: homeTeam!.competitionCode || awayTeam!.competitionCode || 'CUSTOM',
+        name: 'Analyse Personnalisée (Données officielles)'
+      },
+      homeTeam: {
+        id: homeTeam!.id,
+        name: homeTeam!.name,
+        shortName: homeTeam!.shortName,
+        tla: homeTeam!.tla,
+        crest: homeTeam!.crest
+      },
+      awayTeam: {
+        id: awayTeam!.id,
+        name: awayTeam!.name,
+        shortName: awayTeam!.shortName,
+        tla: awayTeam!.tla,
+        crest: awayTeam!.crest
+      }
+    };
+
+    const analysis = generateStatisticalAnalysis(syntheticFixture, combinedFinished);
+    // Intégration des statistiques réelles de corners (API-Football v3) — zéro donnée inventée
+    try {
+      const extCorners = await fetchExternalCornersSamples(homeTeam!.name, awayTeam!.name, { bypassCache });
+      if (extCorners) {
+        analysis.cornersData = computeCornersAnalysis(extCorners.home, extCorners.away, extCorners.sourceName, {
+          cacheHit: extCorners.cacheHit,
+          updatedAtUtc: extCorners.updatedAtUtc,
+          unavailableReason: extCorners.unavailableReason,
+          reasonCode: extCorners.reasonCode,
+          teamResolution: extCorners.teamResolution
+        });
+      }
+    } catch {
+      // Garde l'état DONNÉES INDISPONIBLES sans jamais bloquer l'analyse buts Poisson
+    }
+    const isComplete5 = homeCount >= 5 && awayCount >= 5;
+    const payload = {
+      status: 'OK',
+      success: true,
+      customAnalysis: true,
+      provider: 'football-data.org API V4',
+      cornersProvider: analysis.cornersData?.available ? 'API-Football v3' : null,
+      homeTeam,
+      awayTeam,
+      analysis,
+      reliability: {
+        complete5Matches: isComplete5,
+        reliable: !analysis.insufficientData && isComplete5,
+        homeMatchesCount: homeCount,
+        awayMatchesCount: awayCount,
+        warning: analysis.insufficientData
+          ? analysis.reason || 'Données insuffisantes (< 2 matchs terminés par équipe).'
+          : !isComplete5
+            ? `Fiabilité réduite : ${homeCount}/5 matchs terminés (${homeTeam!.shortName}) et ${awayCount}/5 (${awayTeam!.shortName}). Ne pas considérer comme pleinement fiable.`
+            : null
+      },
+      rateLimited: rateLimitedHit || false,
+      retryAfterSeconds: rateLimitedHit ? retryAfterSeconds : undefined,
+      disclaimer: 'Estimations statistiques basées sur le modèle de Poisson et les derniers matchs réellement terminés, jamais des garanties. LA CONFIANCE RESTE.'
+    };
+
+    if (!analysis.insufficientData && !rateLimitedHit) {
+      setCached(cacheKey, payload, CACHE_TTL_ANALYSIS_MS);
+    }
+    return { ...payload, source: 'live', rateLimit: getRateLimitSnapshot() };
+  });
+}
+
+/**
+ * Relais réel API-Football v3 pour l'analyse personnalisée lorsqu'une équipe (ex: Smouha, Pyramids)
+ * n'est pas couverte par les 13 compétitions gratuites football-data.org V4.
+ * Retourne strictement une erreur honnête (sans aucune donnée inventée) si API_FOOTBALL_KEY
+ * est absente, suspendue, invalide ou si le quota est atteint.
+ */
+async function tryCustomMatchupViaApiFootball(
+  homeQuery: string,
+  awayQuery: string,
+  options: { bypassCache?: boolean } = {}
+): Promise<any | null> {
+  const providerMeta = getCornersProviderStatus();
+  if (!providerMeta.configured) return null;
+  const apiKey = String(process.env.API_FOOTBALL_KEY || '').trim();
+
+  const fetchAf = async (url: string): Promise<{ data: any | null; errorCode: string | null; errorMessage: string | null }> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    try {
+      const resp = await fetch(url, { headers: { 'x-apisports-key': apiKey }, signal: ctrl.signal });
+      const json: any = await resp.json().catch(() => null);
+      const apiErr = parseApiFootballErrors(json?.errors);
+      if (!resp.ok || apiErr) {
+        const cls = classifyApiFootballError(resp.status, apiErr);
+        cornersRuntimeStats.lastError = cls.message;
+        cornersRuntimeStats.lastErrorCode = cls.code;
+        return { data: null, errorCode: cls.code, errorMessage: cls.message };
+      }
+      return { data: json, errorCode: null, errorMessage: null };
+    } catch (err: any) {
+      return { data: null, errorCode: 'NETWORK_ERROR', errorMessage: err?.message || 'Erreur réseau API-Football v3.' };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const hRes = await fetchAf(`${providerMeta.baseUrl}/teams?search=${encodeURIComponent(homeQuery)}`);
+  if (!hRes.data) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: hRes.errorCode === 'QUOTA_EXCEEDED' ? 429 : 503,
+      error: hRes.errorCode || 'API_FOOTBALL_UNAVAILABLE',
+      cornersProviderStatus: hRes.errorCode,
+      message: `« ${homeQuery} » / « ${awayQuery} » hors des 13 compétitions gratuites football-data.org V4, et le relais réel API-Football v3 est indisponible (${hRes.errorCode || 'erreur'} : ${hRes.errorMessage}). Aucune équipe ni statistique inventée.`
+    };
+  }
+  const aRes = await fetchAf(`${providerMeta.baseUrl}/teams?search=${encodeURIComponent(awayQuery)}`);
+  if (!aRes.data) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: aRes.errorCode === 'QUOTA_EXCEEDED' ? 429 : 503,
+      error: aRes.errorCode || 'API_FOOTBALL_UNAVAILABLE',
+      cornersProviderStatus: aRes.errorCode,
+      message: `« ${homeQuery} » / « ${awayQuery} » hors des 13 compétitions gratuites football-data.org V4, et le relais réel API-Football v3 est indisponible (${aRes.errorCode || 'erreur'} : ${aRes.errorMessage}). Aucune équipe ni statistique inventée.`
+    };
+  }
+
+  const hPicked = pickBestApiFootballTeam(hRes.data?.response, homeQuery);
+  const aPicked = pickBestApiFootballTeam(aRes.data?.response, awayQuery);
+  if (!hPicked || !aPicked) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 404,
+      error: !hPicked ? 'HOME_TEAM_NOT_FOUND' : 'AWAY_TEAM_NOT_FOUND',
+      message: `Équipe ${!hPicked ? `« ${homeQuery} »` : `« ${awayQuery} »`} introuvable sur football-data.org V4 et API-Football v3. Aucune équipe inventée.`
+    };
+  }
+  if (hPicked.id === aPicked.id) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 400,
+      error: 'SAME_TEAM',
+      message: 'Veuillez sélectionner deux équipes différentes pour l’analyse personnalisée.'
+    };
+  }
+
+  const [hFix, aFix] = await Promise.all([
+    fetchAf(`${providerMeta.baseUrl}/fixtures?team=${hPicked.id}&status=FT&last=5`),
+    fetchAf(`${providerMeta.baseUrl}/fixtures?team=${aPicked.id}&status=FT&last=5`)
+  ]);
+  if (!hFix.data || !aFix.data) {
+    const err = hFix.errorCode ? hFix : aFix;
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: err.errorCode === 'QUOTA_EXCEEDED' ? 429 : 503,
+      error: err.errorCode || 'API_FOOTBALL_UNAVAILABLE',
+      message: `Équipes trouvées (${hPicked.name} vs ${aPicked.name}), mais impossible de lire leurs 5 derniers matchs terminés (${err.errorMessage}).`
+    };
+  }
+
+  const mapAfFixture = (fx: any) => ({
+    id: Number(fx?.fixture?.id || 0),
+    utcDate: String(fx?.fixture?.date || ''),
+    status: 'FINISHED',
+    competition: { code: String(fx?.league?.id || 'AF3'), name: String(fx?.league?.name || 'Compétition officielle') },
+    homeTeam: { id: Number(fx?.teams?.home?.id || 0), name: String(fx?.teams?.home?.name || ''), shortName: String(fx?.teams?.home?.name || ''), crest: fx?.teams?.home?.logo || null },
+    awayTeam: { id: Number(fx?.teams?.away?.id || 0), name: String(fx?.teams?.away?.name || ''), shortName: String(fx?.teams?.away?.name || ''), crest: fx?.teams?.away?.logo || null },
+    score: {
+      fullTime: { home: fx?.goals?.home ?? null, away: fx?.goals?.away ?? null },
+      halfTime: { home: fx?.score?.halftime?.home ?? null, away: fx?.score?.halftime?.away ?? null }
+    }
+  });
+
+  const combined: any[] = [];
+  const seen = new Set<number>();
+  for (const fx of [...(hFix.data?.response || []), ...(aFix.data?.response || [])]) {
+    const mapped = mapAfFixture(fx);
+    if (mapped.id > 0 && !seen.has(mapped.id)) {
+      seen.add(mapped.id);
+      combined.push(mapped);
+    }
+  }
+
+  const hLogo = (hRes.data?.response || []).find((r: any) => r?.team?.id === hPicked.id)?.team?.logo || null;
+  const aLogo = (aRes.data?.response || []).find((r: any) => r?.team?.id === aPicked.id)?.team?.logo || null;
+  const homeTeam: OfficialTeamSummary = { id: hPicked.id, name: hPicked.name, shortName: hPicked.name, tla: hPicked.name.slice(0, 3).toUpperCase(), crest: hLogo, competitionCode: 'AF3', competitionName: 'API-Football v3' };
+  const awayTeam: OfficialTeamSummary = { id: aPicked.id, name: aPicked.name, shortName: aPicked.name, tla: aPicked.name.slice(0, 3).toUpperCase(), crest: aLogo, competitionCode: 'AF3', competitionName: 'API-Football v3' };
+  const syntheticFixture = {
+    id: 950000000 + ((hPicked.id * 1009 + aPicked.id) % 40000000),
+    utcDate: new Date().toISOString(),
+    status: 'CUSTOM_ANALYSIS',
+    competition: { code: 'AF3', name: 'Analyse Personnalisée (API-Football v3 réel)' },
+    homeTeam,
+    awayTeam
+  };
+
+  const analysis = generateStatisticalAnalysis(syntheticFixture, combined);
+  analysis.source = 'API-Football v3 (données réelles)';
+  try {
+    const extCorners = await fetchExternalCornersSamples(homeTeam.name, awayTeam.name, { bypassCache: options.bypassCache });
+    if (extCorners) {
+      analysis.cornersData = computeCornersAnalysis(extCorners.home, extCorners.away, extCorners.sourceName, {
+        cacheHit: extCorners.cacheHit,
+        updatedAtUtc: extCorners.updatedAtUtc,
+        unavailableReason: extCorners.unavailableReason,
+        reasonCode: extCorners.reasonCode,
+        teamResolution: extCorners.teamResolution
+      });
+    }
+  } catch {
+    // Garde DONNÉES INDISPONIBLES si corners indisponibles
+  }
+
+  const hCount = analysis.homeForm?.matchesCount ?? 0;
+  const aCount = analysis.awayForm?.matchesCount ?? 0;
+  const isComplete5 = hCount >= 5 && aCount >= 5;
+  return {
+    status: 'OK',
+    success: true,
+    customAnalysis: true,
+    provider: 'API-Football v3 (données réelles)',
+    cornersProvider: analysis.cornersData?.available ? 'API-Football v3' : null,
+    homeTeam,
+    awayTeam,
+    analysis,
+    reliability: {
+      complete5Matches: isComplete5,
+      reliable: !analysis.insufficientData && isComplete5,
+      homeMatchesCount: hCount,
+      awayMatchesCount: aCount,
+      warning: analysis.insufficientData
+        ? analysis.reason || 'Données insuffisantes (< 2 matchs terminés par équipe).'
+        : !isComplete5
+          ? `Fiabilité réduite : ${hCount}/5 matchs terminés (${homeTeam.shortName}) et ${aCount}/5 (${awayTeam.shortName}).`
+          : null
+    },
+    rateLimited: false,
+    disclaimer: 'Estimations statistiques basées sur le modèle de Poisson et les derniers matchs réellement terminés (API-Football v3), jamais des garanties. LA CONFIANCE RESTE.'
+  };
+}

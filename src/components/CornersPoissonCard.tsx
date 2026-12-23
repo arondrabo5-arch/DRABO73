@@ -99,7 +99,7 @@ interface ManualEntry {
 }
 
 const STORAGE_KEY = 'drabo73_manual_corners_v1';
-const CORNER_LINES_DISPLAY = [7.5, 8.5, 9.5, 10.5, 11.5];
+const CORNER_LINES_DISPLAY = [6.5, 7.5, 8.5, 9.5, 10.5, 11.5];
 
 function poissonCdf(k: number, lambda: number): number {
   const safeLambda = Math.max(0, lambda);
@@ -521,7 +521,7 @@ export function CornersPoissonCard({
             </div>
           </div>
 
-          {/* Tableau Plus de / Moins de (7.5 → 11.5) — même style que Total de buts */}
+          {/* Tableau Plus de / Moins de (6.5 → 11.5) — même style que Total de buts */}
           <div className="grid grid-cols-3 gap-1 text-center">
             <div className="bg-[#181820] py-1 rounded text-gray-300 font-semibold">Ligne</div>
             <div className="bg-[#181820] py-1 rounded text-emerald-300 font-semibold">Plus de</div>
@@ -595,6 +595,11 @@ export function CornersPoissonCard({
           <div className="text-amber-300 font-bold tracking-wide">
             DONNÉES INDISPONIBLES{cornersData.reasonCode ? ` (${cornersData.reasonCode})` : ''}
           </div>
+          {cornersData.reasonCode === 'ACCOUNT_SUSPENDED' && (
+            <div className="bg-red-950/60 border border-red-500/40 rounded px-2 py-1 text-[8px] text-red-200 leading-snug">
+              Compte API-Football v3 suspendu : vérifiez ou réactivez l’abonnement sur dashboard.api-football.com puis mettez à jour API_FOOTBALL_KEY sur Render.
+            </div>
+          )}
           <div className="text-gray-300 leading-snug">{cornersData.note}</div>
           <div className="bg-[#14141b] px-2 py-1 rounded border border-[#2b2719] flex items-center justify-between gap-2 text-[8px]">
             <span className="text-gray-300 font-semibold">Corners 1ère mi-temps</span>
