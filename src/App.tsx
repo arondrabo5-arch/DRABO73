@@ -3740,43 +3740,43 @@ export default function App() {
                       onClick={() => navigateToPhoneScreen('analyses')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'analyses' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      3. Analyses
+                      4. Analyses
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('vip')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'vip' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      4. VIP / Admin
+                      5. VIP / Admin
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('pronos')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'pronos' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      5. Combinés
+                      6. Combinés
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('history')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'history' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      6. Historique
+                      7. Historique
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('bankroll')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'bankroll' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      7. Bankroll
+                      8. Bankroll
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('settings')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'settings' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      8. Paramètres
+                      9. Paramètres
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('support')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'support' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      9. Support
+                      10. Support
                     </button>
                   </div>
                 </div>
@@ -3935,13 +3935,13 @@ export default function App() {
                           { id: 'matches', label: '2. Football', sub: 'Matchs par ligue' },
                           { id: 'fifa', label: '3. FIFA Esports', sub: 'EA SPORTS FC • PandaScore' },
                           
-                          { id: 'analyses', label: '3. Analyses 5M', sub: 'Modèle Poisson réel' },
-                          { id: 'vip', label: '4. Espace VIP', sub: isOwnerAdmin ? 'Admin À Vie' : 'Pass FCFA' },
-                          { id: 'pronos', label: '5. Combinés', sub: 'Sécurité / Duo / Trio' },
-                          { id: 'history', label: '6. Historique', sub: `${historyMatches.length} terminés` },
-                          { id: 'bankroll', label: '7. Bankroll', sub: `${Math.round(stats.totalCapital).toLocaleString('fr-FR')} ${currencyUnit}` },
-                          { id: 'settings', label: '8. Paramètres', sub: effectiveTarget === 'render' ? 'Serveur Render' : 'Dev Local' },
-                          { id: 'support', label: '9. Support', sub: 'WhatsApp & Telegram' }
+                          { id: 'analyses', label: '4. Analyses 5M', sub: 'Modèle Poisson réel' },
+                          { id: 'vip', label: '5. Espace VIP', sub: isOwnerAdmin ? 'Admin À Vie' : 'Pass FCFA' },
+                          { id: 'pronos', label: '6. Combinés', sub: 'Sécurité / Duo / Trio' },
+                          { id: 'history', label: '7. Historique', sub: `${historyMatches.length} terminés` },
+                          { id: 'bankroll', label: '8. Bankroll', sub: `${Math.round(stats.totalCapital).toLocaleString('fr-FR')} ${currencyUnit}` },
+                          { id: 'settings', label: '9. Paramètres', sub: effectiveTarget === 'render' ? 'Serveur Render' : 'Dev Local' },
+                          { id: 'support', label: '10. Support', sub: 'WhatsApp & Telegram' }
                         ] as const).map((item) => (
                           <button
                             key={item.id}
