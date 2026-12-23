@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 type Participant = { id: number | null; name: string; score: number | null };
 type FifaMatch = {
