@@ -50,7 +50,7 @@ export function FifaEsportsPanel() {
       const diagnosticResponse = await fetch('/api/fifa/diagnostic', { headers: { Accept: 'application/json' } });
       const diagnostic = await diagnosticResponse.json().catch(() => null);
       if (diagnostic && typeof diagnostic.keyConfigured === 'boolean') setConfigured(diagnostic.keyConfigured);
-      const response = await fetch(`/api/fifa/matches/${selected}?per_page=50`, {
+      const response = await fetch(`/api/fifa/matches/${selected}?per_page=10`, {
         headers: { Accept: 'application/json' }
       });
       const data = await response.json().catch(() => null);
