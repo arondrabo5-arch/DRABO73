@@ -16,8 +16,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: arondrabo5-arch/DRABO73-ANDROID
-          ref: main
+          ref: 4b6a836f2ff2f7977ee7eda4977d26b16a42b4c9
           path: android_build
+
+      - name: Verify exact Android source revision
+        working-directory: android_build
+        run: |
+          ACTUAL_SOURCE=$(git rev-parse HEAD)
+          EXPECTED_SOURCE=4b6a836f2ff2f7977ee7eda4977d26b16a42b4c9
+          echo "Source Android sélectionnée : $ACTUAL_SOURCE"
+          test "$ACTUAL_SOURCE" = "$EXPECTED_SOURCE"
 
       - name: Verify and apply safe Kotlin compile correction
         working-directory: android_build
