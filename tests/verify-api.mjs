@@ -750,25 +750,45 @@ async function runTests() {
     assert.equal(isInvalidTokenErrorResponse(400, 'dateTo must be later than dateFrom'), false);
     console.log('PASS 8: sanitizeFootballApiKey (guillemets/Bearer/espaces/Unicode mobile/placeholders) & isInvalidTokenErrorResponse (HTTP 400)');
 
-    // 9. Vérification des livrables téléchargeables (REPARE + canoniques + APK versionCode 10)
+    // 9. Vérification des archives ZIP disponibles et du statut honnête des APK.
+    // Un APK non compilé/non versionné dans le dépôt doit rester indisponible (404),
+    // jamais être simulé comme un binaire compilé.
     for (const dl of [
       { path: '/DRABO73-SERVEUR-V4.0.0-REPARE.zip', ct: 'application/zip' },
       { path: '/DRABO73-ANDROID-V4.0.0-REPARE.zip', ct: 'application/zip' },
       { path: '/DRABO73-SERVEUR-WEB-V4.0.0.zip', ct: 'application/zip' },
       { path: '/DRABO73-ANDROID-V4.0.0.zip', ct: 'application/zip' },
-      { path: '/DRABO73-VIP-PRONOS-v4.0.0.apk', ct: 'application/vnd.android.package-archive', apkHeader: 'compiled-versionCode-10' },
-      { path: '/app-debug.apk', ct: 'application/vnd.android.package-archive', apkHeader: 'compiled-versionCode-10' },
     ]) {
       const dr = await fetch(`${BASE_URL}${dl.path}`);
       assert.equal(dr.status, 200, `${dl.path} doit retourner HTTP 200`);
       assert.ok((dr.headers.get('content-type') || '').includes(dl.ct), `${dl.path} content-type attendu: ${dl.ct}`);
-      if (dl.apkHeader) {
-        assert.equal(dr.headers.get('x-drabo73-apk-status'), dl.apkHeader, `${dl.path} doit servir l'APK compilé versionCode 10`);
-      }
       const buf = Buffer.from(await dr.arrayBuffer());
-      assert.ok(buf.length > 1000 && buf[0] === 0x50 && buf[1] === 0x4b, `${dl.path} doit être une archive ZIP/APK valide`);
+      assert.ok(buf.length > 1000 && buf[0] === 0x50 && buf[1] === 0x4b, `${dl.path} doit être une archive ZIP valide`);
     }
-    console.log('PASS 9: Livrables REPARE (.zip) + canoniques & APK v4.0.0 (versionCode 10) servis en HTTP 200');
+
+    const apkCandidates = [
+      path.join(ROOT_DIR, 'public', 'DRABO73-VIP-PRONOS-v4.0.0.apk'),
+      path.join(ROOT_DIR, 'DRABO73_LIVRAISON_FINALE', 'DRABO73-VIP-PRONOS-v4.0.0.apk'),
+      path.join(ROOT_DIR, 'public', 'app-debug.apk'),
+      path.join(ROOT_DIR, 'DRABO73_LIVRAISON_FINALE', 'app-debug.apk'),
+      path.join(ROOT_DIR, 'app-debug.apk'),
+      path.join(ROOT_DIR, 'dist', 'app-debug.apk'),
+    ];
+    const hasCompiledApk = apkCandidates.some((apkPath) => fs.existsSync(apkPath));
+    for (const apkUrl of ['/DRABO73-VIP-PRONOS-v4.0.0.apk', '/app-debug.apk']) {
+      const apkRes = await fetch(`${BASE_URL}${apkUrl}`);
+      if (!hasCompiledApk) {
+        assert.equal(apkRes.status, 404, `${apkUrl} doit signaler honnêtement l'absence d'APK compilé`);
+        const missingApk = await apkRes.json();
+        assert.equal(missingApk.message, 'Fichier APK introuvable.');
+      } else {
+        assert.equal(apkRes.status, 200, `${apkUrl} doit retourner HTTP 200 lorsqu'un APK existe`);
+        assert.ok((apkRes.headers.get('content-type') || '').includes('application/vnd.android.package-archive'));
+        const apkBuffer = Buffer.from(await apkRes.arrayBuffer());
+        assert.ok(apkBuffer.length > 1000 && apkBuffer[0] === 0x50 && apkBuffer[1] === 0x4b, `${apkUrl} doit être un APK valide`);
+      }
+    }
+    console.log(`PASS 9: Archives ZIP vérifiées; APK ${hasCompiledApk ? 'présent et valide' : 'absent, HTTP 404 honnête (aucun faux binaire)'}`);
 
     // 10b. Vérification du contenu exact des archives ZIP (64 fichiers Android avec MatchAnalysis.kt sans codes VIP publics + 25/26 fichiers Serveur/Web)
     for (const androidZipFile of ['DRABO73-ANDROID-V4.0.0.zip', 'DRABO73-ANDROID-V4.0.0-REPARE.zip']) {
