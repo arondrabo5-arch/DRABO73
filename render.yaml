@@ -39,4 +39,8 @@ services:
         sync: false
       - key: PANDASCORE_API_KEY
         sync: false
+      - key: BURKINA_FOOTBALL_API_KEY
+        sync: false
+      - key: BURKINA_LEAGUE_ID
+        sync: false
 

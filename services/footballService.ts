@@ -1021,7 +1021,8 @@ async function fetchMatchesSingleWindow(
     if (cached) return cached;
   }
 
-  return runDeduplicated(cacheKey, async () => {
+  const dedupeKey = bypassCache ? `${cacheKey}:refresh` : cacheKey;
+  return runDeduplicated(dedupeKey, async () => {
     const params = new URLSearchParams({
       dateFrom: dateFromStr,
       dateTo: dateToStr
@@ -1332,12 +1333,27 @@ export async function getRealMatches(options: any = {}) {
     const futureIso = addDaysToIsoDate(todayIso, 10);
     const sharedRes: any = await fetchMatchesWindow(todayIso, futureIso, undefined, undefined, bypassCache);
     if (sharedRes?.status !== 'OK') return sharedRes;
+    const allWindowMatches = sharedRes.matches || [];
     const dayOnly = normalizeAndDeduplicateMatches(
-      (sharedRes.matches || []).filter((m: any) => {
+      allWindowMatches.filter((m: any) => {
         const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
         return dk === dateFromStr;
       })
     );
+    const nextFutureDates = Array.from(
+      new Set<string>(
+        allWindowMatches
+          .map((m: any) => String(m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '')))
+          .filter((dk: string) => Boolean(dk) && dk > dateFromStr)
+      )
+    ).sort();
+    const nextAvailableDate = nextFutureDates[0] || null;
+    const nextAvailableCount = nextAvailableDate
+      ? allWindowMatches.filter((m: any) => {
+          const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
+          return dk === nextAvailableDate;
+        }).length
+      : 0;
     return {
       ...sharedRes,
       status: 'OK',
@@ -1348,15 +1364,21 @@ export async function getRealMatches(options: any = {}) {
       date: dateFromStr,
       dateFrom: dateFromStr,
       dateTo: dateFromStr,
+      nextAvailableDate,
+      nextAvailableCount,
       total: dayOnly.length,
       matches: dayOnly
     };
   }
 
-  const res: any = await fetchMatchesWindow(dateFromStr, dateToStr, options.competitions, options.status, bypassCache);
+  // Si dateTo est fourni explicitement pour une plage multi-jours, on l'inclut (YYYY-MM-DD inclusif en Africa/Ouagadougou)
+  // en interrogeant dateTo + 1 côté football-data.org v4 (qui traite dateTo de façon exclusive).
+  const isInclusiveRange = Boolean(rawTo && !isSingleDayRequest && dateToStr > dateFromStr);
+  const upstreamTo = isInclusiveRange ? addDaysToIsoDate(dateToStr, 1) : dateToStr;
+  const res: any = await fetchMatchesWindow(dateFromStr, upstreamTo, options.competitions, options.status, bypassCache);
   if (res?.status !== 'OK') return res;
 
-  const exclusiveUpper = dateToStr > dateFromStr;
+  const exclusiveUpper = !isInclusiveRange && dateToStr > dateFromStr;
   const filteredMatches = isSingleDayRequest
     ? normalizeAndDeduplicateMatches(
         (res.matches || []).filter((m: any) => {
@@ -1368,6 +1390,7 @@ export async function getRealMatches(options: any = {}) {
         (res.matches || []).filter((m: any) => {
           const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
           if (!dk) return false;
+          if (isInclusiveRange) return dk >= dateFromStr && dk <= dateToStr;
           return exclusiveUpper ? (dk >= dateFromStr && dk < dateToStr) : dk === dateFromStr;
         })
       );
@@ -1378,7 +1401,7 @@ export async function getRealMatches(options: any = {}) {
     today: todayIso,
     date: dateFromStr,
     dateFrom: dateFromStr,
-    dateTo: isSingleDayRequest ? dateFromStr : res.dateTo,
+    dateTo: isSingleDayRequest ? dateFromStr : dateToStr,
     total: filteredMatches.length,
     matches: filteredMatches
   };
@@ -1397,20 +1420,37 @@ export async function getUpcomingMatches(options: any = {}) {
   const rawTo = typeof options.dateTo === 'string' ? options.dateTo.trim() : '';
   const dateFromStr = rawFrom || todayIso;
   const dateToStr = rawTo || (rawFrom ? addDaysToIsoDate(rawFrom, spanDays) : futureIso);
-  const res: any = await fetchMatchesWindow(dateFromStr, dateToStr, options.competitions, options.status, bypassCache);
+  if (!isValidIsoDate(dateFromStr) || !isValidIsoDate(dateToStr)) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 400,
+      error: 'INVALID_DATE_RANGE',
+      message: 'Format de date invalide. Utilisez YYYY-MM-DD pour dateFrom et dateTo.',
+      matches: []
+    };
+  }
+  // Si dateTo est passé explicitement, la borne est inclusive en heure Africa/Ouagadougou
+  // (on envoie dateTo + 1 à football-data.org v4 qui traite dateTo comme exclusif).
+  const isInclusiveRange = Boolean(rawTo && dateToStr >= dateFromStr);
+  const upstreamTo = isInclusiveRange ? addDaysToIsoDate(dateToStr, 1) : dateToStr;
+  const res: any = await fetchMatchesWindow(dateFromStr, upstreamTo, options.competitions, options.status, bypassCache);
   if (res?.status !== 'OK') return res;
-  const exclusiveBound = dateToStr > dateFromStr;
+  const exclusiveBound = !isInclusiveRange && dateToStr > dateFromStr;
   const cleaned = normalizeAndDeduplicateMatches(
     (res.matches || []).filter((m: any) => {
       const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
       if (!dk) return false;
+      if (isInclusiveRange) return dk >= dateFromStr && dk <= dateToStr;
       return exclusiveBound ? (dk >= dateFromStr && dk < dateToStr) : dk === dateFromStr;
     })
   );
   const compMap = new Map<string, { code: string; name: string; count: number }>();
+  const dateSet = new Set<string>();
   let todayCount = 0;
   for (const m of cleaned) {
     const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
+    if (dk) dateSet.add(dk);
     if (dk === todayIso) todayCount++;
     const code = String(m?.competition?.code || m?.competition?.name || 'AUTRE').trim();
     const name = String(m?.competition?.name || code).trim();
@@ -1418,20 +1458,49 @@ export async function getUpcomingMatches(options: any = {}) {
     if (existing) existing.count++;
     else compMap.set(code, { code, name, count: 1 });
   }
+  const sortedDates = Array.from(dateSet).sort();
+  const nextAvailableDate = sortedDates.find((dk) => dk > todayIso) || sortedDates[0] || null;
+  const nextAvailableCount = nextAvailableDate
+    ? cleaned.filter((m: any) => {
+        const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
+        return dk === nextAvailableDate;
+      }).length
+    : 0;
   const competitionsBreakdown = Array.from(compMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+  // Pagination optionnelle (rétrocompatible : sans page/limit, renvoie tous les matchs réels)
+  const hasPageParam = options.page !== undefined && options.page !== '';
+  const hasLimitParam = options.limit !== undefined && options.limit !== '';
+  let pageMatches = cleaned;
+  let pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean } | undefined;
+  if (hasPageParam || hasLimitParam) {
+    const reqLimit = Number(options.limit);
+    const limit = Number.isFinite(reqLimit) && reqLimit >= 1 && reqLimit <= 250 ? Math.floor(reqLimit) : 50;
+    const reqPage = Number(options.page);
+    const page = Number.isFinite(reqPage) && reqPage >= 1 ? Math.floor(reqPage) : 1;
+    const start = (page - 1) * limit;
+    pageMatches = cleaned.slice(start, start + limit);
+    const totalPages = Math.max(1, Math.ceil(cleaned.length / limit));
+    pagination = { page, limit, total: cleaned.length, totalPages, hasMore: page < totalPages };
+  }
+
   return {
     ...res,
     timezone: 'Africa/Ouagadougou',
     today: todayIso,
     todayCount,
+    nextAvailableDate,
+    nextAvailableCount,
     date: dateFromStr,
     dateFrom: dateFromStr,
     dateTo: dateToStr,
     windowDays: spanDays,
     competitionsCount: competitionsBreakdown.length,
     competitionsBreakdown,
+    africanCompetitionsNote: 'football-data.org V4 ne couvre actuellement que 13 compétitions (Europe, Amérique du Sud, Coupe du Monde) — aucun championnat national africain n’est inclus dans ce flux officiel. Aucun match fictif n’est affiché.',
+    ...(pagination ? { pagination } : {}),
     total: cleaned.length,
-    matches: cleaned
+    matches: pageMatches
   };
 }
 
@@ -2449,7 +2518,7 @@ function computeTeamLast5Stats(teamId: number | string | undefined, teamName: st
       if (!matched) return false;
 
       const numericMatchId = m.id && Number(m.id) > 0 ? Number(m.id) : null;
-      const dateDay = new Date(ts).toISOString().slice(0, 10);
+      const dateDay = formatOuagadougouDate(new Date(ts));
       const compositeKey = `${dateDay}|${hId ?? hName}|${aId ?? aName}`;
       if (numericMatchId && seenIds.has(numericMatchId)) return false;
       if (seenCompositeKeys.has(compositeKey)) return false;

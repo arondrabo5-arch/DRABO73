@@ -41,6 +41,9 @@ import {
   Trophy,
   Home,
   Gamepad2,
+  Upload,
+  Eye,
+  FileImage,
   X
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -1288,6 +1291,39 @@ interface BetRecord {
 
 const RENDER_BASE_URL = 'https://drabo73-we6c.onrender.com';
 const OWNER_WALLET_PHONE = '22667194768';
+const OFFICIAL_RECEIVING_PHONE_DISPLAY = '+226 67 19 47 68';
+const ALLOWED_CLIENT_PROOF_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+const isSafeProofImageDataUrl = (value?: unknown): value is string =>
+  typeof value === 'string' && value.length <= 850_000 && ALLOWED_CLIENT_PROOF_DATA_URL.test(value);
+const formatPaymentMethodLabel = (method?: string): string => {
+  const m = String(method || '').toUpperCase();
+  if (m === 'WAVE') return 'Wave';
+  if (m === 'MOOV_MONEY') return 'Moov Money';
+  return 'Orange Money';
+};
+const generateClientPaymentRef = (method: 'ORANGE_MONEY' | 'WAVE'): string => {
+  const prefix = method === 'WAVE' ? 'WV' : 'OM';
+  let dateCompact = '';
+  try {
+    dateCompact = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Ouagadougou',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date()).replace(/-/g, '');
+  } catch {
+    dateCompact = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  }
+  const bytes = new Uint8Array(2);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    bytes[0] = Math.floor(Math.random() * 256);
+    bytes[1] = Math.floor(Math.random() * 256);
+  }
+  const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return `D73-${prefix}-${dateCompact}-${hex}`;
+};
 const OWNER_ADMIN_ALIASES = [
   'draboaron56@gmail.com',
   'drabo aron',
@@ -1551,6 +1587,7 @@ function getCompetitionPriority(code?: string, name?: string): number {
   if (c === 'PD' || n.includes('laliga') || n.includes('primera')) return 3;
   if (c === 'SA' || n.includes('serie a')) return 4;
   if (c === 'BL1' || n.includes('bundesliga')) return 5;
+  if (c === 'BF1' || n.includes('burkina') || n.includes('fasofoot')) return 8;
   if (c === 'FL1' || n.includes('ligue 1')) return 6;
   if (c === 'ELC' || n.includes('championship')) return 7;
   if (c === 'EC' || c === 'WC') return 0;
@@ -1768,6 +1805,13 @@ export default function App() {
   const [matchesError, setMatchesError] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [matchesSource, setMatchesSource] = useState<string>('attente');
+  const [burkinaStatus, setBurkinaStatus] = useState<{
+    available: boolean;
+    statusLabel: string;
+    errorCode?: string | null;
+    message?: string;
+    count: number;
+  } | null>(null);
   const [matchStatusFilter, setMatchStatusFilter] = useState<'ALL' | 'LIVE' | 'UPCOMING' | 'FINISHED'>(initialSettings.defaultMatchFilter);
   const [showPhoneMenu, setShowPhoneMenu] = useState<boolean>(false);
   const [selectedDateFilter, setSelectedDateFilter] = useState<string>(() => getTodayOuagaDateKey());
@@ -1847,16 +1891,32 @@ export default function App() {
     }
   };
 
-  // Modal de souscription Orange Money / Moov Money
+  // Modal de souscription Orange Money / Wave (+226 67 19 47 68)
   const [showSubscriptionModal, setShowSubscriptionModal] = useState<boolean>(false);
   const [selectedPlan, setSelectedPlan] = useState<VipPlan>(VIP_PLANS[1]);
-  const [paymentMethod, setPaymentMethod] = useState<'ORANGE_MONEY' | 'MOOV_MONEY'>('ORANGE_MONEY');
+  const [paymentMethod, setPaymentMethod] = useState<'ORANGE_MONEY' | 'WAVE'>('ORANGE_MONEY');
+  const [paymentReference, setPaymentReference] = useState<string>(() => generateClientPaymentRef('ORANGE_MONEY'));
   const [subscriberName, setSubscriberName] = useState<string>('');
   const [subscriberPhone, setSubscriberPhone] = useState<string>('');
   const [transactionRef, setTransactionRef] = useState<string>('');
+  const [proofNote, setProofNote] = useState<string>('');
+  const [proofFileName, setProofFileName] = useState<string>('');
+  const [proofImageData, setProofImageData] = useState<string | null>(null);
+  const [proofUploadError, setProofUploadError] = useState<string | null>(null);
+  const [copiedWalletKey, setCopiedWalletKey] = useState<string | null>(null);
+  const [copiedPaymentRef, setCopiedPaymentRef] = useState<boolean>(false);
   const [submittingPayment, setSubmittingPayment] = useState<boolean>(false);
   const [paymentSuccessMessage, setPaymentSuccessMessage] = useState<string | null>(null);
   const [paymentErrorMessage, setPaymentErrorMessage] = useState<string | null>(null);
+  const [lastSubmittedSub, setLastSubmittedSub] = useState<{
+    id: string;
+    paymentReference: string;
+    paymentMethod: string;
+    priceFCFA: number;
+    status: string;
+    hasProof: boolean;
+  } | null>(null);
+  const [adminPreviewProofSub, setAdminPreviewProofSub] = useState<any | null>(null);
 
   // Bankroll interactive (Zéro pari fictif pré-rempli, persistance localStorage, entièrement modifiable)
   const [initialBankroll, setInitialBankroll] = useState<number>(initialSettings.initialBankroll);
@@ -2612,8 +2672,49 @@ export default function App() {
           } catch {}
         }
 
-        const mergedUpcoming = mergeDeduplicatedMatches(todayList, upcomingList);
+        // Récupération indépendante de la Ligue 1 (Burkina Faso) via /api/burkina/matches (zéro donnée inventée)
+        let burkinaUpcoming: RealMatch[] = [];
+        let burkinaFinished: RealMatch[] = [];
+        try {
+          const bfQuery = `?days=10${forceRefresh ? '&refresh=1' : ''}`;
+          const bfRes = await fetchWithTimeout(`${base}/api/burkina/matches${bfQuery}`, { headers: { Accept: 'application/json' } }, 12000);
+          if (loadGen !== matchesLoadGenRef.current) return;
+          const bfParsed = await safeParseApiJsonResponse(bfRes, '/api/burkina/matches');
+          const bfJson = bfParsed.ok ? bfParsed.data : null;
+          if (bfRes.ok && bfJson && bfJson.available === true && Array.isArray(bfJson.matches)) {
+            burkinaUpcoming = bfJson.matches.filter(isValidMatchRecord);
+            burkinaFinished = Array.isArray(bfJson.finishedMatches) ? bfJson.finishedMatches.filter(isValidMatchRecord) : [];
+            setBurkinaStatus({
+              available: true,
+              statusLabel: String(bfJson.statusLabel || 'DONNÉES RÉELLES'),
+              errorCode: null,
+              message: String(bfJson.message || ''),
+              count: burkinaUpcoming.length,
+            });
+          } else {
+            setBurkinaStatus({
+              available: false,
+              statusLabel: 'DONNÉES INDISPONIBLES',
+              errorCode: bfJson?.errorCode || null,
+              message: String(bfJson?.message || 'Données indisponibles pour la Ligue 1 (Burkina Faso).'),
+              count: 0,
+            });
+          }
+        } catch {
+          setBurkinaStatus({
+            available: false,
+            statusLabel: 'DONNÉES INDISPONIBLES',
+            errorCode: 'NETWORK_ERROR',
+            message: 'Données indisponibles : impossible de joindre la source Ligue 1 (Burkina Faso).',
+            count: 0,
+          });
+        }
+
+        const mergedUpcoming = mergeDeduplicatedMatches(todayList, [...upcomingList, ...burkinaUpcoming]);
         upcomingList = mergedUpcoming;
+        if (burkinaFinished.length > 0) {
+          setHistoryMatches((prev) => mergeDeduplicatedMatches(burkinaFinished, prev));
+        }
 
         if (!hasManualDateFilterRef.current) {
           setSelectedDateFilter(resolvedTodayOuaga);
@@ -2625,7 +2726,7 @@ export default function App() {
           setMatches(mergedUpcoming);
           setMatchesError(combinedError && mergedUpcoming.length === 0 ? combinedError : null);
           setMatchesSource(
-            `${activeTarget === 'render' ? 'Render' : 'Local'} • ${todayCountNow} aujourd'hui / ${mergedUpcoming.length} total (${upcomingSourceTag})`
+            `${activeTarget === 'render' ? 'Render' : 'Local'} • ${todayCountNow} aujourd'hui / ${mergedUpcoming.length} total (${upcomingSourceTag}${burkinaUpcoming.length > 0 ? ` • BF1:${burkinaUpcoming.length}` : ''})`
           );
           lastMatchesFetchAtRef.current = Date.now();
           setLastMatchesSyncGmt(formatOuagaSyncClock());
@@ -2840,6 +2941,142 @@ export default function App() {
       setPhoneScreen('analyses');
     }
     setSelectedAnalysisMatchId(match.id);
+
+    // Match Ligue 1 (Burkina Faso) : utiliser exclusivement l'analyse réelle API-Football v3 (jamais football-data.org V4)
+    if (match.competition?.code === 'BF1' || match.id >= 900_000_000) {
+      const bfRaw = (match as any).analysis;
+      const bfMatchName = `${match.homeTeam?.name || 'Domicile'} vs ${match.awayTeam?.name || 'Extérieur'}`;
+      const bfCornersUnavailable: MatchAnalysis['cornersData'] = {
+        available: false,
+        status: 'UNAVAILABLE',
+        statusLabel: 'DONNÉES INDISPONIBLES',
+        source: 'API-Football v3',
+        note: 'Statistiques de corners indisponibles pour cette rencontre de Ligue 1 (Burkina Faso).',
+      };
+      if (bfRaw && bfRaw.available === true && bfRaw.probabilities1N2) {
+        const line05 = bfRaw.overUnder?.find((x: any) => x.line === 0.5);
+        const line15 = bfRaw.overUnder?.find((x: any) => x.line === 1.5);
+        const line25 = bfRaw.overUnder?.find((x: any) => x.line === 2.5);
+        const line35 = bfRaw.overUnder?.find((x: any) => x.line === 3.5);
+        const bfMapped: MatchAnalysis = {
+          matchId: match.id,
+          matchName: bfMatchName,
+          competition: match.competition?.name || 'Ligue 1 (Burkina Faso)',
+          utcDate: match.utcDate,
+          source: 'API-Football v3 (Ligue 1 Burkina Faso)',
+          insufficientData: false,
+          reliabilityTier: bfRaw.reliabilityTier === 'MODÉRÉE' ? 'MODEREE' : bfRaw.reliabilityTier === 'LIMITÉE' ? 'LIMITEE' : bfRaw.reliabilityTier === 'HAUTE' ? 'HAUTE' : 'INSUFFISANTE',
+          reliabilityLabel: bfRaw.reliabilityLabel || 'LIMITÉE',
+          ouagaDateKey: getMatchOuagaDateKey(match),
+          sampleSizes: {
+            homeFinishedMatches: Number(bfRaw.sampleSizes?.homeMatches || 0),
+            awayFinishedMatches: Number(bfRaw.sampleSizes?.awayMatches || 0),
+          },
+          poissonParameters: bfRaw.expectedGoals
+            ? {
+                lambdaHome: Number(bfRaw.expectedGoals.home),
+                lambdaAway: Number(bfRaw.expectedGoals.away),
+                lambdaHalfTimeHome: null,
+                lambdaHalfTimeAway: null,
+                halfTimeRealDataUsed: false,
+              }
+            : undefined,
+          probabilities: {
+            homeWin: `${bfRaw.probabilities1N2.homeWinPct}%`,
+            draw: `${bfRaw.probabilities1N2.drawPct}%`,
+            awayWin: `${bfRaw.probabilities1N2.awayWinPct}%`,
+            homeWinRaw: Number(bfRaw.probabilities1N2.homeWinPct),
+            drawRaw: Number(bfRaw.probabilities1N2.drawPct),
+            awayWinRaw: Number(bfRaw.probabilities1N2.awayWinPct),
+            totalCheckPct: Number(bfRaw.probabilities1N2.checkSumPct),
+          },
+          doubleChance: bfRaw.doubleChance
+            ? {
+                choice1X: {
+                  label: '1X',
+                  estimatedProbability: `${bfRaw.doubleChance.oneX}%`,
+                  status: 'Estimé (Poisson)',
+                },
+                choiceX2: {
+                  label: 'X2',
+                  estimatedProbability: `${bfRaw.doubleChance.x2}%`,
+                  status: 'Estimé (Poisson)',
+                },
+                choice12: {
+                  label: '12',
+                  estimatedProbability: `${bfRaw.doubleChance.oneTwo}%`,
+                  status: 'Estimé (Poisson)',
+                },
+              }
+            : undefined,
+          goalsEstimation: {
+            over0_5: line05 ? `${line05.overPct}%` : undefined,
+            under0_5: line05 ? `${line05.underPct}%` : undefined,
+            over1_5: line15 ? `${line15.overPct}%` : '--',
+            under1_5: line15 ? `${line15.underPct}%` : undefined,
+            over2_5: line25 ? `${line25.overPct}%` : '--',
+            under2_5: line25 ? `${line25.underPct}%` : undefined,
+            over3_5: line35 ? `${line35.overPct}%` : undefined,
+            under3_5: line35 ? `${line35.underPct}%` : undefined,
+            bothTeamsScore: bfRaw.btts ? `${bfRaw.btts.yesPct}%` : '--',
+            bttsYes: bfRaw.btts ? `${bfRaw.btts.yesPct}%` : undefined,
+            bttsNo: bfRaw.btts ? `${bfRaw.btts.noPct}%` : undefined,
+            bttsYesPct: bfRaw.btts ? Number(bfRaw.btts.yesPct) : undefined,
+            bttsNoPct: bfRaw.btts ? Number(bfRaw.btts.noPct) : undefined,
+            expectedTotalGoals: bfRaw.expectedGoals ? Number(bfRaw.expectedGoals.total) : undefined,
+            overUnderLines: Array.isArray(bfRaw.overUnder) ? bfRaw.overUnder : undefined,
+          },
+          exactScoresEstimated: Array.isArray(bfRaw.exactScores)
+            ? bfRaw.exactScores.map((s: any) => ({
+                score: String(s.score),
+                probability: `${s.probabilityPct}%`,
+                rawProbability: Number(s.probabilityPct),
+                label: 'Estimé (Poisson)',
+              }))
+            : [],
+          cornersData: bfCornersUnavailable,
+          confidence: {
+            percentage: null,
+            isProbability: false,
+            label: bfRaw.reliabilityLabel || 'LIMITÉE',
+            motto: 'LA CONFIANCE RESTE',
+            disclaimer: bfRaw.disclaimer || 'Estimations statistiques (loi de Poisson) uniquement sur résultats officiels réels.',
+          },
+        };
+        setSelectedAnalysis(bfMapped);
+        setSelectedAnalysisError(null);
+        setIsLoadingSelectedAnalysis(false);
+        return;
+      }
+      const bfInsuff: MatchAnalysis = {
+        matchId: match.id,
+        matchName: bfMatchName,
+        competition: match.competition?.name || 'Ligue 1 (Burkina Faso)',
+        utcDate: match.utcDate,
+        source: 'API-Football v3 (Ligue 1 Burkina Faso)',
+        insufficientData: true,
+        reliabilityTier: 'INSUFFISANTE',
+        reliabilityLabel: 'DONNÉES INSUFFISANTES',
+        ouagaDateKey: getMatchOuagaDateKey(match),
+        reason: bfRaw?.reason || 'Historique officiel insuffisant pour calculer une probabilité fiable sur ce match de Ligue 1 (Burkina Faso).',
+        sampleSizes: {
+          homeFinishedMatches: Number(bfRaw?.sampleSizes?.homeMatches || 0),
+          awayFinishedMatches: Number(bfRaw?.sampleSizes?.awayMatches || 0),
+        },
+        cornersData: bfCornersUnavailable,
+        confidence: {
+          percentage: null,
+          isProbability: false,
+          label: 'DONNÉES INSUFFISANTES',
+          motto: 'LA CONFIANCE RESTE',
+          disclaimer: 'Aucune probabilité ni prédiction inventée sans historique officiel suffisant.',
+        },
+      };
+      setSelectedAnalysis(bfInsuff);
+      setSelectedAnalysisError(null);
+      setIsLoadingSelectedAnalysis(false);
+      return;
+    }
 
     const cachedClient = !forceRefresh ? clientAnalysisCacheRef.current.get(match.id) : undefined;
     if (cachedClient && Date.now() - cachedClient.timestamp < 5 * 60 * 1000) {
@@ -3292,19 +3529,129 @@ export default function App() {
     }
   };
 
-  // Soumission souscription Orange Money / Moov Money vers le serveur Render / actif
+  const openSubscriptionModal = (plan: VipPlan, preferredMethod?: 'ORANGE_MONEY' | 'WAVE') => {
+    const nextMethod = preferredMethod || paymentMethod;
+    setSelectedPlan(plan);
+    setPaymentMethod(nextMethod);
+    setPaymentReference(generateClientPaymentRef(nextMethod));
+    setPaymentSuccessMessage(null);
+    setPaymentErrorMessage(null);
+    setProofUploadError(null);
+    setLastSubmittedSub(null);
+    setShowSubscriptionModal(true);
+  };
+
+  const handleSelectPaymentMethod = (nextMethod: 'ORANGE_MONEY' | 'WAVE') => {
+    setPaymentMethod(nextMethod);
+    setPaymentReference(generateClientPaymentRef(nextMethod));
+  };
+
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleCopyReceivingPhone = async (key: string) => {
+    const ok = await copyTextToClipboard(OFFICIAL_RECEIVING_PHONE_DISPLAY);
+    if (ok) {
+      setCopiedWalletKey(key);
+      setTimeout(() => setCopiedWalletKey((curr) => (curr === key ? null : curr)), 2200);
+    }
+  };
+
+  const handleCopyPaymentRef = async () => {
+    const ok = await copyTextToClipboard(paymentReference);
+    if (ok) {
+      setCopiedPaymentRef(true);
+      setTimeout(() => setCopiedPaymentRef(false), 2200);
+    }
+  };
+
+  const handleProofFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setProofUploadError(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setProofUploadError('Format non supporté. Choisissez une image PNG, JPEG ou WEBP.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 6 * 1024 * 1024) {
+      setProofUploadError('Image trop volumineuse (max 6 Mo avant compression).');
+      e.target.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl) {
+        setProofUploadError('Impossible de lire le fichier image.');
+        return;
+      }
+      if (rawDataUrl.length <= 800_000 && ALLOWED_CLIENT_PROOF_DATA_URL.test(rawDataUrl)) {
+        setProofImageData(rawDataUrl);
+        setProofFileName(file.name);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const maxWidth = 1080;
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          setProofUploadError('Compression image indisponible sur ce navigateur.');
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.78);
+        if (compressed.length > 850_000) {
+          setProofUploadError('La capture reste trop lourde après compression (max 600 Ko).');
+          return;
+        }
+        setProofImageData(compressed);
+        setProofFileName(file.name.replace(/\.[^.]+$/, '.jpg'));
+      };
+      img.onerror = () => setProofUploadError('Image invalide ou corrompue.');
+      img.src = rawDataUrl;
+    };
+    reader.onerror = () => setProofUploadError('Erreur lors de la lecture du fichier.');
+    reader.readAsDataURL(file);
+  };
+
+  // Soumission souscription Orange Money / Wave vers le serveur (PENDING_VALIDATION uniquement, zéro confirmation auto)
   const handleSubmitSubscription = async (e: React.FormEvent) => {
     e.preventDefault();
     setPaymentErrorMessage(null);
     if (!subscriberName.trim() || !subscriberPhone.trim() || !transactionRef.trim()) {
-      setPaymentErrorMessage('Veuillez remplir tous les champs du paiement.');
+      setPaymentErrorMessage('Veuillez remplir tous les champs obligatoires (Nom, Téléphone, Référence de transaction).');
       return;
     }
 
     if (
       isReservedOwnerInput(subscriberName) ||
       isReservedOwnerInput(subscriberPhone) ||
-      isReservedOwnerInput(transactionRef)
+      isReservedOwnerInput(transactionRef) ||
+      isReservedOwnerInput(proofNote)
     ) {
       setPaymentErrorMessage('Identité ou numéro portefeuille Propriétaire DRABO ARON / ARON73 protégé : non autorisé pour une souscription publique.');
       return;
@@ -3320,26 +3667,35 @@ export default function App() {
           phone: subscriberPhone,
           plan: selectedPlan.id,
           paymentMethod,
-          transactionRef
+          paymentReference,
+          transactionRef,
+          proofNote: proofNote.trim() || undefined,
+          proofFileName: proofImageData ? proofFileName : undefined,
+          proofImageData: proofImageData || undefined
         })
       }, 25000);
 
       const parsedSub = await safeParseApiJsonResponse(res, '/api/vip/subscribe');
       if (parsedSub.ok && (parsedSub.data.success || parsedSub.data.status === 'OK')) {
-        setPaymentSuccessMessage(`Votre paiement de ${selectedPlan.priceFCFA.toLocaleString()} FCFA a bien été enregistré. Validation par l'administrateur sous quelques minutes.`);
-        confetti({
-          particleCount: 70,
-          spread: 60,
-          origin: { y: 0.5 },
-          colors: ['#10B981', '#D4AF37', '#FFFFFF']
+        const sub = parsedSub.data.subscription || {};
+        const confirmedRef = String(sub.paymentReference || parsedSub.data.paymentReference || paymentReference);
+        setLastSubmittedSub({
+          id: String(sub.id || ''),
+          paymentReference: confirmedRef,
+          paymentMethod: String(sub.paymentMethod || paymentMethod),
+          priceFCFA: Number(sub.priceFCFA || selectedPlan.priceFCFA),
+          status: String(sub.status || 'PENDING_VALIDATION'),
+          hasProof: Boolean(sub.hasProofImage || proofNote.trim())
         });
-        setTimeout(() => {
-          setShowSubscriptionModal(false);
-          setPaymentSuccessMessage(null);
-          setTransactionRef('');
-        }, 4000);
+        setPaymentSuccessMessage(
+          `Demande enregistrée (Réf : ${confirmedRef}) avec le statut PENDING_VALIDATION. Aucune confirmation automatique : seul ADMIN ARON73 peut confirmer le paiement et activer votre Pass VIP.`
+        );
+        setTransactionRef('');
+        setProofNote('');
+        setProofFileName('');
+        setProofImageData(null);
       } else {
-        setPaymentErrorMessage(parsedSub.ok ? (parsedSub.data.message || 'Erreur lors de la validation.') : parsedSub.errorMessage);
+        setPaymentErrorMessage(parsedSub.ok ? (parsedSub.data.message || 'Erreur lors de l\'enregistrement.') : parsedSub.errorMessage);
       }
     } catch (err: any) {
       setPaymentErrorMessage(`Erreur de transmission serveur (${effectiveBaseUrl || 'local'}) : ${err.message}`);
@@ -3633,7 +3989,7 @@ export default function App() {
             </button>
           </div>
 
-          {/* Actions APK v4.0.0 (versionCode 10), GitHub OAuth & ZIP Réparé */}
+          {/* Actions APK V4.0.1 (versionCode 11), GitHub OAuth & ZIP Android */}
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
@@ -3651,13 +4007,16 @@ export default function App() {
                   : 'Connecter GitHub'}
               </span>
             </button>
-            <button
-              onClick={handleDownloadApk}
+            <a
+              href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51547193641/artifacts/17751928576"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Télécharger l'APK V4.0.1 (versionCode 11) compilé par GitHub Actions (connexion GitHub requise)"
               className="flex items-center gap-1.5 bg-[#1b1810] hover:bg-[#2a2414] text-[#f5d77f] px-3.5 py-2 rounded-xl text-xs font-bold border border-[#d4af37]/50 transition-all"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>APK v4.0.0 (v10)</span>
-            </button>
+              <span>APK V4.0.1 (v11)</span>
+            </a>
             <button
               onClick={handleDownloadZip}
               className="flex items-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 text-black px-4 py-2 rounded-xl text-xs font-bold shadow-lg shadow-[#d4af37]/20 transition-all border border-[#fff2be]/40"
@@ -4222,13 +4581,23 @@ export default function App() {
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider truncate">
                                 {selectedDateFilter === todayOuagaKey
-                                  ? 'Matchs du jour (GMT Ouagadougou)'
-                                  : 'Calendrier (GMT Ouagadougou)'}
+                                  ? 'Matchs du jour (Africa/Ouagadougou)'
+                                  : 'Calendrier (Africa/Ouagadougou)'}
                               </span>
-                              <span className="text-[9px] text-[#d4af37] font-semibold tabular-nums shrink-0">
-                                {dateFilteredHome.length} match{dateFilteredHome.length > 1 ? 's' : ''}
-                                {lastMatchesSyncGmt ? ` • ${lastMatchesSyncGmt}` : ''}
-                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[9px] text-[#d4af37] font-semibold tabular-nums">
+                                  {dateFilteredHome.length} match{dateFilteredHome.length > 1 ? 's' : ''}
+                                  {lastMatchesSyncGmt ? ` • ${lastMatchesSyncGmt}` : ''}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={cooldownSecondsLeft > 0 || isLoadingMatches}
+                                  onClick={() => fetchMatchesAndAnalyses(undefined, true)}
+                                  className="px-2 py-0.5 rounded-lg bg-[#1d190f] hover:bg-[#2a2314] border border-[#d4af37]/40 text-[#f5d77f] font-bold text-[9px] disabled:opacity-50"
+                                >
+                                  ↻ {isLoadingMatches ? '...' : 'Actualiser'}
+                                </button>
+                              </div>
                             </div>
                             <div className="flex gap-1.5 overflow-x-auto pb-1">
                               {homeAvailableDateKeys.map((dk) => {
@@ -4277,9 +4646,9 @@ export default function App() {
                                       : `0 match officiel le ${formatDateChipDisplay(selectedDateFilter, todayOuagaKey).bottom} (GMT Africa/Ouagadougou)`}
                                   </div>
                                   <div className="text-[10px] text-gray-400 leading-relaxed">
-                                    L'API officielle football-data.org v4 n'a aucune rencontre programmée à cette date sur les compétitions autorisées (aucun match fictif généré).
+                                    L'API officielle football-data.org v4 n'a aucune rencontre programmée à cette date sur ses 13 compétitions autorisées (aucun match fictif généré ; championnats nationaux africains non inclus dans ce flux).
                                     {nextAvailableMatchDay
-                                      ? ` Reprise dès ${nextAvailableMatchDay.chip.top} ${nextAvailableMatchDay.chip.bottom} (${nextAvailableMatchDay.count} matchs) • ${allHomeMatches.length} matchs au total sur 7 jours.`
+                                      ? ` Reprise dès ${nextAvailableMatchDay.chip.top} ${nextAvailableMatchDay.chip.bottom} (${nextAvailableMatchDay.count} matchs) • ${allHomeMatches.length} matchs au total sur 10 jours.`
                                       : ''}
                                   </div>
                                   <div className="flex items-center justify-center gap-2 flex-wrap">
@@ -4312,7 +4681,7 @@ export default function App() {
                                   </div>
                                 </div>
 
-                                {selectedDateFilter === todayOuagaKey && nextAvailableMatchDay && (() => {
+                                {selectedDateFilter !== 'ALL' && selectedDateFilter >= todayOuagaKey && nextAvailableMatchDay && nextAvailableMatchDay.dateKey !== selectedDateFilter && (() => {
                                   const nextDayMatches = allHomeMatches.filter(
                                     (m) => getMatchOuagaDateKey(m) === nextAvailableMatchDay.dateKey
                                   );
@@ -4704,6 +5073,27 @@ export default function App() {
                             </button>
                           </div>
 
+                          {/* Statut dédié Ligue 1 Burkina Faso (API-Football v3 — zéro donnée fictive) */}
+                          {burkinaStatus && (
+                            <div
+                              className={`rounded-xl px-2.5 py-1.5 border text-[10px] flex items-center justify-between gap-2 ${
+                                burkinaStatus.available
+                                  ? 'bg-[#102016] border-emerald-500/40 text-emerald-200'
+                                  : 'bg-[#1b160c] border-amber-500/40 text-amber-200'
+                              }`}
+                            >
+                              <span className="truncate">
+                                <strong className="text-[#f5d77f]">BF • Ligue 1 Burkina Faso :</strong>{' '}
+                                {burkinaStatus.available
+                                  ? burkinaStatus.count > 0
+                                    ? `${burkinaStatus.count} match(s) officiel(s) intégré(s) (AUJ/SAM/DIM/TOUTES)`
+                                    : 'Source active — 0 match programmé sur 10 jours'
+                                  : `Données indisponibles${burkinaStatus.errorCode ? ` (${burkinaStatus.errorCode})` : ''}`}
+                              </span>
+                              <span className="text-[9px] font-mono text-gray-300 shrink-0">API-Football v3</span>
+                            </div>
+                          )}
+
                           {activeMatchError && (() => {
                             const isTempRateLimit = /429|limitation|quota|9 req\/min|10 req\/min/i.test(activeMatchError);
                             return (
@@ -4805,8 +5195,10 @@ export default function App() {
                                 </div>
                               </div>
 
-                              {selectedDateFilter === todayOuagaKey &&
+                              {selectedDateFilter !== 'ALL' &&
+                                selectedDateFilter >= todayOuagaKey &&
                                 nextAvailableMatchDay &&
+                                nextAvailableMatchDay.dateKey !== selectedDateFilter &&
                                 matchStatusFilter !== 'FINISHED' &&
                                 matchStatusFilter !== 'LIVE' && (() => {
                                   const nextDayList = statusFiltered.filter(
@@ -6541,8 +6933,8 @@ export default function App() {
                           </h3>
                           <p className="text-[10px] text-gray-300 mb-2">
                             {isOwnerAdmin
-                              ? `Compte Propriétaire ADMIN • Portefeuille ${OWNER_WALLET_PHONE} • Accès VIP ILLIMITÉ gratuit`
-                              : 'Abonnements officiels Orange Money & Moov Money'}
+                              ? `Compte Propriétaire ADMIN • Portefeuille ${OFFICIAL_RECEIVING_PHONE_DISPLAY} • Accès VIP ILLIMITÉ gratuit`
+                              : 'Abonnements officiels Orange Money & Wave'}
                           </p>
 
                           <div className={`p-2 rounded-lg text-xs font-bold ${
@@ -6573,7 +6965,7 @@ export default function App() {
                                 👑 CONNEXION PROPRIÉTAIRE ADMIN (DRABO ARON / ARON73)
                               </div>
                               <div className="text-[10px] text-gray-300">
-                                ADMIN + VIP ILLIMITÉ À VIE • Sans code VIP ni paiement Orange/Moov Money
+                                ADMIN + VIP ILLIMITÉ À VIE • Sans code VIP ni paiement Orange Money / Wave
                               </div>
                               {isOwnerIdentifier(ownerIdentifierInput) && (
                                 <div className="mt-1.5 text-[9px] text-emerald-300 bg-emerald-950/40 px-2 py-1 rounded border border-emerald-500/30 font-semibold">
@@ -6621,42 +7013,88 @@ export default function App() {
                           </form>
                         )}
 
-                        {/* Les 3 Plans FCFA (masqués pour le Propriétaire ADMIN À VIE sans paiement) */}
+                        {/* Moyens de paiement officiels Orange Money & Wave + Les 3 Plans FCFA (masqués pour le Propriétaire ADMIN À VIE) */}
                         {!isOwnerAdmin && (
-                          <div className="space-y-2">
-                            <div className="text-xs font-bold text-white">Formules d'Abonnement VIP (Public) :</div>
-                            {VIP_PLANS.map(plan => (
-                              <div
-                                key={plan.id}
-                                onClick={() => {
-                                  setSelectedPlan(plan);
-                                  setShowSubscriptionModal(true);
-                                }}
-                                className={`p-3 rounded-xl border cursor-pointer transition-all flex items-center justify-between ${
-                                  plan.popular
-                                    ? 'bg-[#1e190e] border-[#d4af37] shadow-md'
-                                    : 'bg-[#17171e] border-[#292316] hover:border-[#d4af37]/40'
-                                }`}
-                              >
-                                <div>
-                                  <div className="text-xs font-black text-white flex items-center gap-2">
-                                    <span>{plan.title}</span>
-                                    <span className="text-[9px] px-1.5 py-0.2 rounded bg-[#d4af37]/20 text-[#f5d77f] font-bold">
-                                      {plan.badge}
-                                    </span>
-                                  </div>
-                                  <div className="text-[10px] text-gray-400">
-                                    Orange Money / Moov Money • Validation Admin
-                                  </div>
+                          <div className="space-y-2.5">
+                            <div className="bg-[#14141b] border border-[#d4af37]/50 rounded-xl p-3 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="text-[11px] font-black text-[#f3cf55] uppercase tracking-wide">
+                                  Moyens de Paiement Officiels
                                 </div>
-                                <div className="text-right">
-                                  <div className="text-xs font-black text-[#f3cf55] font-mono">
-                                    {plan.priceFCFA.toLocaleString()} FCFA
-                                  </div>
-                                  <div className="text-[9px] text-gray-400">Souscrire →</div>
-                                </div>
+                                <span className="text-[9px] text-gray-400">DRABO ARON</span>
                               </div>
-                            ))}
+                              <div className="text-[10px] text-gray-300">
+                                Numéro de réception : <strong className="text-white font-mono">{OFFICIAL_RECEIVING_PHONE_DISPLAY}</strong>
+                              </div>
+
+                              <div className="space-y-1.5">
+                                {([
+                                  { id: 'ORANGE_MONEY' as const, label: '1. ORANGE MONEY', badgeColor: 'text-[#ff8c1a]', borderColor: 'border-[#ff7900]/40', bgColor: 'bg-[#ff7900]/10' },
+                                  { id: 'WAVE' as const, label: '2. WAVE', badgeColor: 'text-[#38bdf8]', borderColor: 'border-[#0ea5e9]/40', bgColor: 'bg-[#0ea5e9]/10' }
+                                ]).map((m) => (
+                                  <div key={m.id} className={`p-2 rounded-lg border ${m.borderColor} ${m.bgColor} flex items-center justify-between gap-2`}>
+                                    <div className="min-w-0">
+                                      <div className={`text-[10px] font-black ${m.badgeColor}`}>{m.label}</div>
+                                      <div className="text-[10px] font-mono text-white">{OFFICIAL_RECEIVING_PHONE_DISPLAY}</div>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCopyReceivingPhone(`card_${m.id}`)}
+                                        className="px-2 py-1 rounded bg-[#0e0e13] border border-[#d4af37]/50 text-[#f5d77f] text-[9px] font-bold flex items-center gap-1"
+                                      >
+                                        {copiedWalletKey === `card_${m.id}` ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                        <span>{copiedWalletKey === `card_${m.id}` ? 'Copié' : 'COPIER LE NUMÉRO'}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => openSubscriptionModal(selectedPlan, m.id)}
+                                        className="px-2 py-1 rounded bg-[#d4af37] text-black text-[9px] font-black"
+                                      >
+                                        Choisir
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div className="text-[9.5px] text-amber-200/90 bg-[#221a0b] border border-[#d4af37]/30 rounded-lg px-2 py-1.5">
+                                Validation manuelle uniquement : aucune confirmation automatique. Seul ADMIN ARON73 confirme le paiement et active le VIP.
+                              </div>
+                            </div>
+
+                            <div className="space-y-2">
+                              <div className="text-xs font-bold text-white">Formules d'Abonnement VIP (Public) :</div>
+                              {VIP_PLANS.map(plan => (
+                                <div
+                                  key={plan.id}
+                                  onClick={() => openSubscriptionModal(plan)}
+                                  className={`p-3 rounded-xl border cursor-pointer transition-all flex items-center justify-between ${
+                                    plan.popular
+                                      ? 'bg-[#1e190e] border-[#d4af37] shadow-md'
+                                      : 'bg-[#17171e] border-[#292316] hover:border-[#d4af37]/40'
+                                  }`}
+                                >
+                                  <div>
+                                    <div className="text-xs font-black text-white flex items-center gap-2">
+                                      <span>{plan.title}</span>
+                                      <span className="text-[9px] px-1.5 py-0.2 rounded bg-[#d4af37]/20 text-[#f5d77f] font-bold">
+                                        {plan.badge}
+                                      </span>
+                                    </div>
+                                    <div className="text-[10px] text-gray-400">
+                                      Orange Money / Wave • Validation Admin ARON73
+                                    </div>
+                                  </div>
+                                  <div className="text-right">
+                                    <div className="text-xs font-black text-[#f3cf55] font-mono">
+                                      {plan.priceFCFA.toLocaleString()} FCFA
+                                    </div>
+                                    <div className="text-[9px] text-gray-400">Souscrire →</div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
                           </div>
                         )}
 
@@ -6765,12 +7203,34 @@ export default function App() {
                                             <span>{sub.name} ({sub.phone})</span>
                                             <span className="text-[#f5d77f]">{Number(sub.priceFCFA || 0).toLocaleString()} FCFA</span>
                                           </div>
-                                          <div className="text-gray-400">
-                                            {sub.paymentMethod} • Réf: <span className="font-mono text-gray-200">{sub.transactionRef}</span> •{' '}
-                                            <strong className={sub.status === 'APPROVED' ? 'text-[#10b981]' : sub.status === 'REJECTED' ? 'text-red-400' : 'text-amber-300'}>
-                                              {sub.status}
-                                            </strong>
+                                          <div className="text-gray-400 space-y-0.5">
+                                            <div>
+                                              <span className="text-white font-semibold">{formatPaymentMethodLabel(sub.paymentMethod)}</span> • Réf SMS : <span className="font-mono text-gray-200">{sub.transactionRef}</span> •{' '}
+                                              <strong className={sub.status === 'APPROVED' ? 'text-[#10b981]' : sub.status === 'REJECTED' ? 'text-red-400' : 'text-amber-300'}>
+                                                {sub.status}
+                                              </strong>
+                                            </div>
+                                            {sub.paymentReference && (
+                                              <div>
+                                                Réf paiement : <span className="font-mono text-[#f5d77f]">{sub.paymentReference}</span>
+                                              </div>
+                                            )}
+                                            {sub.proofNote && (
+                                              <div className="text-[9.5px] text-gray-300 bg-[#0d0d12] border border-[#2a2315] rounded px-1.5 py-1">
+                                                Preuve : {sub.proofNote}
+                                              </div>
+                                            )}
                                           </div>
+                                          {isSafeProofImageDataUrl(sub.proofImageData) && (
+                                            <button
+                                              type="button"
+                                              onClick={() => setAdminPreviewProofSub(sub)}
+                                              className="w-full py-1 px-2 bg-[#1c180e] text-[#f5d77f] border border-[#d4af37]/40 rounded font-bold flex items-center justify-center gap-1"
+                                            >
+                                              <Eye className="w-3 h-3" />
+                                              <span>Voir la preuve{sub.proofFileName ? ` (${sub.proofFileName})` : ''}</span>
+                                            </button>
+                                          )}
                                           {sub.issuedVipCode && (
                                             <div className="text-[9px] text-[#10b981] font-mono">
                                               Code VIP généré : <strong>{sub.issuedVipCode}</strong>
@@ -7801,10 +8261,10 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-base font-black text-white">
-                    Sources Android V4.0.1 (versionCode 11) &amp; APK précompilé v4.0.0 (v10)
+                    APK V4.0.1 (versionCode 11) &amp; Sources Android (64 fichiers)
                   </h3>
                   <p className="text-xs text-[#d4af37]">
-                    Workflow GitHub Actions v4.0.1 (Gradle 8.4 + JDK 17 + Android SDK 34)
+                    Workflow GitHub Actions V4.0.1 (Gradle 8.4 + JDK 17 + Android SDK 34)
                   </p>
                 </div>
               </div>
@@ -7812,13 +8272,13 @@ export default function App() {
               <div className="bg-[#0e1f15] border border-[#10b981]/50 p-4 rounded-xl text-xs text-emerald-100 space-y-2 mb-4 leading-relaxed">
                 <p className="font-bold text-[#34d399] flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-[#34d399]" />
-                  <span>APK DRABO73-VIP-PRONOS-v4.0.0.apk compilé, signé (v2) et vérifié</span>
+                  <span>APK V4.0.1 (versionCode 11) compilé sur GitHub Actions — DRABO73-VIP-PRONOS-v4.0.1-debug-apk</span>
                 </p>
                 <p>
-                  Sources mises à jour (<strong>64 fichiers</strong> dont <code className="text-white">MatchAnalysis.kt</code>) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.1.zip</code> : <code className="text-white">versionCode = 11</code>, <code className="text-white">versionName = 4.0.1</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>. L&apos;APK précompilé local reste en <strong>v4.0.0 (versionCode 10)</strong> jusqu&apos;à la compilation GitHub Actions de la v4.0.1.
+                  Sources complètes (<strong>64 fichiers</strong> dont <code className="text-white">MatchAnalysis.kt</code>) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.1.zip</code> : <code className="text-white">versionCode = 11</code>, <code className="text-white">versionName = 4.0.1</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
                 </p>
                 <p className="text-emerald-200/90">
-                  Signature APK v2 validée via <code className="text-white">apksigner</code> et manifeste/DEX contrôlés via <code className="text-white">aapt2</code> (9 écrans complets, thème noir &amp; or <code className="text-white">LA CONFIANCE RESTE</code>, <code className="text-white">Africa/Ouagadougou</code>, reconnaissance <code className="text-white">ARON73</code>).
+                  Run GitHub Actions vérifié : <code className="text-white">51547193641</code> (commit <code className="text-white">8742a6ffc6</code>, 5&nbsp;732&nbsp;899 octets, <code className="text-white">sha256:3a399f0b…1884</code>). Le téléchargement de l&apos;artefact nécessite d&apos;être connecté à GitHub (APK debug — pour un APK release signé, ajouter les secrets keystore dans <code className="text-white">DRABO73-ANDROID</code>).
                 </p>
               </div>
 
@@ -7827,9 +8287,9 @@ export default function App() {
                   <div className="w-6 h-6 rounded-full bg-[#10b981] text-black font-bold text-xs flex items-center justify-center mb-2">
                     1
                   </div>
-                  <h5 className="text-xs font-bold text-white mb-1">Installation directe (Android)</h5>
+                  <h5 className="text-xs font-bold text-white mb-1">APK V4.0.1 (GitHub Actions)</h5>
                   <p className="text-[11px] text-gray-400">
-                    Téléchargez <code className="text-[#f5d77f]">DRABO73-VIP-PRONOS-v4.0.0.apk</code> sur votre téléphone Android puis autorisez l&apos;installation depuis cette source.
+                    Téléchargez l&apos;artefact <code className="text-[#f5d77f]">DRABO73-VIP-PRONOS-v4.0.1-debug-apk</code> depuis GitHub Actions, décompressez le ZIP et installez l&apos;APK sur Android.
                   </p>
                 </div>
 
@@ -7837,7 +8297,7 @@ export default function App() {
                   <div className="w-6 h-6 rounded-full bg-[#d4af37] text-black font-bold text-xs flex items-center justify-center mb-2">
                     2
                   </div>
-                  <h5 className="text-xs font-bold text-white mb-1">GitHub Actions</h5>
+                  <h5 className="text-xs font-bold text-white mb-1">Recompilation automatique</h5>
                   <p className="text-[11px] text-gray-400">
                     Le workflow <code className="text-[#f5d77f]">.github/workflows/android-apk.yml</code> est inclus dans le ZIP Android pour recompiler à tout moment sur GitHub.
                   </p>
@@ -7866,15 +8326,17 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#252014] pt-4">
-                <div className="text-xs text-gray-400">DRABO73-VIP-PRONOS-v4.0.0.apk (versionCode 10) • 64 fichiers sources Android vérifiés</div>
+                <div className="text-xs text-gray-400">APK V4.0.1 (versionCode 11) • 64 fichiers sources Android vérifiés • Archive locale héritée v4.0.0 (v10) conservée</div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={handleDownloadApk}
+                  <a
+                    href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51547193641/artifacts/17751928576"
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger DRABO73-VIP-PRONOS-v4.0.0.apk (précompilé v10)</span>
-                  </button>
+                    <span>Télécharger APK V4.0.1 (v11 — GitHub Actions)</span>
+                  </a>
                   <button
                     onClick={handleDownloadZip}
                     className="bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
@@ -7888,6 +8350,13 @@ export default function App() {
                   >
                     <Download className="w-4 h-4" />
                     <span>DRABO73-SERVEUR-V4.0.1.zip</span>
+                  </button>
+                  <button
+                    onClick={handleDownloadApk}
+                    className="bg-[#141419] hover:bg-[#1e1e26] border border-[#3a3629] text-gray-300 font-semibold text-xs px-4 py-2.5 rounded-xl flex items-center gap-2"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Archive héritée v4.0.0 (v10)</span>
                   </button>
                 </div>
               </div>
@@ -7911,15 +8380,16 @@ export default function App() {
         )}
       </main>
 
-      {/* Modal de souscription Orange Money / Moov Money */}
+      {/* Modal de souscription Orange Money / Wave */}
       {showSubscriptionModal && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-[#14141a] border border-[#382f1b] rounded-2xl w-full max-w-md p-5 shadow-2xl text-xs space-y-3.5">
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-[#14141a] border border-[#382f1b] rounded-2xl w-full max-w-md p-5 shadow-2xl text-xs space-y-3.5 my-auto max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-black text-[#f3cf55] uppercase tracking-wide">
                 Abonnement VIP DRABO73 ({selectedPlan.priceFCFA.toLocaleString()} FCFA)
               </h3>
               <button
+                type="button"
                 onClick={() => setShowSubscriptionModal(false)}
                 className="text-gray-400 hover:text-white"
               >
@@ -7928,56 +8398,110 @@ export default function App() {
             </div>
 
             <p className="text-[11px] text-gray-300">
-              Formule choisie : <strong className="text-white">{selectedPlan.title}</strong> valide {selectedPlan.durationDays} jours.
+              Formule choisie : <strong className="text-white">{selectedPlan.title}</strong> valide {selectedPlan.durationDays} jours • <strong className="text-[#f5d77f] font-mono">{selectedPlan.priceFCFA.toLocaleString()} FCFA</strong>.
             </p>
 
             {paymentSuccessMessage ? (
-              <div className="p-3 bg-[#112d1b] border border-[#10b981] rounded-xl text-center space-y-2">
-                <CheckCircle2 className="w-6 h-6 text-[#10b981] mx-auto" />
-                <div className="font-bold text-white text-xs">Paiement Enregistré !</div>
-                <p className="text-[11px] text-[#34d399]">{paymentSuccessMessage}</p>
+              <div className="p-3.5 bg-[#1b160b] border border-[#d4af37]/60 rounded-xl text-center space-y-2.5">
+                <Clock className="w-6 h-6 text-[#f5d77f] mx-auto" />
+                <div className="font-black text-[#f3cf55] text-xs uppercase tracking-wide">
+                  Demande transmise — PENDING_VALIDATION
+                </div>
+                <p className="text-[11px] text-gray-200 leading-relaxed">{paymentSuccessMessage}</p>
+                {lastSubmittedSub && (
+                  <div className="bg-[#0e0e13] border border-[#2b2518] rounded-lg p-2.5 text-left text-[10px] space-y-1">
+                    <div>Moyen : <strong className="text-white">{formatPaymentMethodLabel(lastSubmittedSub.paymentMethod)}</strong></div>
+                    <div>Montant : <strong className="text-[#f5d77f] font-mono">{lastSubmittedSub.priceFCFA.toLocaleString()} FCFA</strong></div>
+                    <div>Référence : <strong className="text-white font-mono">{lastSubmittedSub.paymentReference}</strong></div>
+                    <div>Statut : <strong className="text-amber-300 font-mono">{lastSubmittedSub.status}</strong></div>
+                    <div>Preuve jointe : <strong className="text-white">{lastSubmittedSub.hasProof ? 'Oui' : 'Non'}</strong></div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSubscriptionModal(false);
+                    setPaymentSuccessMessage(null);
+                    setLastSubmittedSub(null);
+                  }}
+                  className="w-full py-2 rounded-lg bg-gradient-to-r from-[#d4af37] to-[#aa820a] text-black font-black text-[11px]"
+                >
+                  Fermer
+                </button>
               </div>
             ) : (
               <form onSubmit={handleSubmitSubscription} className="space-y-3 pt-1">
                 <div>
-                  <label className="text-gray-300 block mb-1">Moyen de paiement</label>
+                  <label className="text-gray-300 block mb-1 font-semibold">Moyen de paiement</label>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => setPaymentMethod('ORANGE_MONEY')}
+                      onClick={() => handleSelectPaymentMethod('ORANGE_MONEY')}
                       className={`py-2 rounded-lg font-bold text-[11px] border transition-all ${
                         paymentMethod === 'ORANGE_MONEY'
-                          ? 'bg-[#ff7900]/20 text-[#ff7900] border-[#ff7900]'
+                          ? 'bg-[#ff7900]/20 text-[#ff8c1a] border-[#ff7900]'
                           : 'bg-[#181820] text-gray-400 border-[#2b2719]'
                       }`}
                     >
-                      Orange Money 🟠
+                      1. Orange Money
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPaymentMethod('MOOV_MONEY')}
+                      onClick={() => handleSelectPaymentMethod('WAVE')}
                       className={`py-2 rounded-lg font-bold text-[11px] border transition-all ${
-                        paymentMethod === 'MOOV_MONEY'
-                          ? 'bg-[#0055a5]/20 text-[#4ca2ff] border-[#0055a5]'
+                        paymentMethod === 'WAVE'
+                          ? 'bg-[#0ea5e9]/20 text-[#38bdf8] border-[#0ea5e9]'
                           : 'bg-[#181820] text-gray-400 border-[#2b2719]'
                       }`}
                     >
-                      Moov Money 🔵
+                      2. Wave
                     </button>
                   </div>
                 </div>
 
-                <div className="p-2.5 bg-[#0e0e13] border border-[#2b2518] rounded-xl text-[10px] text-gray-300 space-y-1">
-                  <div>
-                    Numéro portefeuille officiel ({paymentMethod === 'MOOV_MONEY' ? 'Moov Money' : 'Orange Money'}) :{' '}
-                    <strong className="text-white">+226 67 19 47 68 ({OWNER_WALLET_PHONE})</strong>
+                <div className="p-2.5 bg-[#0e0e13] border border-[#d4af37]/40 rounded-xl text-[10px] text-gray-300 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-gray-400">
+                        Numéro de réception ({formatPaymentMethodLabel(paymentMethod)})
+                      </div>
+                      <div className="text-xs font-black font-mono text-white">
+                        {OFFICIAL_RECEIVING_PHONE_DISPLAY}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyReceivingPhone('modal')}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#1c180e] border border-[#d4af37]/60 text-[#f5d77f] font-bold text-[10px] flex items-center gap-1 shrink-0"
+                    >
+                      {copiedWalletKey === 'modal' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedWalletKey === 'modal' ? 'Copié !' : 'COPIER LE NUMÉRO'}</span>
+                    </button>
                   </div>
-                  <div>Bénéficiaire : <strong className="text-[#f5d77f]">DRABO ARON / DRABO73 VIP</strong> (transfert manuel uniquement)</div>
-                  <div>Montant exact à envoyer : <strong className="text-[#f5d77f] font-mono">{selectedPlan.priceFCFA.toLocaleString()} FCFA</strong></div>
+
+                  <div className="border-t border-[#262115] pt-1.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-gray-400">Référence de paiement (à conserver)</div>
+                      <div className="text-[11px] font-black font-mono text-[#f5d77f]">{paymentReference}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopyPaymentRef}
+                      className="px-2 py-1 rounded bg-[#181820] border border-[#382f1b] text-gray-200 font-bold text-[9px] flex items-center gap-1 shrink-0"
+                    >
+                      {copiedPaymentRef ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedPaymentRef ? 'Copiée' : 'Copier'}</span>
+                    </button>
+                  </div>
+
+                  <div className="border-t border-[#262115] pt-1.5 flex items-center justify-between text-[10px]">
+                    <span>Bénéficiaire : <strong className="text-white">DRABO ARON</strong></span>
+                    <span>Montant : <strong className="text-[#f5d77f] font-mono">{selectedPlan.priceFCFA.toLocaleString()} FCFA</strong></span>
+                  </div>
                 </div>
 
                 <div>
-                  <label className="text-gray-300 block mb-1">Votre Nom &amp; Prénom</label>
+                  <label className="text-gray-300 block mb-1">Votre Nom &amp; Prénom *</label>
                   <input
                     type="text"
                     required
@@ -7989,7 +8513,7 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="text-gray-300 block mb-1">Votre Numéro de Téléphone</label>
+                  <label className="text-gray-300 block mb-1">Votre Numéro de Téléphone *</label>
                   <input
                     type="text"
                     required
@@ -8001,19 +8525,65 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="text-gray-300 block mb-1">ID de Transaction / Référence SMS</label>
+                  <label className="text-gray-300 block mb-1">ID de Transaction / Référence SMS *</label>
                   <input
                     type="text"
                     required
-                    placeholder="ex: OM-BF-9823412"
+                    placeholder={paymentMethod === 'WAVE' ? 'ex: WV-BF-884210' : 'ex: OM-BF-9823412'}
                     value={transactionRef}
                     onChange={e => setTransactionRef(e.target.value)}
                     className="w-full bg-[#0b0b0e] border border-[#2b2719] rounded-lg px-3 py-1.5 text-white focus:outline-none focus:border-[#d4af37] font-mono"
                   />
                 </div>
 
-                <p className="text-[10px] text-gray-500">
-                  Validation manuelle par l'administrateur sous 15 minutes dès vérification du dépôt.
+                <div className="space-y-2 p-2.5 bg-[#101016] border border-[#2b2719] rounded-xl">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#f5d77f]">
+                    <FileImage className="w-3.5 h-3.5" />
+                    <span>Transmettre ma preuve de paiement</span>
+                  </div>
+
+                  <label className="flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-dashed border-[#d4af37]/50 bg-[#0b0b0e] text-[#f5d77f] cursor-pointer hover:bg-[#1a160c] text-[10px] font-bold">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{proofFileName ? `Capture : ${proofFileName}` : 'Joindre une capture (PNG / JPEG / WEBP)'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleProofFileChange}
+                      className="hidden"
+                    />
+                  </label>
+
+                  {proofImageData && (
+                    <div className="relative rounded-lg overflow-hidden border border-[#2b2719] bg-black">
+                      <img src={proofImageData} alt="Aperçu preuve paiement" className="max-h-32 w-full object-contain" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProofImageData(null);
+                          setProofFileName('');
+                        }}
+                        className="absolute top-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-red-300 text-[9px] border border-red-500/40"
+                      >
+                        Retirer
+                      </button>
+                    </div>
+                  )}
+
+                  {proofUploadError && (
+                    <div className="text-[10px] text-red-300">{proofUploadError}</div>
+                  )}
+
+                  <textarea
+                    rows={2}
+                    placeholder="Message / détail de la preuve (facultatif : nom d'envoi, heure exacte...)"
+                    value={proofNote}
+                    onChange={e => setProofNote(e.target.value)}
+                    className="w-full bg-[#0b0b0e] border border-[#2b2719] rounded-lg px-2.5 py-1.5 text-[11px] text-white placeholder-gray-500 focus:outline-none focus:border-[#d4af37]"
+                  />
+                </div>
+
+                <p className="text-[10px] text-amber-200/90 bg-[#211a0c] border border-[#d4af37]/30 rounded-lg px-2.5 py-1.5">
+                  Votre demande sera créée avec le statut <strong className="font-mono">PENDING_VALIDATION</strong>. Aucune confirmation automatique : seul <strong>ADMIN ARON73</strong> peut valider le paiement et activer votre Pass VIP.
                 </p>
 
                 {paymentErrorMessage && (
@@ -8033,13 +8603,58 @@ export default function App() {
                   <button
                     type="submit"
                     disabled={submittingPayment}
-                    className="px-4 py-1.5 rounded-lg bg-gradient-to-r from-[#d4af37] to-[#aa820a] text-black font-bold hover:brightness-110"
+                    className="px-4 py-1.5 rounded-lg bg-gradient-to-r from-[#d4af37] to-[#aa820a] text-black font-bold hover:brightness-110 disabled:opacity-60"
                   >
-                    {submittingPayment ? 'Envoi...' : 'Confirmer mon paiement'}
+                    {submittingPayment ? 'Envoi...' : 'Envoyer pour validation Admin'}
                   </button>
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal Aperçu Preuve de Paiement (ADMIN ARON73 uniquement) */}
+      {isOwnerAdmin && adminPreviewProofSub && isSafeProofImageDataUrl(adminPreviewProofSub.proofImageData) && (
+        <div className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-[#14141a] border border-[#d4af37]/60 rounded-2xl w-full max-w-md p-4 shadow-2xl space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-black text-[#f3cf55] uppercase tracking-wide">
+                Preuve de paiement — {formatPaymentMethodLabel(adminPreviewProofSub.paymentMethod)}
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminPreviewProofSub(null)}
+                className="text-gray-400 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="text-[10px] text-gray-300 space-y-0.5">
+              <div>Client : <strong className="text-white">{adminPreviewProofSub.name}</strong> ({adminPreviewProofSub.phone})</div>
+              <div>Montant : <strong className="text-[#f5d77f] font-mono">{Number(adminPreviewProofSub.priceFCFA || 0).toLocaleString()} FCFA</strong></div>
+              <div>Réf SMS : <strong className="text-white font-mono">{adminPreviewProofSub.transactionRef}</strong></div>
+              {adminPreviewProofSub.paymentReference && (
+                <div>Réf paiement : <strong className="text-[#f5d77f] font-mono">{adminPreviewProofSub.paymentReference}</strong></div>
+              )}
+              {adminPreviewProofSub.proofNote && (
+                <div>Note : <span className="text-gray-200">{adminPreviewProofSub.proofNote}</span></div>
+              )}
+            </div>
+            <div className="bg-black rounded-xl border border-[#2b2719] p-2 flex items-center justify-center">
+              <img
+                src={adminPreviewProofSub.proofImageData}
+                alt={`Preuve paiement ${adminPreviewProofSub.paymentReference || adminPreviewProofSub.id}`}
+                className="max-h-[60vh] w-full object-contain rounded"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setAdminPreviewProofSub(null)}
+              className="w-full py-2 rounded-lg bg-[#202029] text-gray-200 font-bold"
+            >
+              Fermer
+            </button>
           </div>
         </div>
       )}

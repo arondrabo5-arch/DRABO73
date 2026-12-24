@@ -9,6 +9,7 @@ import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
 import * as footballService from './services/footballService.ts';
 import * as fifaEsportsService from './services/fifaEsportsService.ts';
+import * as burkinaFasoService from './services/burkinaFasoService.ts';
 import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
@@ -489,6 +490,7 @@ app.use((req, res, next) => {
   if (
     req.path.startsWith('/api/owner') ||
     req.path.startsWith('/api/vip') ||
+    req.path.startsWith('/api/fifa') ||
     req.path.startsWith('/api/auth') ||
     req.path.startsWith('/api/github')
   ) {
@@ -497,7 +499,7 @@ app.use((req, res, next) => {
   return publicCorsMiddleware(req, res, next);
 });
 
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 app.use(cookieParser());
 
 // Garantir JSON + Cache-Control: no-store sur TOUTES les routes /api/* (anti-cache proxy & anti-HTML)
@@ -507,14 +509,21 @@ app.use('/api', (_req, res, next) => {
   next();
 });
 
+type SupportedPaymentMethod = 'ORANGE_MONEY' | 'WAVE' | 'MOOV_MONEY';
+
 interface SubscriptionRequest {
   id: string;
   name: string;
   phone: string;
   plan: '7_DAYS' | '30_DAYS' | '90_DAYS';
   priceFCFA: number;
-  paymentMethod: 'ORANGE_MONEY' | 'MOOV_MONEY';
+  paymentMethod: SupportedPaymentMethod;
+  paymentReference?: string;
   transactionRef: string;
+  proofNote?: string;
+  proofFileName?: string;
+  proofImageData?: string;
+  proofSubmittedAt?: string;
   status: 'PENDING_VALIDATION' | 'APPROVED' | 'REJECTED';
   createdAt: string;
   reviewedAt?: string;
@@ -530,7 +539,7 @@ interface VipUserRecord {
   durationDays: number;
   code: string;
   status: 'ACTIVE' | 'SUSPENDED';
-  source: 'ADMIN_MANUAL' | 'ORANGE_MONEY' | 'MOOV_MONEY';
+  source: 'ADMIN_MANUAL' | SupportedPaymentMethod;
   subscriptionId?: string;
   note?: string;
   createdAt: string;
@@ -767,9 +776,11 @@ app.get('/api/health', (_req, res) => {
       '/api/vip/owner-status',
       '/api/vip/owner-verify',
       '/api/vip/coupons',
+      '/api/vip/payment-methods',
       '/api/vip/subscribe',
       '/api/vip/activate-code',
       '/api/vip/subscriptions',
+      '/api/vip/subscriptions/:id/proof',
       '/api/vip/admin/approve',
       '/api/vip/admin/subscriptions/:id',
       '/api/vip/admin/users',
@@ -784,7 +795,11 @@ app.get('/api/health', (_req, res) => {
       '/api/fifa/players',
       '/api/fifa/competitions',
       '/api/fifa/history',
-      '/api/fifa/overview'
+      '/api/fifa/overview',
+      '/api/burkina/status',
+      '/api/burkina/diagnostic',
+      '/api/burkina/matches',
+      '/api/burkina/analyses'
     ]
   });
 });
@@ -1707,6 +1722,95 @@ app.get('/api/corners/diagnostic', async (req, res) => {
 });
 
 // ============================================================================
+// CHAMPIONNAT DU BURKINA FASO — LIGUE 1 (API-Football v3, zéro donnée fictive)
+// ============================================================================
+app.get('/api/burkina/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({
+    success: true,
+    ...burkinaFasoService.getBurkinaStatusSummary(),
+  });
+});
+
+app.get('/api/burkina/diagnostic', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const refresh = req.query.refresh !== '0' && req.query.refresh !== 'false';
+    const result = await burkinaFasoService.diagnoseBurkinaProvider(refresh);
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      connected: false,
+      statusLabel: 'DONNÉES INDISPONIBLES',
+      errorCode: 'BURKINA_DIAGNOSTIC_ERROR',
+      message: err?.message || 'Erreur lors du diagnostic Ligue 1 Burkina Faso.',
+    });
+  }
+});
+
+app.get('/api/burkina/matches', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const result = await burkinaFasoService.getBurkinaMatches({
+      date: typeof req.query.date === 'string' ? req.query.date : undefined,
+      dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
+      dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
+      days: typeof req.query.days === 'string' ? req.query.days : undefined,
+      refresh: typeof req.query.refresh === 'string' ? req.query.refresh : undefined,
+    });
+    if ((result as any).httpStatus === 400) {
+      return res.status(400).json(result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'UNAVAILABLE',
+      success: false,
+      available: false,
+      statusLabel: 'DONNÉES INDISPONIBLES',
+      errorCode: 'BURKINA_FETCH_ERROR',
+      matches: [],
+      message: err?.message || 'Erreur lors de la récupération des matchs de Ligue 1 (Burkina Faso).',
+    });
+  }
+});
+
+app.get('/api/burkina/analyses', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const result = await burkinaFasoService.getBurkinaMatches({
+      days: typeof req.query.days === 'string' ? req.query.days : '10',
+      refresh: typeof req.query.refresh === 'string' ? req.query.refresh : undefined,
+    });
+    const matches = Array.isArray(result.matches) ? result.matches : [];
+    return res.json({
+      status: result.status,
+      success: result.success,
+      available: result.available,
+      statusLabel: result.statusLabel,
+      errorCode: result.errorCode ?? null,
+      provider: result.provider,
+      competition: result.competition,
+      timezone: 'Africa/Ouagadougou',
+      total: matches.length,
+      analyses: matches.map((m: any) => m.analysis).filter(Boolean),
+      message: result.message,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'UNAVAILABLE',
+      success: false,
+      available: false,
+      statusLabel: 'DONNÉES INDISPONIBLES',
+      analyses: [],
+      message: err?.message || 'Erreur lors du calcul des analyses Ligue 1 (Burkina Faso).',
+    });
+  }
+});
+
+// ============================================================================
 // RUBRIQUE INDÉPENDANTE : FIFA / EA SPORTS FC ESPORTS (zéro impact football réel)
 // ============================================================================
 function resolveFifaAccess(req: express.Request) {
@@ -2275,11 +2379,128 @@ app.get('/api/vip/status', (req, res) => {
   });
 });
 
+const OFFICIAL_RECEIVING_PHONE_DISPLAY = '+226 67 19 47 68';
+const OFFICIAL_PAYMENT_BENEFICIARY = 'DRABO ARON / DRABO73 VIP';
+const MAX_PROOF_IMAGE_DATA_LENGTH = 850_000;
+const ALLOWED_PROOF_DATA_URL_REGEX = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+const SAFE_PAYMENT_REF_REGEX = /^D73-[A-Z0-9-]{6,32}$/;
+
+function normalizePhoneDigits(raw: unknown): string {
+  return String(raw || '').replace(/[^0-9]/g, '');
+}
+
+function generatePaymentReference(method: SupportedPaymentMethod): string {
+  const prefix = method === 'WAVE' ? 'WV' : method === 'MOOV_MONEY' ? 'MV' : 'OM';
+  const dateCompact = getOuagaDateKeyNow().replace(/-/g, '');
+  const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `D73-${prefix}-${dateCompact}-${rand}`;
+}
+
+function sanitizeProofFileName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const base = path.basename(raw.trim()).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  return base || undefined;
+}
+
+function sanitizeProofNote(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().slice(0, 500);
+  return cleaned || undefined;
+}
+
+function validateProofImageData(raw: unknown): { ok: true; value?: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Format de capture invalide.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  if (trimmed.length > MAX_PROOF_IMAGE_DATA_LENGTH) {
+    return { ok: false, error: 'La capture d\'écran est trop volumineuse (max 600 Ko).' };
+  }
+  if (!ALLOWED_PROOF_DATA_URL_REGEX.test(trimmed)) {
+    return { ok: false, error: 'Format d\'image non supporté. Utilisez PNG, JPEG ou WEBP uniquement.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function sanitizePublicSubscription(sub: SubscriptionRequest) {
+  return {
+    id: sub.id,
+    name: sub.name,
+    phone: sub.phone,
+    plan: sub.plan,
+    priceFCFA: sub.priceFCFA,
+    paymentMethod: sub.paymentMethod,
+    paymentReference: sub.paymentReference,
+    transactionRef: sub.transactionRef,
+    proofNote: sub.proofNote,
+    proofFileName: sub.proofFileName,
+    proofSubmittedAt: sub.proofSubmittedAt,
+    hasProofImage: Boolean(sub.proofImageData),
+    status: sub.status,
+    createdAt: sub.createdAt,
+  };
+}
+
 /**
- * Souscription VIP avec Orange Money ou Moov Money (public uniquement — identité Propriétaire strictement interdite)
+ * Catalogue public des moyens de paiement VIP officiels (aucune confirmation automatique)
+ */
+app.get('/api/vip/payment-methods', (_req, res) => {
+  return res.json({
+    status: 'OK',
+    success: true,
+    receivingPhone: OFFICIAL_RECEIVING_PHONE_DISPLAY,
+    receivingPhoneDigits: OWNER_WALLET_PHONE,
+    beneficiary: OFFICIAL_PAYMENT_BENEFICIARY,
+    autoConfirm: false,
+    validationPolicy: 'MANUAL_ADMIN_ONLY',
+    validatedBy: `${OWNER_NAME} / ${OWNER_ALIAS}`,
+    methods: [
+      {
+        id: 'ORANGE_MONEY',
+        label: 'Orange Money',
+        phone: OFFICIAL_RECEIVING_PHONE_DISPLAY,
+        phoneDigits: OWNER_WALLET_PHONE,
+        beneficiary: OFFICIAL_PAYMENT_BENEFICIARY,
+        active: true,
+      },
+      {
+        id: 'WAVE',
+        label: 'Wave',
+        phone: OFFICIAL_RECEIVING_PHONE_DISPLAY,
+        phoneDigits: OWNER_WALLET_PHONE,
+        beneficiary: OFFICIAL_PAYMENT_BENEFICIARY,
+        active: true,
+      },
+    ],
+    plans: [
+      { id: '7_DAYS', label: 'Pass 7 Jours', durationDays: 7, priceFCFA: 5000 },
+      { id: '30_DAYS', label: 'Pass 30 Jours', durationDays: 30, priceFCFA: 15000 },
+      { id: '90_DAYS', label: 'Pass 90 Jours', durationDays: 90, priceFCFA: 35000 },
+    ],
+  });
+});
+
+/**
+ * Souscription VIP avec Orange Money ou Wave (Moov Money conservé en compatibilité ascendante)
+ * Identité Propriétaire strictement interdite. Statut forcé à PENDING_VALIDATION (zéro confirmation auto).
  */
 app.post('/api/vip/subscribe', (req, res) => {
-  const { name, phone, email, plan, paymentMethod, transactionRef } = req.body || {};
+  const {
+    name,
+    phone,
+    email,
+    plan,
+    paymentMethod,
+    paymentReference,
+    transactionRef,
+    proofNote,
+    proofFileName,
+    proofImageData,
+  } = req.body || {};
 
   if (!name || !phone || !plan || !paymentMethod || !transactionRef) {
     return res.status(400).json({
@@ -2289,12 +2510,20 @@ app.post('/api/vip/subscribe', (req, res) => {
     });
   }
 
+  const safeProofNote = sanitizeProofNote(proofNote);
+  const safeProofFileName = sanitizeProofFileName(proofFileName);
+  const safePaymentRefInput = typeof paymentReference === 'string'
+    ? paymentReference.trim().toUpperCase()
+    : '';
+
   // Protection stricte : interdire aux utilisateurs publics de créer un compte ou paiement sous l'identité du propriétaire
   if (
     containsReservedOwnerIdentity(name) ||
     containsReservedOwnerIdentity(phone) ||
     containsReservedOwnerIdentity(email) ||
-    containsReservedOwnerIdentity(transactionRef)
+    containsReservedOwnerIdentity(transactionRef) ||
+    containsReservedOwnerIdentity(safePaymentRefInput) ||
+    containsReservedOwnerIdentity(safeProofNote)
   ) {
     return res.status(403).json({
       status: 'ERROR',
@@ -2306,12 +2535,25 @@ app.post('/api/vip/subscribe', (req, res) => {
     });
   }
 
-  const normalizedMethod = String(paymentMethod).trim().toUpperCase();
-  if (normalizedMethod !== 'ORANGE_MONEY' && normalizedMethod !== 'MOOV_MONEY') {
+  const proofCheck = validateProofImageData(proofImageData);
+  if (!proofCheck.ok) {
     return res.status(400).json({
       status: 'ERROR',
       success: false,
-      message: 'Moyen de paiement non supporté. Utilisez uniquement ORANGE_MONEY ou MOOV_MONEY.'
+      message: proofCheck.error,
+    });
+  }
+
+  const normalizedMethod = String(paymentMethod).trim().toUpperCase();
+  if (
+    normalizedMethod !== 'ORANGE_MONEY' &&
+    normalizedMethod !== 'WAVE' &&
+    normalizedMethod !== 'MOOV_MONEY'
+  ) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Moyen de paiement non supporté. Utilisez ORANGE_MONEY ou WAVE (+226 67 19 47 68).'
     });
   }
 
@@ -2333,29 +2575,142 @@ app.post('/api/vip/subscribe', (req, res) => {
     });
   }
 
+  const methodTyped = normalizedMethod as SupportedPaymentMethod;
+  const canonicalPaymentRef =
+    safePaymentRefInput &&
+    SAFE_PAYMENT_REF_REGEX.test(safePaymentRefInput) &&
+    !subscriptions.some((s) => s.paymentReference === safePaymentRefInput)
+      ? safePaymentRefInput
+      : generatePaymentReference(methodTyped);
+
+  const nowIso = new Date().toISOString();
+  const hasProof = Boolean(proofCheck.value || safeProofNote);
+
   const newSub: SubscriptionRequest = {
-    id: `sub_${Date.now()}`,
-    name: String(name).trim(),
-    phone: String(phone).trim(),
+    id: `sub_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    name: String(name).trim().slice(0, 120),
+    phone: String(phone).trim().slice(0, 40),
     plan: matchedPlan.canonicalPlan,
     priceFCFA: matchedPlan.priceFCFA,
-    paymentMethod: normalizedMethod as 'ORANGE_MONEY' | 'MOOV_MONEY',
-    transactionRef: String(transactionRef).trim(),
+    paymentMethod: methodTyped,
+    paymentReference: canonicalPaymentRef,
+    transactionRef: String(transactionRef).trim().slice(0, 100),
+    proofNote: safeProofNote,
+    proofFileName: proofCheck.value ? safeProofFileName : undefined,
+    proofImageData: proofCheck.value,
+    proofSubmittedAt: hasProof ? nowIso : undefined,
     status: 'PENDING_VALIDATION',
-    createdAt: new Date().toISOString()
+    createdAt: nowIso
   };
 
   subscriptions.unshift(newSub);
   saveVipStore();
 
-  res.json({
+  const methodLabel =
+    methodTyped === 'WAVE'
+      ? 'Wave'
+      : methodTyped === 'MOOV_MONEY'
+      ? 'Moov Money'
+      : 'Orange Money';
+
+  return res.json({
     status: 'OK',
     success: true,
     role: 'USER',
     isOwner: false,
     vipLifetime: false,
-    subscription: newSub,
-    message: 'Votre demande d\'abonnement VIP a été soumise avec succès ! Validation administrateur sous quelques minutes.'
+    autoConfirm: false,
+    receivingPhone: OFFICIAL_RECEIVING_PHONE_DISPLAY,
+    beneficiary: OFFICIAL_PAYMENT_BENEFICIARY,
+    paymentReference: canonicalPaymentRef,
+    subscription: sanitizePublicSubscription(newSub),
+    message: `Demande ${methodLabel} enregistrée (Réf : ${canonicalPaymentRef}) avec le statut PENDING_VALIDATION. Seul ADMIN ARON73 peut confirmer le paiement et activer le VIP.`
+  });
+});
+
+/**
+ * Transmission / complément de preuve par le client sur une demande PENDING_VALIDATION uniquement.
+ * Vérifie la correspondance stricte id + paymentReference + téléphone. Ne modifie jamais le statut.
+ */
+app.post('/api/vip/subscriptions/:id/proof', (req, res) => {
+  const sub = subscriptions.find((s) => s.id === req.params.id);
+  if (!sub) {
+    return res.status(404).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Demande de paiement introuvable.'
+    });
+  }
+  if (sub.status !== 'PENDING_VALIDATION') {
+    return res.status(409).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Cette demande a déjà été traitée par l\'administrateur.'
+    });
+  }
+
+  const { paymentReference, phone, proofNote, proofFileName, proofImageData } = req.body || {};
+  const suppliedRef = String(paymentReference || '').trim().toUpperCase();
+  const suppliedPhone = normalizePhoneDigits(phone);
+  const expectedPhone = normalizePhoneDigits(sub.phone);
+
+  if (
+    !sub.paymentReference ||
+    !suppliedRef ||
+    suppliedRef !== sub.paymentReference.toUpperCase() ||
+    !suppliedPhone ||
+    suppliedPhone !== expectedPhone
+  ) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Référence de paiement ou numéro de téléphone non concordant.'
+    });
+  }
+
+  const safeProofNote = sanitizeProofNote(proofNote);
+  const safeProofFileName = sanitizeProofFileName(proofFileName);
+  if (containsReservedOwnerIdentity(safeProofNote)) {
+    return res.status(403).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Action refusée : identité Propriétaire protégée.'
+    });
+  }
+
+  const proofCheck = validateProofImageData(proofImageData);
+  if (!proofCheck.ok) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: proofCheck.error,
+    });
+  }
+
+  if (!proofCheck.value && !safeProofNote) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      message: 'Veuillez joindre une capture d\'écran (PNG/JPEG/WEBP) ou une note de preuve.'
+    });
+  }
+
+  if (safeProofNote) sub.proofNote = safeProofNote;
+  if (proofCheck.value) {
+    sub.proofImageData = proofCheck.value;
+    sub.proofFileName = safeProofFileName;
+  }
+  sub.proofSubmittedAt = new Date().toISOString();
+  // Toujours maintenir PENDING_VALIDATION — zéro confirmation automatique
+  sub.status = 'PENDING_VALIDATION';
+  saveVipStore();
+
+  return res.json({
+    status: 'OK',
+    success: true,
+    autoConfirm: false,
+    subscription: sanitizePublicSubscription(sub),
+    message: 'Preuve transmise à ADMIN ARON73. Statut maintenu à PENDING_VALIDATION en attente de vérification manuelle.'
   });
 });
 
@@ -2381,10 +2736,14 @@ app.get('/api/vip/subscriptions', requireOwner, (req, res) => {
     REJETÉS: 'REJECTED',
   };
   const targetStatus = rawStatus ? (statusMap[rawStatus] || rawStatus) : 'ALL';
-  const filteredSubscriptions =
+  const filteredSubscriptions = (
     targetStatus === 'ALL'
       ? subscriptions
-      : subscriptions.filter((s) => s.status === targetStatus);
+      : subscriptions.filter((s) => s.status === targetStatus)
+  ).map((s) => ({
+    ...s,
+    hasProofImage: Boolean(s.proofImageData),
+  }));
 
   const counts = {
     all: subscriptions.length,
