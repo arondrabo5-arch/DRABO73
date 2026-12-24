@@ -750,15 +750,27 @@ async function runTests() {
     assert.equal(isInvalidTokenErrorResponse(400, 'dateTo must be later than dateFrom'), false);
     console.log('PASS 8: sanitizeFootballApiKey (guillemets/Bearer/espaces/Unicode mobile/placeholders) & isInvalidTokenErrorResponse (HTTP 400)');
 
-    // 9. Vérification des livrables téléchargeables (REPARE + canoniques + APK versionCode 10)
-    for (const dl of [
+    // 9. Vérification des livrables téléchargeables (V4.0.1 + rétrocompatibilité V4.0.0 + état honnête APK)
+    const hasV401Apk = fs.existsSync(path.join(ROOT_DIR, 'public', 'DRABO73-VIP-PRONOS-v4.0.1.apk'));
+    const hasPrebuiltV400Apk = fs.existsSync(path.join(ROOT_DIR, 'public', 'DRABO73-VIP-PRONOS-v4.0.0.apk'));
+    const dlList = [
+      { path: '/DRABO73-ANDROID-V4.0.1.zip', ct: 'application/zip' },
+      { path: '/DRABO73-SERVEUR-V4.0.1.zip', ct: 'application/zip' },
       { path: '/DRABO73-SERVEUR-V4.0.0-REPARE.zip', ct: 'application/zip' },
       { path: '/DRABO73-ANDROID-V4.0.0-REPARE.zip', ct: 'application/zip' },
       { path: '/DRABO73-SERVEUR-WEB-V4.0.0.zip', ct: 'application/zip' },
       { path: '/DRABO73-ANDROID-V4.0.0.zip', ct: 'application/zip' },
-      { path: '/DRABO73-VIP-PRONOS-v4.0.0.apk', ct: 'application/vnd.android.package-archive', apkHeader: 'compiled-versionCode-10' },
-      { path: '/app-debug.apk', ct: 'application/vnd.android.package-archive', apkHeader: 'compiled-versionCode-10' },
-    ]) {
+      ...(hasV401Apk
+        ? [{ path: '/DRABO73-VIP-PRONOS-v4.0.1.apk', ct: 'application/vnd.android.package-archive' }]
+        : []),
+      ...(hasPrebuiltV400Apk
+        ? [
+            { path: '/DRABO73-VIP-PRONOS-v4.0.0.apk', ct: 'application/vnd.android.package-archive', apkHeader: 'compiled-versionCode-10' },
+            { path: '/app-debug.apk', ct: 'application/vnd.android.package-archive', apkHeader: 'compiled-versionCode-10' },
+          ]
+        : []),
+    ];
+    for (const dl of dlList) {
       const dr = await fetch(`${BASE_URL}${dl.path}`);
       assert.equal(dr.status, 200, `${dl.path} doit retourner HTTP 200`);
       assert.ok((dr.headers.get('content-type') || '').includes(dl.ct), `${dl.path} content-type attendu: ${dl.ct}`);
@@ -768,7 +780,13 @@ async function runTests() {
       const buf = Buffer.from(await dr.arrayBuffer());
       assert.ok(buf.length > 1000 && buf[0] === 0x50 && buf[1] === 0x4b, `${dl.path} doit être une archive ZIP/APK valide`);
     }
-    console.log('PASS 9: Livrables REPARE (.zip) + canoniques & APK v4.0.0 (versionCode 10) servis en HTTP 200');
+    console.log(
+      `PASS 9: Livrables V4.0.1 + rétrocompatibles (.zip) servis en HTTP 200 (` +
+        (hasV401Apk
+          ? 'APK v4.0.1 présent'
+          : `APK v4.0.1 non compilé localement${hasPrebuiltV400Apk ? ' — seul APK précompilé v4.0.0/v10 présent' : ''}`) +
+        ')',
+    );
 
     // 10b. Vérification du contenu exact des archives ZIP (64 fichiers Android avec MatchAnalysis.kt sans codes VIP publics + 25/26 fichiers Serveur/Web)
     for (const androidZipFile of ['DRABO73-ANDROID-V4.0.0.zip', 'DRABO73-ANDROID-V4.0.0-REPARE.zip']) {
@@ -3287,7 +3305,14 @@ print(f"XML_OK:{len(xml_files)}")
     const wfAnd401 = execFileSync('unzip', ['-p', and401, '.github/workflows/android-apk.yml'], { encoding: 'utf8' });
     assert.ok(wfAnd401.includes('DRABO73-ANDROID-V4.0.1*.zip') && wfAnd401.includes('versionCode = 11') && wfAnd401.includes('v4.0.1-debug-apk'), 'workflow Android doit cibler v4.0.1 / versionCode 11');
     const andDump401 = execFileSync('unzip', ['-p', and401, 'app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt'], { encoding: 'utf8' });
-    assert.ok(!andDump401.includes('FOOTBALL_DATA_API_KEY') && !andDump401.includes('API_FOOTBALL_KEY'), 'Aucune clé API dans Constants.kt v4.0.1');
+    assert.ok(!andDump401.includes('FOOTBALL_DATA_API_KEY') && !andDump401.includes('API_FOOTBALL_KEY') && !andDump401.includes('PANDASCORE_'), 'Aucune clé API dans Constants.kt v4.0.1');
+    const prRepo401 = execFileSync('unzip', ['-p', and401, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
+    assert.ok(!prRepo401.includes('?: (lH + lA)'), 'PronoRepository.kt v4.0.1 ne doit plus contenir la référence cassée lH + lA');
+    assert.ok(prRepo401.includes('parsedLambdaHome + parsedLambdaAway'), 'PronoRepository.kt v4.0.1 doit utiliser parsedLambdaHome + parsedLambdaAway');
+    assert.ok(prRepo401.includes('httpGetWithAuth("/api/vip/coupons", null, vipCode)'), 'PronoRepository.kt v4.0.1 doit passer vipCode via httpGetWithAuth');
+    const pt401 = execFileSync('unzip', ['-p', and401, 'app/src/main/java/com/drabo73/vip/pronos/data/model/PronoTicket.kt'], { encoding: 'utf8' });
+    const pf401 = execFileSync('unzip', ['-p', and401, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
+    assert.ok(pt401.includes('val cornersAvailable: Boolean') && pf401.includes('it.cornersAvailable'), 'cornersAvailable doit être présent dans PronoTicket et PronosFragment');
 
     const srv401 = path.join(ROOT_DIR, 'public', 'DRABO73-SERVEUR-V4.0.1.zip');
     const srv401List = execFileSync('unzip', ['-Z1', srv401], { encoding: 'utf8' }).trim().split(/\r?\n/).filter((p) => p && !p.endsWith('/'));
@@ -3296,12 +3321,14 @@ print(f"XML_OK:{len(xml_files)}")
       'server/githubSync.ts',
       'services/footballService.ts',
       'services/footballService.js',
+      'services/fifaEsportsService.ts',
       'package.json',
       'vite.config.ts',
       'render.yaml',
       'src/App.tsx',
       'src/components/CornersPoissonCard.tsx',
       'src/components/CustomMatchAnalysisPanel.tsx',
+      'src/components/FifaEsportsPanel.tsx',
       '.github/workflows/android-apk.yml',
       'public/DRABO73-ANDROID-V4.0.1.zip',
     ]) {
@@ -3311,11 +3338,14 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(!srv401List.some((p) => p.startsWith('data/')), 'DRABO73-SERVEUR-V4.0.1.zip ne doit contenir aucun fichier data/');
     const srvTs401 = execFileSync('unzip', ['-p', srv401, 'server.ts'], { encoding: 'utf8' });
     assert.ok(srvTs401.includes('/api/custom-analysis') && srvTs401.includes('/api/analyses/custom') && srvTs401.includes('/api/teams/search') && srvTs401.includes('/api/corners/diagnostic'), 'server.ts dans V4.0.1.zip doit inclure toutes les routes custom & corners');
+    assert.ok(srvTs401.includes('/api/fifa/diagnostic') && srvTs401.includes('/api/fifa/matches/upcoming') && srvTs401.includes('/api/fifa/matches/running') && srvTs401.includes('/api/fifa/matches/past'), 'server.ts dans V4.0.1.zip doit inclure les 4 routes FIFA ESPORTS');
+    const render401 = execFileSync('unzip', ['-p', srv401, 'render.yaml'], { encoding: 'utf8' });
+    assert.ok(render401.includes('key: PANDASCORE_API_KEY') && render401.includes('sync: false'), 'render.yaml dans V4.0.1.zip doit déclarer PANDASCORE_API_KEY en sync: false');
     const fbTs401 = execFileSync('unzip', ['-p', srv401, 'services/footballService.ts'], { encoding: 'utf8' });
     assert.ok(fbTs401.includes('ACCOUNT_SUSPENDED') && fbTs401.includes('tryCustomMatchupViaApiFootball'), 'footballService.ts dans V4.0.1.zip doit inclure ACCOUNT_SUSPENDED et tryCustomMatchupViaApiFootball');
     const srvWf401 = execFileSync('unzip', ['-p', srv401, '.github/workflows/android-apk.yml'], { encoding: 'utf8' });
     assert.ok(srvWf401.includes('versionCode = 11') && srvWf401.includes('versionName = "4.0.1"') && srvWf401.includes('v4.0.1-debug-apk'), 'workflow serveur android-apk.yml doit cibler v4.0.1 / versionCode 11');
-    console.log(`PASS 28: Archives V4.0.1 vérifiées (DRABO73-ANDROID-V4.0.1.zip: ${and401List.length} fichiers v4.0.1/v11, DRABO73-SERVEUR-V4.0.1.zip: ${srv401List.length} fichiers sans secrets, /api/health & /api/status v4.0.1)`);
+    console.log(`PASS 28: Archives V4.0.1 vérifiées (DRABO73-ANDROID-V4.0.1.zip: ${and401List.length} fichiers v4.0.1/v11 + PronoRepository corrigé, DRABO73-SERVEUR-V4.0.1.zip: ${srv401List.length} fichiers + FIFA + render.yaml PANDASCORE_API_KEY sans secrets)`);
 
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {

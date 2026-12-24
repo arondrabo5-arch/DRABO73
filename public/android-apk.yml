@@ -82,11 +82,33 @@ jobs:
           DRABO_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           DRABO_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           DRABO_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          if ! gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle_build.log; then
+            grep -E '^(e: |FAILURE:|\* What went wrong:|> Task .* FAILED|Caused by:|Execution failed for task)' -A 2 /tmp/gradle_build.log | head -n 40 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=Gradle Release::$line"
+            done
+            exit 1
+          fi
 
       - name: Build Installable Debug APK
         if: steps.signing.outputs.has_release_key != 'true'
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          if ! gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle_build.log; then
+            grep -E '^(e: |FAILURE:|\* What went wrong:|> Task .* FAILED|Caused by:|Execution failed for task)' -A 2 /tmp/gradle_build.log | head -n 40 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=Gradle Debug::$line"
+            done
+            exit 1
+          fi
+
+      - name: Upload Gradle log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-build-log-v4.0.1
+          path: /tmp/gradle_build.log
+          if-no-files-found: ignore
 
       - name: Cleanup temporary keystore
         if: always()

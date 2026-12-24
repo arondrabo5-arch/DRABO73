@@ -85,7 +85,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
   const [permissions, setPermissions] = useState<GitHubAuthPermissions | null>(null);
   const [syncResult, setSyncResult] = useState<GitHubSyncResult | null>(null);
   const [commitMessage, setCommitMessage] = useState(
-    'DRABO73 V4.0.0 — Analyses Corners & 1ère MT, ADMIN ARON73 & VIP à vie'
+    'DRABO73 V4.0.1 — Correctifs CI & APK (versionCode 11), Analyses Corners & 1ère MT, ADMIN ARON73 & VIP à vie'
   );
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [connecting, setConnecting] = useState(false);

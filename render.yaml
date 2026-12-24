@@ -37,3 +37,6 @@ services:
         sync: false
       - key: GITHUB_CLIENT_SECRET
         sync: false
+      - key: PANDASCORE_API_KEY
+        sync: false
+

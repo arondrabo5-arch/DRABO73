@@ -7,8 +7,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GitHubConnectPanel } from './components/GitHubConnectPanel';
 import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat } from './components/CornersPoissonCard';
 import { PromoCodesBar } from './components/PromoCodesBar';
-import { FifaEsportsPanel } from './components/FifaEsportsPanel';
 import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
+import { FifaEsportsPanel } from './components/FifaEsportsPanel';
 import {
   Download,
   Smartphone,
@@ -40,6 +40,7 @@ import {
   Wallet,
   Trophy,
   Home,
+  Gamepad2,
   X
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -1648,8 +1649,9 @@ function getMatchStatusMeta(status?: string): {
 
 export default function App() {
   // Navigation principale de l'espace de travail (avec support des routes SPA)
-  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'simulator' | 'render_diagnostic' | 'code' | 'github_render' | 'apk_guide'>(() => {
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'simulator' | 'fifa_esports' | 'render_diagnostic' | 'code' | 'github_render' | 'apk_guide'>(() => {
     const p = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
+    if (p.startsWith('/fifa')) return 'fifa_esports';
     if (p.startsWith('/diagnostic')) return 'render_diagnostic';
     if (p.startsWith('/code')) return 'code';
     if (p.startsWith('/deploy')) return 'github_render';
@@ -1680,9 +1682,8 @@ export default function App() {
   }, [handleGithubStatusChange]);
 
   // Écran du smartphone DRABO73 (9 fonctionnalités complètes + routage SPA direct)
-  const [phoneScreen, setPhoneScreen] = useState<'home' | 'matches' | 'fifa' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'>(() => {
+  const [phoneScreen, setPhoneScreen] = useState<'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'>(() => {
     const p = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
-    if (p.startsWith('/fifa')) return 'fifa';
     if (p.startsWith('/matches') || p.startsWith('/matchs')) return 'matches';
     if (p.startsWith('/analyses')) return 'analyses';
     if (p.startsWith('/pronos')) return 'pronos';
@@ -3349,7 +3350,7 @@ export default function App() {
 
   // Navigation fluide et réactive entre les 9 écrans
   const navigateToPhoneScreen = (
-    targetScreen: 'home' | 'matches' | 'fifa' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'
+    targetScreen: 'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'
   ) => {
     setShowPhoneMenu(false);
     setPhoneScreen(targetScreen);
@@ -3572,6 +3573,18 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveWorkspaceTab('fifa_esports')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                activeWorkspaceTab === 'fifa_esports'
+                  ? 'bg-gradient-to-r from-[#d4af37] to-[#aa820a] text-black shadow-md'
+                  : 'text-[#f5d77f] hover:text-white'
+              }`}
+            >
+              <Gamepad2 className="w-3.5 h-3.5" />
+              <span>FIFA ESPORTS</span>
+            </button>
+
+            <button
               onClick={() => setActiveWorkspaceTab('render_diagnostic')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
                 activeWorkspaceTab === 'render_diagnostic'
@@ -3714,9 +3727,9 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Raccourcis rapides de navigation du smartphone */}
+                {/* 9 Raccourcis Rapides de navigation du smartphone */}
                 <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-gray-400 mb-2">10 Écrans de l&apos;application :</div>
+                  <div className="text-xs font-bold text-gray-400 mb-2">9 Écrans de l&apos;application :</div>
                   <div className="grid grid-cols-3 gap-1.5 text-[11px]">
                     <button
                       onClick={() => navigateToPhoneScreen('home')}
@@ -3731,52 +3744,46 @@ export default function App() {
                       2. Football
                     </button>
                     <button
-                      onClick={() => navigateToPhoneScreen('fifa')}
-                      className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'fifa' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
-                    >
-                      3. FIFA Esports
-                    </button>
-                    <button
                       onClick={() => navigateToPhoneScreen('analyses')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'analyses' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      4. Analyses
+                      3. Analyses
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('vip')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'vip' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      5. VIP / Admin
+                      4. VIP / Admin
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('pronos')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'pronos' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      6. Combinés
+                      5. Combinés
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('history')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'history' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      7. Historique
+                      6. Historique
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('bankroll')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'bankroll' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      8. Bankroll
+                      7. Bankroll
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('settings')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'settings' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      9. Paramètres
+                      8. Paramètres
                     </button>
                     <button
                       onClick={() => navigateToPhoneScreen('support')}
                       className={`p-2 rounded-lg font-semibold transition-all text-left ${phoneScreen === 'support' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#181822] text-gray-300 hover:text-white'}`}
                     >
-                      10. Support
+                      9. Support
                     </button>
                   </div>
                 </div>
@@ -3933,15 +3940,13 @@ export default function App() {
                         {([
                           { id: 'home', label: '1. Accueil', sub: 'Grandes rencontres' },
                           { id: 'matches', label: '2. Football', sub: 'Matchs par ligue' },
-                          { id: 'fifa', label: '3. FIFA Esports', sub: 'EA SPORTS FC • PandaScore' },
-                          
-                          { id: 'analyses', label: '4. Analyses 5M', sub: 'Modèle Poisson réel' },
-                          { id: 'vip', label: '5. Espace VIP', sub: isOwnerAdmin ? 'Admin À Vie' : 'Pass FCFA' },
-                          { id: 'pronos', label: '6. Combinés', sub: 'Sécurité / Duo / Trio' },
-                          { id: 'history', label: '7. Historique', sub: `${historyMatches.length} terminés` },
-                          { id: 'bankroll', label: '8. Bankroll', sub: `${Math.round(stats.totalCapital).toLocaleString('fr-FR')} ${currencyUnit}` },
-                          { id: 'settings', label: '9. Paramètres', sub: effectiveTarget === 'render' ? 'Serveur Render' : 'Dev Local' },
-                          { id: 'support', label: '10. Support', sub: 'WhatsApp & Telegram' }
+                          { id: 'analyses', label: '3. Analyses 5M', sub: 'Modèle Poisson réel' },
+                          { id: 'vip', label: '4. Espace VIP', sub: isOwnerAdmin ? 'Admin À Vie' : 'Pass FCFA' },
+                          { id: 'pronos', label: '5. Combinés', sub: 'Sécurité / Duo / Trio' },
+                          { id: 'history', label: '6. Historique', sub: `${historyMatches.length} terminés` },
+                          { id: 'bankroll', label: '7. Bankroll', sub: `${Math.round(stats.totalCapital).toLocaleString('fr-FR')} ${currencyUnit}` },
+                          { id: 'settings', label: '8. Paramètres', sub: effectiveTarget === 'render' ? 'Serveur Render' : 'Dev Local' },
+                          { id: 'support', label: '9. Support', sub: 'WhatsApp & Telegram' }
                         ] as const).map((item) => (
                           <button
                             key={item.id}
@@ -4524,9 +4529,7 @@ export default function App() {
                     })()}
 
                     {/* 2. FOOTBALL — MATCHS OFFICIELS PAR DATE & CHAMPIONNAT (football-data.org v4) */}
-                    {phoneScreen === 'fifa' && <FifaEsportsPanel />}
-
-        {phoneScreen === 'matches' && (() => {
+                    {phoneScreen === 'matches' && (() => {
                       const combinedMap = new Map<number, RealMatch>();
                       for (const m of matches) {
                         if (m?.id) combinedMap.set(m.id, m);
@@ -7890,6 +7893,21 @@ export default function App() {
               </div>
             </div>
           </div>
+        )}
+
+        {/* ================= RUBRIQUE INDÉPENDANTE : FIFA ESPORTS ================= */}
+        {activeWorkspaceTab === 'fifa_esports' && (
+          <FifaEsportsPanel
+            apiBase={effectiveBaseUrl}
+            ownerToken={ownerToken}
+            vipCode={vipCodeInput}
+            isOwnerAdmin={isOwnerAdmin}
+            isVipActive={hasVipAccess}
+            onOpenVip={() => {
+              setActiveWorkspaceTab('simulator');
+              navigateToPhoneScreen('vip');
+            }}
+          />
         )}
       </main>
 

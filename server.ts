@@ -8,7 +8,7 @@ import path from 'path';
 import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
 import * as footballService from './services/footballService.ts';
-import * as fifaService from './services/fifaService.ts';
+import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
@@ -773,7 +773,18 @@ app.get('/api/health', (_req, res) => {
       '/api/vip/admin/approve',
       '/api/vip/admin/subscriptions/:id',
       '/api/vip/admin/users',
-      '/api/vip/admin/users/:id'
+      '/api/vip/admin/users/:id',
+      '/api/fifa/status',
+      '/api/fifa/diagnostic',
+      '/api/fifa/matches',
+      '/api/fifa/matches/upcoming',
+      '/api/fifa/matches/running',
+      '/api/fifa/matches/past',
+      '/api/fifa/matches/:matchId',
+      '/api/fifa/players',
+      '/api/fifa/competitions',
+      '/api/fifa/history',
+      '/api/fifa/overview'
     ]
   });
 });
@@ -1695,6 +1706,405 @@ app.get('/api/corners/diagnostic', async (req, res) => {
   }
 });
 
+// ============================================================================
+// RUBRIQUE INDÉPENDANTE : FIFA / EA SPORTS FC ESPORTS (zéro impact football réel)
+// ============================================================================
+function resolveFifaAccess(req: express.Request) {
+  const ownerSession = verifyOwnerBearerToken(req);
+  const isOwner = Boolean(ownerSession);
+  const headerVipCode = String(req.headers['x-vip-code'] || '').trim();
+  const activeVipMember = !isOwner && headerVipCode ? findActiveVipUserByCode(headerVipCode) : null;
+  const isVipUnlocked = isOwner || Boolean(activeVipMember);
+  return {
+    isOwner,
+    isVipUnlocked,
+    role: isOwner ? 'ADMIN' : activeVipMember ? 'VIP_MEMBER' : 'USER',
+    vipLabel: isOwner ? 'ADMIN • VIP À VIE GRATUIT' : activeVipMember ? 'MEMBRE VIP ACTIF' : 'PUBLIC (APERÇU)',
+    freeForOwner: isOwner,
+  };
+}
+
+function gateFifaAnalysisForAccess(
+  analysis: fifaEsportsService.FifaMatchAnalysis,
+  isVipUnlocked: boolean,
+) {
+  if (isVipUnlocked || !analysis.available) {
+    return {
+      ...analysis,
+      locked: false,
+    };
+  }
+  return {
+    ...analysis,
+    locked: true,
+    lockReason: 'VIP REQUIS — Activez un pass VIP ou connectez-vous en ADMIN ARON73 pour débloquer 1/N/2, Plus/Moins complet, BTTS et scores exacts FIFA ESPORTS.',
+    probabilities1N2: null,
+    overUnderLines: analysis.overUnderLines.slice(0, 1),
+    btts: null,
+    exactScoresEstimated: [],
+  };
+}
+
+app.get('/api/fifa/status', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const access = resolveFifaAccess(req);
+  return res.json({
+    status: 'OK',
+    success: true,
+    section: 'FIFA_ESPORTS',
+    independentFromRealFootball: true,
+    access,
+    ...fifaEsportsService.getFifaProviderStatus(),
+  });
+});
+
+app.get('/api/fifa/diagnostic', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const result = await fifaEsportsService.diagnoseFifaProvider({ bypassCache });
+    return res.json({
+      section: 'FIFA_ESPORTS',
+      independentFromRealFootball: true,
+      access: resolveFifaAccess(req),
+      ...result,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'FIFA_DIAGNOSTIC_ERROR',
+      message: err?.message || 'Erreur lors du diagnostic PandaScore FIFA ESPORTS.',
+    });
+  }
+});
+
+async function handleFifaMatchesRequest(
+  req: express.Request,
+  res: express.Response,
+  forcedMode?: 'all' | 'upcoming' | 'running' | 'past',
+) {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const access = resolveFifaAccess(req);
+    const rawType = forcedMode || String(req.query.type || 'all').trim().toLowerCase();
+    const mode: 'all' | 'upcoming' | 'running' | 'past' =
+      rawType === 'upcoming' || rawType === 'running' || rawType === 'past' ? rawType : 'all';
+    const rawLimit = Number(req.query.per_page || req.query.limit) || 50;
+    const limit = Math.min(100, Math.max(1, Math.floor(rawLimit)));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    const matchesRes = await fifaEsportsService.getFifaMatches({ type: mode, limit, bypassCache });
+    if (!matchesRes.available) {
+      return res.json({
+        ...matchesRes,
+        section: 'FIFA_ESPORTS',
+        independentFromRealFootball: true,
+        provider: 'PandaScore',
+        game: 'EA SPORTS FC / FIFA',
+        access,
+        type: mode,
+        mode,
+        matches: [],
+        total: 0,
+        count: 0,
+        fetchedAt: matchesRes.updatedAtUtc,
+      });
+    }
+
+    const historyRes = mode === 'past'
+      ? matchesRes
+      : await fifaEsportsService.getFifaMatches({ type: 'past', limit: 80, bypassCache: false });
+    const historyPool = historyRes.available ? historyRes.data : [];
+
+    const enriched = matchesRes.data.map((m) => ({
+      ...m,
+      analysis: gateFifaAnalysisForAccess(
+        fifaEsportsService.buildFifaMatchAnalysis(m, historyPool),
+        access.isVipUnlocked,
+      ),
+    }));
+
+    const emptyMessage = enriched.length === 0
+      ? (mode === 'upcoming'
+          ? 'Aucun match EA SPORTS FC / FIFA programmé actuellement sur PandaScore.'
+          : mode === 'running'
+            ? 'Aucun match EA SPORTS FC / FIFA en cours actuellement sur PandaScore.'
+            : 'Aucun match EA SPORTS FC / FIFA retourné par PandaScore pour ce filtre.')
+      : matchesRes.message;
+
+    return res.json({
+      ...matchesRes,
+      message: emptyMessage,
+      section: 'FIFA_ESPORTS',
+      independentFromRealFootball: true,
+      provider: 'PandaScore',
+      game: 'EA SPORTS FC / FIFA',
+      access,
+      type: mode,
+      mode,
+      total: enriched.length,
+      count: enriched.length,
+      matches: enriched,
+      fetchedAt: matchesRes.updatedAtUtc,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'FIFA_MATCHES_ERROR',
+      message: err?.message || 'Erreur lors de la récupération des matchs FIFA ESPORTS.',
+      matches: [],
+      total: 0,
+      count: 0,
+    });
+  }
+}
+
+app.get('/api/fifa/matches', (req, res) => handleFifaMatchesRequest(req, res));
+
+// Routes explicites enregistrées AVANT /:matchId pour éviter toute collision Express (HTTP 400)
+app.get('/api/fifa/matches/upcoming', (req, res) => handleFifaMatchesRequest(req, res, 'upcoming'));
+app.get('/api/fifa/matches/running', (req, res) => handleFifaMatchesRequest(req, res, 'running'));
+app.get('/api/fifa/matches/past', (req, res) => handleFifaMatchesRequest(req, res, 'past'));
+
+app.get('/api/fifa/matches/:matchId', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawId = String(req.params.matchId || '').trim();
+  if (!/^\d+$/.test(rawId)) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      error: 'INVALID_FIFA_MATCH_ID',
+      message: 'Identifiant de match FIFA invalide (nombre entier attendu).',
+    });
+  }
+  const matchId = Number(rawId);
+  const access = resolveFifaAccess(req);
+  try {
+    const [allRes, pastRes] = await Promise.all([
+      fifaEsportsService.getFifaMatches({ type: 'all', limit: 80 }),
+      fifaEsportsService.getFifaMatches({ type: 'past', limit: 100 }),
+    ]);
+    if (!allRes.available) {
+      return res.json({
+        ...allRes,
+        section: 'FIFA_ESPORTS',
+        independentFromRealFootball: true,
+        access,
+        match: null,
+        analysis: null,
+      });
+    }
+    const found = allRes.data.find((m) => m.id === matchId)
+      || (pastRes.available ? pastRes.data.find((m) => m.id === matchId) : undefined);
+    if (!found) {
+      return res.status(404).json({
+        status: 'ERROR',
+        success: false,
+        error: 'FIFA_MATCH_NOT_FOUND',
+        message: `Aucun match FIFA ESPORTS trouvé avec l’ID ${matchId}.`,
+      });
+    }
+    const historyPool = pastRes.available ? pastRes.data : [];
+    const analysis = gateFifaAnalysisForAccess(
+      fifaEsportsService.buildFifaMatchAnalysis(found, historyPool),
+      access.isVipUnlocked,
+    );
+    return res.json({
+      status: 'OK',
+      success: true,
+      available: true,
+      section: 'FIFA_ESPORTS',
+      independentFromRealFootball: true,
+      access,
+      match: found,
+      analysis,
+      source: 'PandaScore REST API',
+      updatedAtUtc: allRes.updatedAtUtc,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'FIFA_MATCH_DETAIL_ERROR',
+      message: err?.message || 'Erreur lors de l’analyse du match FIFA ESPORTS.',
+    });
+  }
+});
+
+app.get('/api/fifa/players', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const access = resolveFifaAccess(req);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const [playersRes, teamsRes] = await Promise.all([
+      fifaEsportsService.getFifaPlayers({ limit, bypassCache }),
+      fifaEsportsService.getFifaTeams({ limit, bypassCache }),
+    ]);
+    const available = playersRes.available || teamsRes.available;
+    return res.json({
+      status: available ? 'OK' : 'UNAVAILABLE',
+      success: available,
+      available,
+      statusLabel: available ? 'DONNÉES RÉELLES' : 'DONNÉES INDISPONIBLES',
+      reasonCode: available ? null : (playersRes.reasonCode || teamsRes.reasonCode),
+      message: available
+        ? `${playersRes.data.length} joueur(s) pro et ${teamsRes.data.length} équipe(s) récupérés depuis PandaScore.`
+        : playersRes.message,
+      section: 'FIFA_ESPORTS',
+      independentFromRealFootball: true,
+      access,
+      players: playersRes.data,
+      teams: teamsRes.data,
+      source: 'PandaScore REST API',
+      updatedAtUtc: playersRes.updatedAtUtc,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'FIFA_PLAYERS_ERROR',
+      message: err?.message || 'Erreur lors du chargement des joueurs/équipes FIFA ESPORTS.',
+    });
+  }
+});
+
+app.get('/api/fifa/competitions', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const access = resolveFifaAccess(req);
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const matchesRes = await fifaEsportsService.getFifaMatches({ type: 'all', limit: 100, bypassCache });
+    const competitions = matchesRes.available
+      ? fifaEsportsService.summarizeFifaCompetitions(matchesRes.data)
+      : [];
+    return res.json({
+      ...matchesRes,
+      section: 'FIFA_ESPORTS',
+      independentFromRealFootball: true,
+      access,
+      count: competitions.length,
+      competitions,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'FIFA_COMPETITIONS_ERROR',
+      message: err?.message || 'Erreur lors de l’analyse des compétitions FIFA ESPORTS.',
+    });
+  }
+});
+
+app.get('/api/fifa/history', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const access = resolveFifaAccess(req);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 60));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const pastRes = await fifaEsportsService.getFifaMatches({ type: 'past', limit, bypassCache });
+    const scored = pastRes.data.filter((m) => m.isOfficialScore);
+    const perfMap = new Map<number, { id: number; name: string }>();
+    for (const m of scored) {
+      if (m.homeTeam.id > 0) perfMap.set(m.homeTeam.id, { id: m.homeTeam.id, name: m.homeTeam.name });
+      if (m.awayTeam.id > 0) perfMap.set(m.awayTeam.id, { id: m.awayTeam.id, name: m.awayTeam.name });
+    }
+    const performances = Array.from(perfMap.values())
+      .map((e) => fifaEsportsService.computeTeamPerformance(e.id, e.name, scored))
+      .sort((a, b) => (b.winRatePct ?? -1) - (a.winRatePct ?? -1))
+      .slice(0, 30);
+
+    return res.json({
+      ...pastRes,
+      section: 'FIFA_ESPORTS',
+      independentFromRealFootball: true,
+      access,
+      resultsCount: scored.length,
+      results: scored,
+      performances,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'FIFA_HISTORY_ERROR',
+      message: err?.message || 'Erreur lors de la récupération de l’historique FIFA ESPORTS.',
+    });
+  }
+});
+
+app.get('/api/fifa/overview', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const access = resolveFifaAccess(req);
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const status = fifaEsportsService.getFifaProviderStatus();
+    if (!status.configured) {
+      return res.json({
+        status: 'UNAVAILABLE',
+        success: false,
+        available: false,
+        statusLabel: 'DONNÉES INDISPONIBLES',
+        reasonCode: 'API_KEY_MISSING',
+        message: status.note,
+        section: 'FIFA_ESPORTS',
+        independentFromRealFootball: true,
+        access,
+        provider: status,
+        counts: { upcoming: 0, running: 0, finished: 0, competitions: 0 },
+        competitions: [],
+        matches: [],
+        disclaimer: 'Rubrique FIFA ESPORTS indépendante du football réel. Aucune donnée ni statistique inventée.',
+      });
+    }
+    const [allRes, pastRes] = await Promise.all([
+      fifaEsportsService.getFifaMatches({ type: 'all', limit: 60, bypassCache }),
+      fifaEsportsService.getFifaMatches({ type: 'past', limit: 80, bypassCache }),
+    ]);
+    const allMatches = allRes.available ? allRes.data : [];
+    const pastMatches = pastRes.available ? pastRes.data : [];
+    const competitions = fifaEsportsService.summarizeFifaCompetitions(allMatches);
+    const matches = allMatches.slice(0, 20).map((m) => ({
+      ...m,
+      analysis: gateFifaAnalysisForAccess(
+        fifaEsportsService.buildFifaMatchAnalysis(m, pastMatches),
+        access.isVipUnlocked,
+      ),
+    }));
+    return res.json({
+      status: allRes.available ? 'OK' : 'UNAVAILABLE',
+      success: allRes.available,
+      available: allRes.available,
+      statusLabel: allRes.statusLabel,
+      reasonCode: allRes.reasonCode,
+      message: allRes.message,
+      section: 'FIFA_ESPORTS',
+      independentFromRealFootball: true,
+      access,
+      provider: status,
+      counts: {
+        upcoming: allMatches.filter((m) => m.status === 'not_started').length,
+        running: allMatches.filter((m) => m.status === 'running').length,
+        finished: pastMatches.filter((m) => m.isOfficialScore).length,
+        competitions: competitions.length,
+      },
+      competitions,
+      matches,
+      source: 'PandaScore REST API',
+      updatedAtUtc: allRes.updatedAtUtc,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'FIFA_OVERVIEW_ERROR',
+      message: err?.message || 'Erreur lors du chargement de la rubrique FIFA ESPORTS.',
+    });
+  }
+});
+
 app.get('/api/standings', async (req, res) => {
   try {
     const code = String(req.query.competition || req.query.code || 'PL').trim().toUpperCase();
@@ -2524,32 +2934,6 @@ app.post('/api/github/sync', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Échec de la synchronisation GitHub.' });
-  }
-});
-
-
-/**
- * FIFA / EA SPORTS FC — données officielles PandaScore, clé serveur uniquement.
- * Aucun score ou pronostic n'est inventé.
- */
-app.get('/api/fifa/diagnostic', (_req, res) => {
-  return res.json(fifaService.getFifaDiagnostic());
-});
-
-app.get(['/api/fifa/matches/upcoming', '/api/fifa/matches/running', '/api/fifa/matches/past'], async (req, res) => {
-  const mode = req.path.endsWith('/running') ? 'running' : req.path.endsWith('/past') ? 'past' : 'upcoming';
-  try {
-    const result = await fifaService.getFifaMatches(mode, req.query);
-    const statusCode = result.status === 'OK' ? 200 : (result.httpStatus || 503);
-    return res.status(statusCode).json(result);
-  } catch (err: any) {
-    return res.status(502).json({
-      status: 'ERROR',
-      success: false,
-      error: 'PANDASCORE_REQUEST_FAILED',
-      message: err?.message || 'Impossible de récupérer les données EA SPORTS FC.',
-      matches: []
-    });
   }
 });
 
