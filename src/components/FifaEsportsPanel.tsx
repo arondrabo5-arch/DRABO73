@@ -446,6 +446,8 @@ export function FifaEsportsPanel({
   const [updatedAtUtc, setUpdatedAtUtc] = useState<string | null>(null);
 
   const [matches, setMatches] = useState<FifaMatch[]>([]);
+  const [matchPage, setMatchPage] = useState(1);
+  const [hasMoreMatches, setHasMoreMatches] = useState(false);
   const [selectedMatchId, setSelectedMatchId] = useState<number | null>(null);
   const [players, setPlayers] = useState<FifaEntity[]>([]);
   const [teams, setTeams] = useState<FifaEntity[]>([]);
@@ -487,12 +489,17 @@ export function FifaEsportsPanel({
   );
 
   const loadMatchesByModes = useCallback(
-    async (modes: Array<'upcoming' | 'running' | 'past'>, refresh: boolean) => {
-      const qs = `?per_page=50${refresh ? '&refresh=1' : ''}`;
+    async (modes: Array<'upcoming' | 'running' | 'past'>, refresh: boolean, pageNum = 1, perPage = 50) => {
+      const qs = `?page=${pageNum}&per_page=${perPage}${refresh ? '&refresh=1' : ''}`;
       const results = await Promise.all(
         modes.map((m) => fetchJson(`/api/fifa/matches/${m}${qs}`)),
       );
       const anyOk = results.some((r) => r.status === 200 && (r.data?.status === 'OK' || r.data?.available === true));
+      const anyHasMore = results.some((r) => {
+        const d = r.data;
+        if (typeof d?.hasMore === 'boolean') return d.hasMore;
+        return Array.isArray(d?.matches) && d.matches.length >= perPage;
+      });
       const seen = new Set<number>();
       const merged: FifaMatch[] = [];
       let lastAccess: FifaAccessInfo | null = null;
@@ -516,7 +523,7 @@ export function FifaEsportsPanel({
           }
         }
       }
-      return { anyOk, merged, lastAccess, lastUpdated, lastSlug, lastError, lastMsg };
+      return { anyOk, anyHasMore, merged, lastAccess, lastUpdated, lastSlug, lastError, lastMsg };
     },
     [fetchJson],
   );
@@ -528,8 +535,9 @@ export function FifaEsportsPanel({
       try {
         const modes: Array<'upcoming' | 'running' | 'past'> =
           matchFilter === 'all' ? ['running', 'upcoming', 'past'] : [matchFilter];
-        const res = await loadMatchesByModes(modes, refresh);
+        const res = await loadMatchesByModes(modes, refresh, matchPage, 25);
         setAvailable(res.anyOk);
+        setHasMoreMatches(res.anyHasMore);
         setGameSlugUsed(res.lastSlug);
         setUpdatedAtUtc(res.lastUpdated);
         if (res.lastAccess) setAccess(res.lastAccess);
@@ -538,15 +546,15 @@ export function FifaEsportsPanel({
           setReasonCode(null);
           if (res.merged.length > 0) {
             setStatusLabel('DONNÉES RÉELLES');
-            setStatusMessage(`${res.merged.length} rencontre(s) officielle(s) EA SPORTS FC / FIFA chargée(s) depuis PandaScore.`);
+            setStatusMessage(`${res.merged.length} rencontre(s) officielle(s) EA SPORTS FC / FIFA (page ${matchPage}).`);
           } else {
             setStatusLabel('AUCUN MATCH ACTUELLEMENT');
             setStatusMessage(
               matchFilter === 'upcoming'
-                ? 'Aucun match EA SPORTS FC / FIFA programmé actuellement sur PandaScore.'
+                ? 'Aucun match EA SPORTS FC / FIFA programmé actuellement sur PandaScore. L’historique réel reste disponible dans « Terminés ».'
                 : matchFilter === 'running'
-                  ? 'Aucun match EA SPORTS FC / FIFA en cours actuellement sur PandaScore.'
-                  : 'Aucun match EA SPORTS FC / FIFA retourné par PandaScore pour ce filtre.',
+                  ? 'Aucun match EA SPORTS FC / FIFA en cours actuellement sur PandaScore. L’historique réel reste disponible dans « Terminés ».'
+                  : 'Aucun match EA SPORTS FC / FIFA retourné par PandaScore pour cette page.',
             );
           }
         } else {
@@ -565,7 +573,7 @@ export function FifaEsportsPanel({
         setLoading(false);
       }
     },
-    [loadMatchesByModes, matchFilter],
+    [loadMatchesByModes, matchFilter, matchPage],
   );
 
   const loadPlayers = useCallback(
@@ -883,7 +891,10 @@ export function FifaEsportsPanel({
                 <button
                   key={f.id}
                   type="button"
-                  onClick={() => setMatchFilter(f.id)}
+                  onClick={() => {
+                    setMatchFilter(f.id);
+                    setMatchPage(1);
+                  }}
                   className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-all ${
                     matchFilter === f.id
                       ? 'bg-[#d4af37] text-black border-[#fff2be]/40'
@@ -909,11 +920,25 @@ export function FifaEsportsPanel({
             {loading ? (
               <div className="py-10 text-center text-xs text-gray-400">Chargement des données réelles FIFA ESPORTS...</div>
             ) : filteredMatches.length === 0 ? (
-              <div className="bg-[#17140d] border border-[#3a2f18] rounded-xl p-4 text-xs text-gray-300 space-y-2">
-                <div className="font-bold text-[#f5d77f]">DONNÉES INDISPONIBLES</div>
+              <div className="bg-[#17140d] border border-[#3a2f18] rounded-xl p-4 text-xs text-gray-300 space-y-2.5">
+                <div className="font-bold text-[#f5d77f]">
+                  {available ? 'AUCUN MATCH ACTUELLEMENT POUR CE FILTRE' : 'DONNÉES INDISPONIBLES'}
+                </div>
                 <p className="text-[11px] text-gray-400 leading-relaxed">
                   {statusMessage || 'Aucun match réel FIFA / EA SPORTS FC retourné par la source officielle. Aucun match fictif n’est affiché.'}
                 </p>
+                {available && matchFilter !== 'past' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMatchFilter('past');
+                      setMatchPage(1);
+                    }}
+                    className="bg-[#241e0d] hover:bg-[#322912] border border-[#d4af37]/50 text-[#f5d77f] font-bold text-[11px] px-3 py-1.5 rounded-lg"
+                  >
+                    Voir l’historique officiel (Terminés)
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
@@ -950,6 +975,29 @@ export function FifaEsportsPanel({
                     </button>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Pagination réelle PandaScore */}
+            {available && (matchPage > 1 || hasMoreMatches) && (
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#262115] text-[11px]">
+                <button
+                  type="button"
+                  disabled={loading || matchPage <= 1}
+                  onClick={() => setMatchPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                >
+                  ← Précédent
+                </button>
+                <span className="text-gray-400 font-mono">Page {matchPage}</span>
+                <button
+                  type="button"
+                  disabled={loading || !hasMoreMatches}
+                  onClick={() => setMatchPage((p) => p + 1)}
+                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                >
+                  Suivant →
+                </button>
               </div>
             )}
           </div>

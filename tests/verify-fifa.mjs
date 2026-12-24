@@ -317,12 +317,15 @@ try {
     assert.equal(json.endpoints?.past, '/api/fifa/matches/past');
   });
 
-  await test('GET /api/fifa/matches/upcoming, /running, /past return HTTP 200 (never 400 INVALID_FIFA_MATCH_ID or 404)', async () => {
+  await test('GET /api/fifa/matches/upcoming, /running, /past return HTTP 200 with pagination metadata', async () => {
     for (const mode of ['upcoming', 'running', 'past']) {
-      const res = await fetch(`${baseUrl}/api/fifa/matches/${mode}?per_page=10`);
+      const res = await fetch(`${baseUrl}/api/fifa/matches/${mode}?page=2&per_page=10`);
       assert.equal(res.status, 200, `${mode} should return HTTP 200`);
       const json = await res.json();
       assert.equal(json.mode, mode);
+      assert.equal(json.page, 2);
+      assert.equal(json.perPage, 10);
+      assert.equal(json.hasMore, false);
       assert.equal(json.available, false);
       assert.equal(json.reasonCode, 'API_KEY_MISSING');
       assert.deepEqual(json.matches, []);

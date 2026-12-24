@@ -1792,9 +1792,11 @@ async function handleFifaMatchesRequest(
       rawType === 'upcoming' || rawType === 'running' || rawType === 'past' ? rawType : 'all';
     const rawLimit = Number(req.query.per_page || req.query.limit) || 50;
     const limit = Math.min(100, Math.max(1, Math.floor(rawLimit)));
+    const rawPage = Number(req.query.page) || 1;
+    const page = Math.min(100, Math.max(1, Math.floor(rawPage)));
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
 
-    const matchesRes = await fifaEsportsService.getFifaMatches({ type: mode, limit, bypassCache });
+    const matchesRes = await fifaEsportsService.getFifaMatches({ type: mode, limit, page, bypassCache });
     if (!matchesRes.available) {
       return res.json({
         ...matchesRes,
@@ -1805,6 +1807,9 @@ async function handleFifaMatchesRequest(
         access,
         type: mode,
         mode,
+        page,
+        perPage: limit,
+        hasMore: false,
         matches: [],
         total: 0,
         count: 0,
@@ -1814,7 +1819,7 @@ async function handleFifaMatchesRequest(
 
     const historyRes = mode === 'past'
       ? matchesRes
-      : await fifaEsportsService.getFifaMatches({ type: 'past', limit: 80, bypassCache: false });
+      : await fifaEsportsService.getFifaMatches({ type: 'past', limit: 80, page: 1, bypassCache: false });
     const historyPool = historyRes.available ? historyRes.data : [];
 
     const enriched = matchesRes.data.map((m) => ({
@@ -1827,9 +1832,9 @@ async function handleFifaMatchesRequest(
 
     const emptyMessage = enriched.length === 0
       ? (mode === 'upcoming'
-          ? 'Aucun match EA SPORTS FC / FIFA programmé actuellement sur PandaScore.'
+          ? 'Aucun match EA SPORTS FC / FIFA programmé actuellement sur PandaScore. Consultez l’historique officiel (Terminés).'
           : mode === 'running'
-            ? 'Aucun match EA SPORTS FC / FIFA en cours actuellement sur PandaScore.'
+            ? 'Aucun match EA SPORTS FC / FIFA en cours actuellement sur PandaScore. Consultez l’historique officiel (Terminés).'
             : 'Aucun match EA SPORTS FC / FIFA retourné par PandaScore pour ce filtre.')
       : matchesRes.message;
 
@@ -1843,6 +1848,9 @@ async function handleFifaMatchesRequest(
       access,
       type: mode,
       mode,
+      page,
+      perPage: limit,
+      hasMore: enriched.length === limit,
       total: enriched.length,
       count: enriched.length,
       matches: enriched,
@@ -1976,12 +1984,29 @@ app.get('/api/fifa/competitions', async (req, res) => {
   try {
     const access = resolveFifaAccess(req);
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
-    const matchesRes = await fifaEsportsService.getFifaMatches({ type: 'all', limit: 100, bypassCache });
-    const competitions = matchesRes.available
-      ? fifaEsportsService.summarizeFifaCompetitions(matchesRes.data)
+    const [upcomingRes, runningRes, pastRes] = await Promise.all([
+      fifaEsportsService.getFifaMatches({ type: 'upcoming', limit: 50, page: 1, bypassCache }),
+      fifaEsportsService.getFifaMatches({ type: 'running', limit: 50, page: 1, bypassCache }),
+      fifaEsportsService.getFifaMatches({ type: 'past', limit: 100, page: 1, bypassCache }),
+    ]);
+    const anyAvailable = upcomingRes.available || runningRes.available || pastRes.available;
+    const seen = new Set<number>();
+    const combined: fifaEsportsService.FifaMatchRecord[] = [];
+    for (const pool of [runningRes.data, upcomingRes.data, pastRes.data]) {
+      for (const m of pool) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          combined.push(m);
+        }
+      }
+    }
+    const competitions = anyAvailable
+      ? fifaEsportsService.summarizeFifaCompetitions(combined)
       : [];
+    const baseRes = pastRes.available ? pastRes : (upcomingRes.available ? upcomingRes : runningRes);
     return res.json({
-      ...matchesRes,
+      ...baseRes,
+      available: anyAvailable,
       section: 'FIFA_ESPORTS',
       independentFromRealFootball: true,
       access,

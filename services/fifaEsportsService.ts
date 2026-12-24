@@ -1003,21 +1003,23 @@ async function fetchWithGameFallback<T>(
 export async function getFifaMatches(options: {
   type?: 'all' | 'upcoming' | 'running' | 'past';
   limit?: number;
+  page?: number;
   bypassCache?: boolean;
 } = {}): Promise<FifaFetchResult<FifaMatchRecord[]>> {
   const type = options.type || 'all';
   const limit = clamp(Math.floor(Number(options.limit) || 40), 1, 100);
+  const page = clamp(Math.floor(Number(options.page) || 1), 1, 100);
   const subPath =
     type === 'upcoming'
-      ? `/matches/upcoming?page[size]=${limit}`
+      ? `/matches/upcoming?page[number]=${page}&page[size]=${limit}`
       : type === 'running'
-        ? `/matches/running?page[size]=${limit}`
+        ? `/matches/running?page[number]=${page}&page[size]=${limit}`
         : type === 'past'
-          ? `/matches/past?page[size]=${limit}`
-          : `/matches?sort=-begin_at&page[size]=${limit}`;
+          ? `/matches/past?page[number]=${page}&page[size]=${limit}`
+          : `/matches?sort=-begin_at&page[number]=${page}&page[size]=${limit}`;
 
   const result = await fetchWithGameFallback<FifaMatchRecord[]>(
-    `matches:${type}:${limit}`,
+    `matches:${type}:${limit}:${page}`,
     subPath,
     Boolean(options.bypassCache),
     (raw, slug) => {
@@ -1036,12 +1038,14 @@ export async function getFifaMatches(options: {
 
 export async function getFifaPlayers(options: {
   limit?: number;
+  page?: number;
   bypassCache?: boolean;
 } = {}): Promise<FifaFetchResult<FifaEntity[]>> {
   const limit = clamp(Math.floor(Number(options.limit) || 50), 1, 100);
+  const page = clamp(Math.floor(Number(options.page) || 1), 1, 100);
   const result = await fetchWithGameFallback<FifaEntity[]>(
-    `players:${limit}`,
-    `/players?page[size]=${limit}`,
+    `players:${limit}:${page}`,
+    `/players?page[number]=${page}&page[size]=${limit}`,
     Boolean(options.bypassCache),
     (raw, slug) => {
       if (!Array.isArray(raw)) return [];
@@ -1068,12 +1072,14 @@ export async function getFifaPlayers(options: {
 
 export async function getFifaTeams(options: {
   limit?: number;
+  page?: number;
   bypassCache?: boolean;
 } = {}): Promise<FifaFetchResult<FifaEntity[]>> {
   const limit = clamp(Math.floor(Number(options.limit) || 50), 1, 100);
+  const page = clamp(Math.floor(Number(options.page) || 1), 1, 100);
   const result = await fetchWithGameFallback<FifaEntity[]>(
-    `teams:${limit}`,
-    `/teams?page[size]=${limit}`,
+    `teams:${limit}:${page}`,
+    `/teams?page[number]=${page}&page[size]=${limit}`,
     Boolean(options.bypassCache),
     (raw, slug) => {
       if (!Array.isArray(raw)) return [];
