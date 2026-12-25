@@ -2399,6 +2399,7 @@ export default function App() {
       '/api/matches/upcoming',
       '/api/matches/history',
       '/api/football-diagnostic',
+      '/api/corners/status',
       '/api/analyses'
     ];
 
@@ -2428,17 +2429,32 @@ export default function App() {
                 setSelectedDateFilter(srvDateKey);
               }
             }
+            const footballConnected =
+              json?.footballData?.connected !== false && json?.footballTokenConfigured !== false;
             setRenderDirectStatus({
-              ok: res.status === 200,
+              ok: res.status === 200 && footballConnected,
               httpStatus: res.status,
+              target: chosenTarget,
+              url: base || 'LOCAL (/api)',
               data: json,
               latencyMs,
               testedAt: formatOuagaSyncClock()
             });
-            if (json?.footballData && json.footballData.connected === false) {
+            if (!footballConnected) {
               epOk = false;
-              epStatus = json.footballData.httpStatus || res.status;
-              msg = `HTTP ${epStatus} • ${json.footballData.message || 'Clé FOOTBALL_DATA_API_KEY non connectée'}`;
+              epStatus = json?.footballData?.httpStatus || res.status;
+              msg = `HTTP ${epStatus} • ${json?.footballData?.message || 'Clé FOOTBALL_DATA_API_KEY non connectée'}`;
+            }
+          }
+          if (ep === '/api/corners/status') {
+            const cornerErr = json?.cacheStats?.lastErrorCode || (json?.configured === false ? 'API_KEY_MISSING' : null);
+            if (json?.success === false || json?.configured === false || cornerErr) {
+              epOk = false;
+              msg = `${cornerErr || 'UNAVAILABLE'} • ${json?.message || 'API-Football v3 indisponible'}`;
+            } else if (json?.connected === true) {
+              msg = `HTTP ${res.status} • API-Football v3 connecté`;
+            } else {
+              msg = `HTTP ${res.status} • Clé présente (non encore testée via /api/corners/diagnostic)`;
             }
           }
           if (msg === `HTTP ${res.status}`) {
@@ -7853,19 +7869,23 @@ export default function App() {
               </div>
 
               {/* Tableau de bord de statut réel */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
                 <div className="bg-[#0b0b0e] border border-[#242016] p-4 rounded-xl">
-                  <div className="text-xs text-gray-400 mb-1">Serveur Render Direct</div>
+                  <div className="text-xs text-gray-400 mb-1">
+                    Cible testée ({renderDirectStatus?.target === 'local' ? 'LOCAL' : 'RENDER'})
+                  </div>
                   {renderDirectStatus ? (
                     <div className={`text-sm font-bold flex items-center gap-1.5 ${renderDirectStatus.ok ? 'text-[#10b981]' : 'text-red-400'}`}>
                       <span className={`w-2.5 h-2.5 rounded-full ${renderDirectStatus.ok ? 'bg-[#10b981]' : 'bg-red-500'}`} />
-                      {renderDirectStatus.ok ? `Répond (HTTP ${renderDirectStatus.httpStatus})` : 'Erreur / Hors ligne'}
+                      {renderDirectStatus.ok
+                        ? `Connecté (HTTP ${renderDirectStatus.httpStatus})`
+                        : `Clé API / Flux en erreur (HTTP ${renderDirectStatus.httpStatus || 0})`}
                     </div>
                   ) : (
                     <div className="text-sm font-bold text-[#f5d77f]">Vérification...</div>
                   )}
                   <div className="text-[11px] text-gray-500 font-mono mt-1 truncate">
-                    https://drabo73-we6c.onrender.com
+                    {renderDirectStatus?.url || 'https://drabo73-we6c.onrender.com'}
                   </div>
                 </div>
 
@@ -7890,24 +7910,66 @@ export default function App() {
                     const label = !serverStatus
                       ? '—'
                       : !hasKey
-                      ? 'Non configurée'
+                      ? 'Absente sur cette cible'
                       : isRejected
-                      ? `Rejetée par football-data.org (HTTP ${fb.httpStatus || 400})`
+                      ? `Rejetée (HTTP ${fb.httpStatus || 400})`
                       : fb?.connected
                       ? 'Valide et connectée (Serveur)'
-                      : 'Configurée (Serveur)';
+                      : 'Configurée (non connectée)';
                     const colorClass = !serverStatus || !hasKey
-                      ? 'text-amber-300'
+                      ? 'text-red-400'
                       : isRejected
                       ? 'text-red-400'
-                      : 'text-[#10b981]';
+                      : fb?.connected
+                      ? 'text-[#10b981]'
+                      : 'text-amber-300';
                     return (
                       <>
                         <div className={`text-sm font-bold ${colorClass}`}>{label}</div>
                         <div className="text-[11px] text-gray-500 mt-1">
                           {isRejected
-                            ? 'Remplacez FOOTBALL_DATA_API_KEY dans Render → Environment (32 caractères sans guillemets ni espaces)'
-                            : 'Strictement côté serveur'}
+                            ? 'Remplacez FOOTBALL_DATA_API_KEY dans Render → Environment (32 hex sans espaces)'
+                            : !hasKey && renderDirectStatus?.target === 'local'
+                              ? 'Local sans clé — basculez sur Render pour le flux réel'
+                              : 'Strictement côté serveur'}
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+
+                <div className="bg-[#0b0b0e] border border-[#242016] p-4 rounded-xl">
+                  <div className="text-xs text-gray-400 mb-1">API_FOOTBALL_KEY (Corners VIP / BF1)</div>
+                  {(() => {
+                    const af = serverStatus?.apiFootball;
+                    const hasKey = Boolean(af?.configured ?? serverStatus?.apiFootballConfigured);
+                    const errCode = af?.lastErrorCode || af?.errorCode || serverStatus?.apiFootballLastErrorCode;
+                    const isConnected = af?.connected === true && !errCode;
+                    const label = !serverStatus
+                      ? '—'
+                      : !hasKey
+                        ? 'Absente sur cette cible'
+                        : errCode === 'ACCOUNT_SUSPENDED'
+                          ? 'Compte suspendu'
+                          : errCode
+                            ? `Erreur (${errCode})`
+                            : isConnected
+                              ? 'Valide et connectée'
+                              : 'Configurée (non testée)';
+                    const colorClass = !serverStatus
+                      ? 'text-gray-400'
+                      : isConnected
+                        ? 'text-[#10b981]'
+                        : !hasKey || errCode
+                          ? 'text-red-400'
+                          : 'text-amber-300';
+                    return (
+                      <>
+                        <div className={`text-sm font-bold ${colorClass}`}>{label}</div>
+                        <div className="text-[11px] text-gray-500 mt-1">
+                          {errCode === 'ACCOUNT_SUSPENDED'
+                            ? 'Réactivez sur dashboard.api-football.com'
+                            : 'Zéro donnée corners inventée'}
                         </div>
                       </>
                     );
@@ -7915,10 +7977,10 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Résultats des 5 endpoints exigés */}
+              {/* Résultats des endpoints exigés */}
               <div className="space-y-2 mb-6">
                 <div className="text-xs font-bold text-[#f5d77f] uppercase tracking-wider">
-                  État réel des 5 endpoints obligatoires :
+                  État réel des endpoints obligatoires (football-data.org V4 &amp; API-Football V3) :
                 </div>
                 {endpointDiagnostics.map((ep) => (
                   <div

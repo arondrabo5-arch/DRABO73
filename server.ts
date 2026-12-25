@@ -665,6 +665,9 @@ app.get('/api/status', async (req, res) => {
     const ownerSession = verifyOwnerBearerToken(req);
     const isOwner = Boolean(ownerSession);
 
+    const cornersStatus = footballService.getCornersProviderStatus();
+    const burkinaStatus = burkinaFasoService.getBurkinaStatusSummary();
+
     res.json({
       status: 'OK',
       success: true,
@@ -681,6 +684,17 @@ app.get('/api/status', async (req, res) => {
       localTimeOuagadougou: footballService.formatOuagadougouTime(new Date()),
       timezone: 'Africa/Ouagadougou',
       footballTokenConfigured: !!apiDiagnostic.footballTokenConfigured,
+      apiFootballConfigured: !!cornersStatus.configured,
+      apiFootballConnected: cornersStatus.connected,
+      apiFootballStatusLabel: cornersStatus.statusLabel,
+      apiFootballLastErrorCode: cornersStatus.errorCode || null,
+      envPresence: {
+        FOOTBALL_DATA_API_KEY: Boolean(process.env.FOOTBALL_DATA_API_KEY && process.env.FOOTBALL_DATA_API_KEY.trim().length > 0),
+        API_FOOTBALL_KEY: Boolean(process.env.API_FOOTBALL_KEY && process.env.API_FOOTBALL_KEY.trim().length > 0),
+        BURKINA_FOOTBALL_API_KEY: Boolean(process.env.BURKINA_FOOTBALL_API_KEY && process.env.BURKINA_FOOTBALL_API_KEY.trim().length > 0),
+        PANDASCORE_API_KEY: Boolean(process.env.PANDASCORE_API_KEY && process.env.PANDASCORE_API_KEY.trim().length > 0),
+        OWNER_ACCESS_CODE: Boolean(process.env.OWNER_ACCESS_CODE && process.env.OWNER_ACCESS_CODE.trim().length > 0),
+      },
       ownerName: OWNER_NAME,
       ownerAlias: OWNER_ALIAS,
       autoPaymentEnabled: false,
@@ -702,6 +716,17 @@ app.get('/api/status', async (req, res) => {
       footballData: {
         hasKey: !!apiDiagnostic.footballTokenConfigured,
         ...apiDiagnostic
+      },
+      apiFootball: {
+        configured: cornersStatus.configured,
+        connected: cornersStatus.connected,
+        statusLabel: cornersStatus.statusLabel,
+        errorCode: cornersStatus.errorCode || null,
+        lastErrorCode: cornersStatus.cacheStats?.lastErrorCode || null,
+        tokenFingerprint: cornersStatus.tokenFingerprint || null,
+        keyLength: cornersStatus.keyLength || 0,
+        hasStrayWhitespace: cornersStatus.hasStrayWhitespace || false,
+        burkinaCode: burkinaStatus?.code || 'BF1'
       }
     });
   } catch (err: any) {
@@ -1693,10 +1718,12 @@ app.delete('/api/vip/coupons/:id', requireOwner, (req, res) => {
  */
 app.get('/api/corners/status', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  const providerStatus = footballService.getCornersProviderStatus();
+  const hasUpstreamError = Boolean(providerStatus.cacheStats?.lastErrorCode);
   return res.json({
-    status: 'OK',
-    success: true,
-    ...footballService.getCornersProviderStatus()
+    status: hasUpstreamError ? 'ERROR' : 'OK',
+    success: !hasUpstreamError,
+    ...providerStatus
   });
 });
 

@@ -3033,20 +3033,85 @@ const cornersRuntimeStats = {
   lastFetchAtUtc: null as string | null,
   lastError: null as string | null,
   lastErrorCode: null as string | null,
+  lastVerifiedConnected: null as boolean | null,
+  lastCheckedAtUtc: null as string | null,
   quotaCurrent: null as number | null,
   quotaLimitDay: null as number | null,
   quotaExhausted: false
 };
 
+export function sanitizeApiFootballKey(rawKey?: string | null): {
+  key: string | null;
+  cleaned: boolean;
+  hasStrayWhitespace: boolean;
+  rawLength: number;
+  length: number;
+  tokenFingerprint: string | null;
+} {
+  if (!rawKey) {
+    return { key: null, cleaned: false, hasStrayWhitespace: false, rawLength: 0, length: 0, tokenFingerprint: null };
+  }
+  const rawStr = String(rawKey);
+  const hasStrayWhitespace = /[\s\u00A0\u200B-\u200D\uFEFF]/.test(rawStr);
+  let val = rawStr.replace(/[\u00A0\u200B-\u200D\uFEFF\r\n\t]+/g, '').trim();
+  const initialVal = val;
+  val = val.replace(/^['"`]+|['"`]+$/g, '').trim();
+  val = val.replace(/^(?:(?:x-apisports-key|x-rapidapi-key|api[-_ ]?football[-_ ]?key|api[-_ ]?key)\s*[:=]\s*|bearer\s+)/i, '').trim();
+  val = val.replace(/^['"`]+|['"`]+$/g, '').trim();
+  const isPlaceholder = !val || /^<(.*)>$/.test(val) || /^(?:MY_API_KEY|YOUR_API_KEY|CHANGE_ME|REPLACE_ME)$/i.test(val);
+  if (isPlaceholder || val.length < 16) {
+    return { key: null, cleaned: val !== initialVal, hasStrayWhitespace, rawLength: rawStr.length, length: 0, tokenFingerprint: null };
+  }
+  return {
+    key: val,
+    cleaned: val !== initialVal,
+    hasStrayWhitespace,
+    rawLength: rawStr.length,
+    length: val.length,
+    tokenFingerprint: computeTokenFingerprint(val)
+  };
+}
+
+function resolveApiFootballKeyMeta() {
+  return sanitizeApiFootballKey(process.env.API_FOOTBALL_KEY);
+}
+
 /**
  * Retourne l'état de la source externe réelle de statistiques de corners (sans exposer aucune clé).
  */
 export function getCornersProviderStatus() {
-  const rawKey = String(process.env.API_FOOTBALL_KEY || '').trim();
-  const isValidConfigured = rawKey.length >= 16 && !/^<(.*)>$/.test(rawKey) && rawKey !== 'MY_API_KEY';
+  const keyMeta = resolveApiFootballKeyMeta();
+  const isValidConfigured = Boolean(keyMeta.key);
   const baseUrl = String(process.env.API_FOOTBALL_BASE_URL || 'https://v3.football.api-sports.io').trim().replace(/\/+$/, '');
+  const hasUpstreamError = Boolean(cornersRuntimeStats.lastErrorCode);
+  const statusLabel = !isValidConfigured
+    ? 'DONNÉES INDISPONIBLES'
+    : hasUpstreamError
+      ? 'DONNÉES INDISPONIBLES'
+      : cornersRuntimeStats.lastVerifiedConnected === true
+        ? 'CONNECTÉ'
+        : 'CONFIGURÉ (non testé)';
+  const message = !isValidConfigured
+    ? 'DONNÉES INDISPONIBLES : football-data.org API V4 ne fournit pas les statistiques de corners. Configurez API_FOOTBALL_KEY côté serveur (Render) pour activer la source réelle API-Football v3.'
+    : cornersRuntimeStats.lastErrorCode === 'ACCOUNT_SUSPENDED'
+      ? 'DONNÉES INDISPONIBLES : compte API-Football v3 suspendu. Vérifiez ou réactivez l’abonnement sur dashboard.api-football.com puis mettez à jour API_FOOTBALL_KEY sur Render.'
+      : hasUpstreamError
+        ? `DONNÉES INDISPONIBLES : erreur API-Football v3 (${cornersRuntimeStats.lastErrorCode})${cornersRuntimeStats.lastError ? ` — ${cornersRuntimeStats.lastError}` : ''}.`
+        : cornersRuntimeStats.lastVerifiedConnected === true
+          ? 'Connexion API-Football v3 vérifiée côté serveur pour les statistiques réelles de corners (cache 30 min actif).'
+          : 'Clé API_FOOTBALL_KEY présente côté serveur (connexion réelle non encore testée — lancez /api/corners/diagnostic?refresh=1).';
+
   return {
     configured: isValidConfigured,
+    keyPresent: isValidConfigured,
+    keyLength: keyMeta.length,
+    rawLength: keyMeta.rawLength,
+    hasStrayWhitespace: keyMeta.hasStrayWhitespace,
+    hadQuotesOrPrefixCleaned: keyMeta.cleaned,
+    tokenFingerprint: keyMeta.tokenFingerprint,
+    connected: isValidConfigured && !hasUpstreamError ? cornersRuntimeStats.lastVerifiedConnected : false,
+    statusLabel,
+    errorCode: !isValidConfigured ? 'API_KEY_MISSING' : cornersRuntimeStats.lastErrorCode,
     provider: isValidConfigured ? 'API-Football v3' : null,
     recommendedSource: 'API-Football v3 (v3.football.api-sports.io)',
     envVarName: 'API_FOOTBALL_KEY',
@@ -3058,6 +3123,7 @@ export function getCornersProviderStatus() {
       apiCalls: cornersRuntimeStats.apiCalls,
       cacheHits: cornersRuntimeStats.cacheHits,
       lastFetchAtUtc: cornersRuntimeStats.lastFetchAtUtc,
+      lastCheckedAtUtc: cornersRuntimeStats.lastCheckedAtUtc,
       lastError: cornersRuntimeStats.lastError,
       lastErrorCode: cornersRuntimeStats.lastErrorCode,
       quotaCurrent: cornersRuntimeStats.quotaCurrent,
@@ -3079,9 +3145,7 @@ export function getCornersProviderStatus() {
       'Plus de 11.5 corners',
       'Moins de 11.5 corners'
     ],
-    message: isValidConfigured
-      ? 'Source réelle API-Football v3 configurée côté serveur pour les statistiques historiques de corners (cache 30 min actif).'
-      : 'DONNÉES INDISPONIBLES : football-data.org API V4 ne fournit pas les statistiques de corners. Configurez API_FOOTBALL_KEY côté serveur (Render) pour activer la source réelle API-Football v3.'
+    message
   };
 }
 
@@ -3181,9 +3245,10 @@ export async function fetchExternalCornersSamples(
   awayTeamName: string,
   options?: { bypassCache?: boolean }
 ): Promise<ExternalCornersFetchResult | null> {
+  const keyMeta = resolveApiFootballKeyMeta();
+  const apiKey = keyMeta.key;
+  if (!apiKey) return null;
   const status = getCornersProviderStatus();
-  if (!status.configured) return null;
-  const apiKey = String(process.env.API_FOOTBALL_KEY || '').trim();
 
   const safeFetchJson = async (url: string): Promise<{ data: any | null; errorCode: string | null; errorMessage: string | null; transient: boolean }> => {
     const ctrl = new AbortController();
@@ -3436,14 +3501,23 @@ export async function fetchExternalCornersSamples(
  * Vérifie la connexion réelle (/status), le quota restant et optionnellement les corners reçus pour 2 équipes (?home=...&away=...).
  */
 export async function diagnoseCornersProvider(options?: { home?: string; away?: string; bypassCache?: boolean }) {
+  const keyMeta = resolveApiFootballKeyMeta();
   const providerMeta = getCornersProviderStatus();
   const checkedAtUtc = new Date().toISOString();
-  if (!providerMeta.configured) {
+  if (!keyMeta.key) {
+    cornersRuntimeStats.lastVerifiedConnected = false;
+    cornersRuntimeStats.lastCheckedAtUtc = checkedAtUtc;
     return {
-      status: 'OK',
-      success: true,
+      status: 'UNAVAILABLE',
+      success: false,
       connected: false,
       configured: false,
+      keyPresent: false,
+      keyLength: 0,
+      rawLength: keyMeta.rawLength,
+      hasStrayWhitespace: keyMeta.hasStrayWhitespace,
+      hadQuotesOrPrefixCleaned: keyMeta.cleaned,
+      tokenFingerprint: null,
       statusLabel: 'DONNÉES INDISPONIBLES',
       errorCode: 'API_KEY_MISSING',
       provider: null,
@@ -3451,19 +3525,22 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
       envVarName: 'API_FOOTBALL_KEY',
       primarySource: providerMeta.primarySource,
       cacheTtlMinutes: providerMeta.cacheTtlMinutes,
-      cacheStats: providerMeta.cacheStats,
+      cacheStats: getCornersProviderStatus().cacheStats,
       checkedAtUtc,
-      message: 'API_FOOTBALL_KEY absente sur le serveur Render. Aucune requête envoyée à API-Football v3 et aucune donnée de corners inventée.'
+      message: 'API_FOOTBALL_KEY absente sur le serveur. Aucune requête envoyée à API-Football v3 et aucune donnée de corners inventée.'
     };
   }
 
-  const apiKey = String(process.env.API_FOOTBALL_KEY || '').trim();
+  const apiKey = keyMeta.key;
   let upstreamStatus: any = null;
   let connected = false;
   let statusError: string | null = null;
   let statusErrorCode: string | null = null;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 7000);
+  cornersRuntimeStats.apiCalls++;
+  cornersRuntimeStats.lastFetchAtUtc = checkedAtUtc;
+  cornersRuntimeStats.lastCheckedAtUtc = checkedAtUtc;
   try {
     const resp = await fetch(`${providerMeta.baseUrl}/status`, {
       headers: { 'x-apisports-key': apiKey },
@@ -3483,6 +3560,11 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
       if (quotaExhausted) {
         statusErrorCode = 'QUOTA_EXCEEDED';
         statusError = `Quota journalier API-Football v3 épuisé (${current}/${limitDay}).`;
+        cornersRuntimeStats.lastErrorCode = statusErrorCode;
+        cornersRuntimeStats.lastError = statusError;
+      } else {
+        cornersRuntimeStats.lastErrorCode = null;
+        cornersRuntimeStats.lastError = null;
       }
       upstreamStatus = {
         httpStatus: resp.status,
@@ -3498,6 +3580,9 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
       const cls = classifyApiFootballError(resp.status, apiErrText);
       statusErrorCode = cls.code;
       statusError = cls.message;
+      cornersRuntimeStats.lastErrorCode = cls.code;
+      cornersRuntimeStats.lastError = cls.message;
+      if (cls.code === 'QUOTA_EXCEEDED') cornersRuntimeStats.quotaExhausted = true;
       upstreamStatus = {
         httpStatus: resp.status,
         ...(apiErrText ? { errors: json?.errors } : {})
@@ -3506,9 +3591,12 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
   } catch (err: any) {
     statusErrorCode = 'NETWORK_ERROR';
     statusError = err?.name === 'AbortError' ? 'Timeout 7s vers API-Football v3 (/status).' : (err?.message || 'NETWORK_ERROR');
+    cornersRuntimeStats.lastErrorCode = statusErrorCode;
+    cornersRuntimeStats.lastError = statusError;
   } finally {
     clearTimeout(timer);
   }
+  cornersRuntimeStats.lastVerifiedConnected = connected;
 
   let sampleCheck: any = null;
   const home = String(options?.home || '').trim();
@@ -3538,10 +3626,17 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
   }
 
   return {
-    status: 'OK',
-    success: true,
+    status: connected ? 'OK' : 'ERROR',
+    success: connected,
     connected,
     configured: true,
+    keyPresent: true,
+    keyLength: keyMeta.length,
+    rawLength: keyMeta.rawLength,
+    hasStrayWhitespace: keyMeta.hasStrayWhitespace,
+    hadQuotesOrPrefixCleaned: keyMeta.cleaned,
+    tokenFingerprint: keyMeta.tokenFingerprint,
+    statusLabel: connected ? 'CONNECTÉ' : 'DONNÉES INDISPONIBLES',
     provider: 'API-Football v3',
     envVarName: 'API_FOOTBALL_KEY',
     primarySource: providerMeta.primarySource,
