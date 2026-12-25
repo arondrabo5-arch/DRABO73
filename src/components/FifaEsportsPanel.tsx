@@ -164,13 +164,18 @@ interface FifaDiagnosticPayload {
   provider?: string;
   envVarUsed?: string | null;
   errorCode?: string | null;
+  error?: string | null;
   statusLabel?: string;
   message?: string;
   note?: string;
   gameSlugUsed?: string | null;
   checkedAtUtc?: string;
+  lastSuccessSyncAtUtc?: string | null;
   sampleCount?: number;
   counts?: { upcoming: number; running: number; past: number };
+  rateLimit?: { limit: number | null; remaining: number | null; cooldownActive?: boolean };
+  pagination?: { cacheTtlMinutes?: number; lastTotalHeader?: number | null; lastPageHeader?: number | null; lastPerPageHeader?: number | null };
+  requestsCount?: number;
   endpoints?: Record<string, string>;
   dataPolicy?: string;
   cached?: boolean;
@@ -453,6 +458,8 @@ export function FifaEsportsPanel({
   const [teams, setTeams] = useState<FifaEntity[]>([]);
   const [competitions, setCompetitions] = useState<FifaCompetition[]>([]);
   const [historyResults, setHistoryResults] = useState<FifaMatch[]>([]);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [performances, setPerformances] = useState<FifaTeamPerformance[]>([]);
   const [diagnostic, setDiagnostic] = useState<FifaDiagnosticPayload | null>(null);
 
@@ -656,7 +663,7 @@ export function FifaEsportsPanel({
       setLoading(true);
       setErrorMsg(null);
       try {
-        const res = await fetchJson(`/api/fifa/history?limit=60${refresh ? '&refresh=1' : ''}`);
+        const res = await fetchJson(`/api/fifa/history?page=${historyPage}&per_page=50${refresh ? '&refresh=1' : ''}`);
         if (res.status !== 404 && res.data && res.data.error !== 'NOT_FOUND') {
           const data = res.data;
           setAvailable(Boolean(data?.available));
@@ -664,24 +671,25 @@ export function FifaEsportsPanel({
           setStatusMessage(String(data?.message || ''));
           setReasonCode(data?.reasonCode ?? null);
           if (data?.access) setAccess(data.access);
-          setHistoryResults(
-            Array.isArray(data?.results)
-              ? data.results.map(normalizeAnyFifaMatch).filter((m: FifaMatch | null): m is FifaMatch => m !== null)
-              : [],
-          );
+          const normResults = Array.isArray(data?.results)
+            ? data.results.map(normalizeAnyFifaMatch).filter((m: FifaMatch | null): m is FifaMatch => m !== null)
+            : [];
+          setHistoryResults(normResults);
+          setHasMoreHistory(typeof data?.hasMore === 'boolean' ? data.hasMore : normResults.length >= 50);
           setPerformances(Array.isArray(data?.performances) ? data.performances : []);
           return;
         }
-        const past = await loadMatchesByModes(['past'], refresh);
+        const past = await loadMatchesByModes(['past'], refresh, historyPage, 50);
         const scored = past.merged.filter((m) => m.isOfficialScore);
         setAvailable(past.anyOk);
         setReasonCode(past.anyOk ? null : past.lastError);
         setHistoryResults(scored);
+        setHasMoreHistory(past.anyHasMore);
         setPerformances(deriveRealPerformancesFromMatches(scored));
         setStatusLabel(past.anyOk ? 'DONNÉES RÉELLES' : 'DONNÉES INDISPONIBLES');
         setStatusMessage(
           past.anyOk
-            ? `${scored.length} résultat(s) officiel(s) EA SPORTS FC / FIFA chargé(s) depuis PandaScore.`
+            ? `${scored.length} résultat(s) officiel(s) EA SPORTS FC / FIFA chargé(s) depuis PandaScore (page ${historyPage}).`
             : past.lastMsg,
         );
       } catch (err) {
@@ -690,7 +698,7 @@ export function FifaEsportsPanel({
         setLoading(false);
       }
     },
-    [fetchJson, loadMatchesByModes],
+    [fetchJson, loadMatchesByModes, historyPage],
   );
 
   const runDiagnostic = useCallback(
@@ -739,8 +747,12 @@ export function FifaEsportsPanel({
       (m) =>
         m.name.toLowerCase().includes(q) ||
         m.leagueName.toLowerCase().includes(q) ||
+        (m.serieName || '').toLowerCase().includes(q) ||
+        (m.tournamentName || '').toLowerCase().includes(q) ||
         m.homeTeam.name.toLowerCase().includes(q) ||
-        m.awayTeam.name.toLowerCase().includes(q),
+        m.awayTeam.name.toLowerCase().includes(q) ||
+        (m.homeTeam.acronym || '').toLowerCase().includes(q) ||
+        (m.awayTeam.acronym || '').toLowerCase().includes(q),
     );
   }, [matches, searchQuery]);
 
@@ -1341,6 +1353,27 @@ export function FifaEsportsPanel({
                 ))}
               </div>
             )}
+            {available && (historyPage > 1 || hasMoreHistory) && (
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#262115] text-[11px]">
+                <button
+                  type="button"
+                  disabled={loading || historyPage <= 1}
+                  onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                >
+                  ← Précédent
+                </button>
+                <span className="text-gray-400 font-mono">Page {historyPage}</span>
+                <button
+                  type="button"
+                  disabled={loading || !hasMoreHistory}
+                  onClick={() => setHistoryPage((p) => p + 1)}
+                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                >
+                  Suivant →
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="bg-[#101015] border border-[#2d2719] rounded-2xl p-4 space-y-3">
@@ -1397,7 +1430,7 @@ export function FifaEsportsPanel({
             <div>
               <h3 className="text-sm font-black text-[#f5d77f]">Diagnostic PandaScore REST API (EA SPORTS FC / FIFA)</h3>
               <p className="text-xs text-gray-400">
-                La clé <code className="text-white">PANDASCORE_TOKEN</code> / <code className="text-white">PANDASCORE_API_KEY</code> reste exclusivement côté serveur (Render / Settings &gt; Secrets). Elle n’est jamais exposée dans le navigateur, Android ni GitHub.
+                La clé <code className="text-white">PANDA_SCORE_API_KEY</code> / <code className="text-white">PANDASCORE_API_KEY</code> / <code className="text-white">PANDASCORE_TOKEN</code> reste exclusivement côté serveur (Render / Settings &gt; Secrets). Elle n’est jamais exposée dans le navigateur, Android ni GitHub.
               </p>
             </div>
             <button
@@ -1418,7 +1451,7 @@ export function FifaEsportsPanel({
             </div>
             <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3">
               <div className="text-[10px] text-gray-400">Connexion réelle</div>
-              <div className={`font-black mt-0.5 ${diagnostic?.connected ? 'text-emerald-300' : 'text-amber-300'}`}>
+              <div className={`font-black mt-0.5 ${diagnostic?.connected ? 'text-emerald-300' : 'text-red-400'}`}>
                 {diagnostic?.connected ? 'CONNECTÉE' : 'INDISPONIBLE'}
               </div>
             </div>
@@ -1428,7 +1461,38 @@ export function FifaEsportsPanel({
             </div>
             <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3">
               <div className="text-[10px] text-gray-400">Variable serveur</div>
-              <div className="font-mono font-bold text-white mt-0.5">{diagnostic?.envVarUsed || 'PANDASCORE_TOKEN / PANDASCORE_API_KEY'}</div>
+              <div className="font-mono font-bold text-white mt-0.5">{diagnostic?.envVarUsed || 'PANDA_SCORE_API_KEY / PANDASCORE_API_KEY'}</div>
+            </div>
+            <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3">
+              <div className="text-[10px] text-gray-400">Matchs lus (À venir / Live / Terminés)</div>
+              <div className="font-mono font-black text-white mt-0.5">
+                {diagnostic?.counts
+                  ? `${diagnostic.counts.upcoming} / ${diagnostic.counts.running} / ${diagnostic.counts.past}`
+                  : '—'}
+              </div>
+            </div>
+            <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3">
+              <div className="text-[10px] text-gray-400">Dernière synchro réussie</div>
+              <div className="font-mono font-bold text-emerald-300 mt-0.5 text-[11px]">
+                {diagnostic?.lastSuccessSyncAtUtc ? formatOuagaDateTime(diagnostic.lastSuccessSyncAtUtc) : 'Aucune'}
+              </div>
+            </div>
+            <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3">
+              <div className="text-[10px] text-gray-400">Limite requêtes (PandaScore)</div>
+              <div className="font-mono font-bold text-white mt-0.5">
+                {diagnostic?.rateLimit?.remaining !== null && diagnostic?.rateLimit?.remaining !== undefined
+                  ? `${diagnostic.rateLimit.remaining}${diagnostic.rateLimit.limit ? ` / ${diagnostic.rateLimit.limit}` : ''}`
+                  : 'N/D'}
+                {diagnostic?.rateLimit?.cooldownActive ? ' (pause 429)' : ''}
+              </div>
+            </div>
+            <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3">
+              <div className="text-[10px] text-gray-400">Pagination / Cache</div>
+              <div className="font-mono font-bold text-white mt-0.5">
+                {diagnostic?.pagination?.lastTotalHeader !== null && diagnostic?.pagination?.lastTotalHeader !== undefined
+                  ? `${diagnostic.pagination.lastTotalHeader} total • cache ${diagnostic.pagination.cacheTtlMinutes ?? 15} min`
+                  : `Cache ${diagnostic?.pagination?.cacheTtlMinutes ?? 15} min`}
+              </div>
             </div>
           </div>
 
@@ -1440,9 +1504,9 @@ export function FifaEsportsPanel({
             <code className="text-white">/api/fifa/matches/past</code>
           </div>
 
-          {diagnostic?.message && (
+          {(diagnostic?.message || diagnostic?.error) && (
             <div className="bg-[#16140e] border border-[#3a2f18] rounded-xl p-3 text-xs text-gray-200">
-              {diagnostic.message}
+              {diagnostic.message || diagnostic.error}
             </div>
           )}
         </div>

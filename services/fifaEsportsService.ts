@@ -213,6 +213,19 @@ interface CacheEntry<T> {
 const apiCache = new Map<string, CacheEntry<unknown>>();
 let rateLimitCooldownUntil = 0;
 
+const fifaRuntimeStats = {
+  lastSuccessSyncAtUtc: null as string | null,
+  lastErrorCode: null as string | null,
+  lastErrorMessage: null as string | null,
+  lastHttpStatus: null as number | null,
+  rateLimitLimit: null as number | null,
+  rateLimitRemaining: null as number | null,
+  lastTotalHeader: null as number | null,
+  lastPageHeader: null as number | null,
+  lastPerPageHeader: null as number | null,
+  requestsCount: 0,
+};
+
 function round1(val: number): number {
   return Math.round(val * 10) / 10;
 }
@@ -244,6 +257,7 @@ export function sanitizePandaScoreKey(rawInput?: string | null): FifaKeyInfo {
     : [
         ['PANDASCORE_TOKEN', process.env.PANDASCORE_TOKEN],
         ['PANDASCORE_API_KEY', process.env.PANDASCORE_API_KEY],
+        ['PANDA_SCORE_API_KEY', process.env.PANDA_SCORE_API_KEY],
         ['FIFA_ESPORTS_API_KEY', process.env.FIFA_ESPORTS_API_KEY],
       ];
 
@@ -255,7 +269,7 @@ export function sanitizePandaScoreKey(rawInput?: string | null): FifaKeyInfo {
       .trim()
       .replace(/^["'`]+|["'`]+$/g, '')
       .trim()
-      .replace(/^(?:Bearer\s+|Authorization\s*:\s*Bearer\s+|PANDASCORE_TOKEN\s*=\s*|PANDASCORE_API_KEY\s*=\s*|FIFA_ESPORTS_API_KEY\s*=\s*)/i, '')
+      .replace(/^(?:Bearer\s+|Authorization\s*:\s*Bearer\s+|PANDASCORE_TOKEN\s*=\s*|PANDASCORE_API_KEY\s*=\s*|PANDA_SCORE_API_KEY\s*=\s*|FIFA_ESPORTS_API_KEY\s*=\s*)/i, '')
       .replace(/^["'`]+|["'`]+$/g, '')
       .replace(/\s+/g, '')
       .trim();
@@ -293,7 +307,7 @@ export function getFifaProviderStatus(): FifaProviderStatus {
     statusLabel: keyInfo.key ? 'SOURCE CONFIGURÉE' : 'DONNÉES INDISPONIBLES',
     note: keyInfo.key
       ? `Clé serveur PandaScore détectée via ${keyInfo.envVarUsed} (jamais exposée au client). Cache 15 min actif.`
-      : 'Aucune clé serveur PANDASCORE_TOKEN / PANDASCORE_API_KEY (ou FIFA_ESPORTS_API_KEY) configurée. Ajoutez-la dans Render / Settings > Secrets pour activer les matchs réels EA SPORTS FC / FIFA.',
+      : 'Aucune clé serveur PANDA_SCORE_API_KEY / PANDASCORE_API_KEY / PANDASCORE_TOKEN (ou FIFA_ESPORTS_API_KEY) configurée. Ajoutez-la dans Render / Settings > Secrets pour activer les matchs réels EA SPORTS FC / FIFA.',
   };
 }
 
@@ -793,6 +807,7 @@ async function fetchPandaScoreJson(
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
+  fifaRuntimeStats.requestsCount += 1;
   try {
     const resp = await fetch(`${PANDASCORE_BASE_URL}${apiPath}`, {
       method: 'GET',
@@ -804,8 +819,28 @@ async function fetchPandaScoreJson(
       signal: controller.signal,
     });
 
+    fifaRuntimeStats.lastHttpStatus = resp.status;
+    const parseHeaderInt = (name: string): number | null => {
+      const raw = resp.headers.get(name);
+      if (raw === null || raw.trim() === '') return null;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : null;
+    };
+    const rlLimit = parseHeaderInt('x-rate-limit-limit');
+    const rlRem = parseHeaderInt('x-rate-limit-remaining');
+    const xTotal = parseHeaderInt('x-total');
+    const xPage = parseHeaderInt('x-page');
+    const xPerPage = parseHeaderInt('x-per-page');
+    if (rlLimit !== null) fifaRuntimeStats.rateLimitLimit = rlLimit;
+    if (rlRem !== null) fifaRuntimeStats.rateLimitRemaining = rlRem;
+    if (xTotal !== null) fifaRuntimeStats.lastTotalHeader = xTotal;
+    if (xPage !== null) fifaRuntimeStats.lastPageHeader = xPage;
+    if (xPerPage !== null) fifaRuntimeStats.lastPerPageHeader = xPerPage;
+
     if (resp.status === 429) {
       rateLimitCooldownUntil = Date.now() + 60_000;
+      fifaRuntimeStats.lastErrorCode = 'RATE_LIMIT_EXCEEDED';
+      fifaRuntimeStats.lastErrorMessage = 'Limite de requêtes PandaScore atteinte (HTTP 429).';
       return {
         ok: false,
         status: 429,
@@ -824,46 +859,62 @@ async function fetchPandaScoreJson(
     }
 
     if (resp.status === 401 || resp.status === 403) {
+      const msg = parsed?.error || 'Clé PandaScore invalide ou non autorisée pour cet endpoint.';
+      fifaRuntimeStats.lastErrorCode = 'INVALID_API_KEY';
+      fifaRuntimeStats.lastErrorMessage = msg;
       return {
         ok: false,
         status: resp.status,
         data: parsed,
         errorCode: 'INVALID_API_KEY',
-        message: parsed?.error || 'Clé PandaScore invalide ou non autorisée pour cet endpoint.',
+        message: msg,
       };
     }
 
     if (resp.status === 404) {
+      const msg = `Endpoint PandaScore introuvable (${apiPath}).`;
+      fifaRuntimeStats.lastErrorCode = 'ENDPOINT_NOT_FOUND';
+      fifaRuntimeStats.lastErrorMessage = msg;
       return {
         ok: false,
         status: 404,
         data: parsed,
         errorCode: 'ENDPOINT_NOT_FOUND',
-        message: `Endpoint PandaScore introuvable (${apiPath}).`,
+        message: msg,
       };
     }
 
     if (!resp.ok) {
+      const msg = parsed?.error || `Erreur PandaScore HTTP ${resp.status}.`;
+      fifaRuntimeStats.lastErrorCode = `HTTP_${resp.status}`;
+      fifaRuntimeStats.lastErrorMessage = msg;
       return {
         ok: false,
         status: resp.status,
         data: parsed,
         errorCode: `HTTP_${resp.status}`,
-        message: parsed?.error || `Erreur PandaScore HTTP ${resp.status}.`,
+        message: msg,
       };
     }
 
+    fifaRuntimeStats.lastSuccessSyncAtUtc = new Date().toISOString();
+    fifaRuntimeStats.lastErrorCode = null;
+    fifaRuntimeStats.lastErrorMessage = null;
     return { ok: true, status: resp.status, data: parsed, errorCode: null, message: 'OK' };
   } catch (err: any) {
     const isAbort = err?.name === 'AbortError';
+    const errCode = isAbort ? 'UPSTREAM_TIMEOUT' : 'NETWORK_ERROR';
+    const msg = isAbort
+      ? 'Délai dépassé lors de la connexion à PandaScore.'
+      : 'Impossible de joindre PandaScore API actuellement.';
+    fifaRuntimeStats.lastErrorCode = errCode;
+    fifaRuntimeStats.lastErrorMessage = msg;
     return {
       ok: false,
       status: isAbort ? 504 : 502,
       data: null,
-      errorCode: isAbort ? 'UPSTREAM_TIMEOUT' : 'NETWORK_ERROR',
-      message: isAbort
-        ? 'Délai dépassé lors de la connexion à PandaScore.'
-        : 'Impossible de joindre PandaScore API actuellement.',
+      errorCode: errCode,
+      message: msg,
     };
   } finally {
     clearTimeout(timeout);
@@ -1009,14 +1060,64 @@ export async function getFifaMatches(options: {
   const type = options.type || 'all';
   const limit = clamp(Math.floor(Number(options.limit) || 40), 1, 100);
   const page = clamp(Math.floor(Number(options.page) || 1), 1, 100);
+
+  if (type === 'all') {
+    const [runningRes, upcomingRes, pastRes] = await Promise.all([
+      getFifaMatches({ type: 'running', limit, page, bypassCache: options.bypassCache }),
+      getFifaMatches({ type: 'upcoming', limit, page, bypassCache: options.bypassCache }),
+      getFifaMatches({ type: 'past', limit, page, bypassCache: options.bypassCache }),
+    ]);
+    const anyAvailable = runningRes.available || upcomingRes.available || pastRes.available;
+    const baseRes = pastRes.available ? pastRes : (upcomingRes.available ? upcomingRes : runningRes);
+    const seen = new Set<number>();
+    const merged: FifaMatchRecord[] = [];
+    for (const pool of [runningRes.data, upcomingRes.data, pastRes.data]) {
+      for (const m of pool) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          merged.push(m);
+        }
+      }
+    }
+    const statusOrder: Record<FifaMatchRecord['status'], number> = {
+      running: 0,
+      not_started: 1,
+      finished: 2,
+      postponed: 3,
+      canceled: 4,
+      unknown: 5,
+    };
+    merged.sort((a, b) => {
+      const oa = statusOrder[a.status] ?? 5;
+      const ob = statusOrder[b.status] ?? 5;
+      if (oa !== ob) return oa - ob;
+      const ta = a.beginAt ? Date.parse(a.beginAt) : 0;
+      const tb = b.beginAt ? Date.parse(b.beginAt) : 0;
+      // À venir: plus proche d'abord; En cours/Terminés: plus récent d'abord
+      return a.status === 'not_started' ? ta - tb : tb - ta;
+    });
+    return {
+      ...baseRes,
+      status: anyAvailable ? 'OK' : 'UNAVAILABLE',
+      success: anyAvailable,
+      available: anyAvailable,
+      statusLabel: anyAvailable
+        ? (merged.length > 0 ? 'DONNÉES RÉELLES' : 'AUCUN MATCH ACTUELLEMENT')
+        : 'DONNÉES INDISPONIBLES',
+      reasonCode: anyAvailable ? null : (pastRes.reasonCode || upcomingRes.reasonCode || runningRes.reasonCode),
+      message: anyAvailable
+        ? `Données réelles fusionnées PandaScore (/${baseRes.gameSlugUsed || FIFA_FALLBACK_GAME_SLUG}) : ${runningRes.data.length} en cours, ${upcomingRes.data.length} à venir, ${pastRes.data.length} terminé(s) (page ${page}).`
+        : (pastRes.message || upcomingRes.message),
+      data: merged,
+    };
+  }
+
   const subPath =
     type === 'upcoming'
       ? `/matches/upcoming?page[number]=${page}&page[size]=${limit}`
       : type === 'running'
         ? `/matches/running?page[number]=${page}&page[size]=${limit}`
-        : type === 'past'
-          ? `/matches/past?page[number]=${page}&page[size]=${limit}`
-          : `/matches?sort=-begin_at&page[number]=${page}&page[size]=${limit}`;
+        : `/matches/past?page[number]=${page}&page[size]=${limit}`;
 
   const result = await fetchWithGameFallback<FifaMatchRecord[]>(
     `matches:${type}:${limit}:${page}`,
@@ -1124,7 +1225,7 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
   if (!status.configured) {
     return {
       status: 'UNAVAILABLE',
-      success: true,
+      success: false,
       connected: false,
       configured: false,
       keyConfigured: false,
@@ -1132,9 +1233,23 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
       game: 'EA SPORTS FC / FIFA',
       envVarUsed: null,
       errorCode: 'API_KEY_MISSING',
+      error: status.note,
       statusLabel: 'DONNÉES INDISPONIBLES',
       message: status.note,
       gameSlugUsed: null,
+      lastSuccessSyncAtUtc: fifaRuntimeStats.lastSuccessSyncAtUtc,
+      rateLimit: {
+        limit: fifaRuntimeStats.rateLimitLimit,
+        remaining: fifaRuntimeStats.rateLimitRemaining,
+        cooldownActive: Date.now() < rateLimitCooldownUntil,
+      },
+      pagination: {
+        cacheTtlMinutes: status.cacheTtlMinutes,
+        lastTotalHeader: fifaRuntimeStats.lastTotalHeader,
+        lastPageHeader: fifaRuntimeStats.lastPageHeader,
+        lastPerPageHeader: fifaRuntimeStats.lastPerPageHeader,
+      },
+      requestsCount: fifaRuntimeStats.requestsCount,
       endpoints,
       dataPolicy,
       checkedAtUtc,
@@ -1143,9 +1258,9 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
   }
 
   const [upcomingProbe, runningProbe, pastProbe] = await Promise.all([
-    getFifaMatches({ type: 'upcoming', limit: 5, bypassCache: options.bypassCache }),
-    getFifaMatches({ type: 'running', limit: 5, bypassCache: options.bypassCache }),
-    getFifaMatches({ type: 'past', limit: 10, bypassCache: options.bypassCache }),
+    getFifaMatches({ type: 'upcoming', limit: 25, bypassCache: options.bypassCache }),
+    getFifaMatches({ type: 'running', limit: 25, bypassCache: options.bypassCache }),
+    getFifaMatches({ type: 'past', limit: 50, bypassCache: options.bypassCache }),
   ]);
 
   const anyAvailable = upcomingProbe.available || runningProbe.available || pastProbe.available;
@@ -1156,8 +1271,8 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
   const totalSample = upcomingProbe.data.length + runningProbe.data.length + pastProbe.data.length;
 
   return {
-    status: anyAvailable ? 'OK' : 'UNAVAILABLE',
-    success: true,
+    status: anyAvailable ? 'OK' : 'ERROR',
+    success: anyAvailable,
     connected: anyAvailable,
     configured: true,
     keyConfigured: true,
@@ -1165,11 +1280,12 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
     game: 'EA SPORTS FC / FIFA',
     envVarUsed: status.envVarUsed,
     errorCode: firstError,
+    error: !anyAvailable ? (pastProbe.message || upcomingProbe.message) : null,
     statusLabel: anyAvailable
       ? (totalSample > 0 ? 'DONNÉES RÉELLES' : 'AUCUN MATCH ACTUELLEMENT')
       : 'DONNÉES INDISPONIBLES',
     message: anyAvailable
-      ? `Connexion PandaScore réussie (/${slugUsed}) — ${upcomingProbe.data.length} à venir, ${runningProbe.data.length} en cours, ${pastProbe.data.length} récent(s) lu(s).`
+      ? `Connexion PandaScore réussie (/${slugUsed}) — ${upcomingProbe.data.length} à venir, ${runningProbe.data.length} en cours, ${pastProbe.data.length} terminé(s) lu(s).`
       : (pastProbe.message || upcomingProbe.message),
     gameSlugUsed: slugUsed,
     sampleCount: totalSample,
@@ -1178,6 +1294,19 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
       running: runningProbe.data.length,
       past: pastProbe.data.length,
     },
+    lastSuccessSyncAtUtc: fifaRuntimeStats.lastSuccessSyncAtUtc,
+    rateLimit: {
+      limit: fifaRuntimeStats.rateLimitLimit,
+      remaining: fifaRuntimeStats.rateLimitRemaining,
+      cooldownActive: Date.now() < rateLimitCooldownUntil,
+    },
+    pagination: {
+      cacheTtlMinutes: status.cacheTtlMinutes,
+      lastTotalHeader: fifaRuntimeStats.lastTotalHeader,
+      lastPageHeader: fifaRuntimeStats.lastPageHeader,
+      lastPerPageHeader: fifaRuntimeStats.lastPerPageHeader,
+    },
+    requestsCount: fifaRuntimeStats.requestsCount,
     cached: Boolean(pastProbe.cached && upcomingProbe.cached),
     endpoints,
     dataPolicy,

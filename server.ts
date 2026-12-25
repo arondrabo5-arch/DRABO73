@@ -692,7 +692,11 @@ app.get('/api/status', async (req, res) => {
         FOOTBALL_DATA_API_KEY: Boolean(process.env.FOOTBALL_DATA_API_KEY && process.env.FOOTBALL_DATA_API_KEY.trim().length > 0),
         API_FOOTBALL_KEY: Boolean(process.env.API_FOOTBALL_KEY && process.env.API_FOOTBALL_KEY.trim().length > 0),
         BURKINA_FOOTBALL_API_KEY: Boolean(process.env.BURKINA_FOOTBALL_API_KEY && process.env.BURKINA_FOOTBALL_API_KEY.trim().length > 0),
-        PANDASCORE_API_KEY: Boolean(process.env.PANDASCORE_API_KEY && process.env.PANDASCORE_API_KEY.trim().length > 0),
+        PANDASCORE_API_KEY: Boolean(
+          (process.env.PANDASCORE_API_KEY && process.env.PANDASCORE_API_KEY.trim().length > 0) ||
+          (process.env.PANDA_SCORE_API_KEY && process.env.PANDA_SCORE_API_KEY.trim().length > 0) ||
+          (process.env.PANDASCORE_TOKEN && process.env.PANDASCORE_TOKEN.trim().length > 0)
+        ),
         OWNER_ACCESS_CODE: Boolean(process.env.OWNER_ACCESS_CODE && process.env.OWNER_ACCESS_CODE.trim().length > 0),
       },
       ownerName: OWNER_NAME,
@@ -1918,9 +1922,15 @@ async function handleFifaMatchesRequest(
   res.setHeader('Cache-Control', 'no-store');
   try {
     const access = resolveFifaAccess(req);
-    const rawType = forcedMode || String(req.query.type || 'all').trim().toLowerCase();
+    const rawType = forcedMode || String(req.query.type || req.query.status || req.query.filter || req.query.mode || 'all').trim().toLowerCase();
     const mode: 'all' | 'upcoming' | 'running' | 'past' =
-      rawType === 'upcoming' || rawType === 'running' || rawType === 'past' ? rawType : 'all';
+      rawType === 'upcoming' || rawType === 'scheduled' || rawType === 'not_started' || rawType === 'a_venir'
+        ? 'upcoming'
+        : rawType === 'running' || rawType === 'live' || rawType === 'en_cours'
+          ? 'running'
+          : rawType === 'past' || rawType === 'finished' || rawType === 'termines' || rawType === 'completed'
+            ? 'past'
+            : 'all';
     const rawLimit = Number(req.query.per_page || req.query.limit) || 50;
     const limit = Math.min(100, Math.max(1, Math.floor(rawLimit)));
     const rawPage = Number(req.query.page) || 1;
@@ -2158,9 +2168,10 @@ app.get('/api/fifa/history', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const access = resolveFifaAccess(req);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 60));
+    const limit = Math.min(100, Math.max(1, Number(req.query.per_page || req.query.limit) || 60));
+    const page = Math.min(100, Math.max(1, Math.floor(Number(req.query.page) || 1)));
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
-    const pastRes = await fifaEsportsService.getFifaMatches({ type: 'past', limit, bypassCache });
+    const pastRes = await fifaEsportsService.getFifaMatches({ type: 'past', limit, page, bypassCache });
     const scored = pastRes.data.filter((m) => m.isOfficialScore);
     const perfMap = new Map<number, { id: number; name: string }>();
     for (const m of scored) {
@@ -2177,6 +2188,9 @@ app.get('/api/fifa/history', async (req, res) => {
       section: 'FIFA_ESPORTS',
       independentFromRealFootball: true,
       access,
+      page,
+      perPage: limit,
+      hasMore: pastRes.data.length === limit,
       resultsCount: scored.length,
       results: scored,
       performances,
