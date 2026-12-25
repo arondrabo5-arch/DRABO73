@@ -255,7 +255,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
           repo: targetRepo,
           commitMessage:
             targetRepo === 'DRABO73-ANDROID'
-              ? 'DRABO73-ANDROID V4.0.1 — 64 fichiers (versionCode 11), Analyse Personnalisée, 13 ligues, 200 analyses & workflow APK réparé'
+              ? 'DRABO73-ANDROID V4.0.2 — 67 fichiers (versionCode 12), cartes visuelles logos/stade/cache Coil SVG, 5 marchés & sections Matchs du Jour / Prochains Matchs'
               : commitMessage.trim(),
         }),
       });

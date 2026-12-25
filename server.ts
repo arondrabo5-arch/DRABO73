@@ -3345,7 +3345,7 @@ app.post('/api/github/sync', async (req, res) => {
     typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
       ? req.body.commitMessage.trim().slice(0, 200)
       : isAndroidRepo
-        ? 'DRABO73-ANDROID V4.0.1 — 64 fichiers (versionCode 11), Analyse Personnalisée, 13 ligues, 200 analyses & workflow APK réparé'
+        ? 'DRABO73-ANDROID V4.0.2 — 67 fichiers (versionCode 12), cartes visuelles logos/stade/cache Coil SVG, 5 marchés & sections Matchs du Jour / Prochains Matchs'
         : 'DRABO73 V4.0.1 — 13 compétitions, fenêtre 10j, 200 analyses classées par fiabilité & Analyse Personnalisée';
   try {
     const result = await syncProjectToGitHub(session.accessToken, {
@@ -3423,6 +3423,9 @@ app.get('/DRABO73_V4_SERVER_WEB_COMPLET.zip', (_req, res) =>
 );
 app.get('/DRABO73_Render_Full_Deploy_FINAL.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
+);
+app.get('/DRABO73-ANDROID-V4.0.2.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.2.zip', ['DRABO73-ANDROID-V4.0.1.zip', 'DRABO73-ANDROID-V4.0.0-REPARE.zip'])
 );
 app.get('/DRABO73-ANDROID-V4.0.1.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-ANDROID-V4.0.1.zip', ['DRABO73-ANDROID-V4.0.0-REPARE.zip', 'DRABO73-ANDROID-V4.0.0.zip'])

@@ -285,10 +285,13 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
     else entries.push({ relPath: '.github/workflows/android-apk.yml', buffer: wfBuf });
   }
 
-  // 3. Archive ZIP v4.0.1 (versionCode 11) en complément
+  // 3. Archive ZIP v4.0.2 (versionCode 12) en complément (avec fallback v4.0.1 / v4.0.0)
+  const zipV402 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.2.zip');
   const zipV401 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.1.zip');
   const zipLegacy = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.0-REPARE.zip');
-  if (zipV401.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV401) && fs.statSync(zipV401).isFile()) {
+  if (zipV402.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV402) && fs.statSync(zipV402).isFile()) {
+    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.2.zip', buffer: fs.readFileSync(zipV402) });
+  } else if (zipV401.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV401) && fs.statSync(zipV401).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.1.zip', buffer: fs.readFileSync(zipV401) });
   } else if (zipLegacy.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipLegacy) && fs.statSync(zipLegacy).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.0-REPARE.zip', buffer: fs.readFileSync(zipLegacy) });
@@ -317,7 +320,7 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.1 — 64 fichiers (versionCode 11), Analyse Personnalisée, 13 ligues, 200 analyses & workflow APK réparé'
+      ? 'DRABO73-ANDROID V4.0.2 — 67 fichiers (versionCode 12), cartes visuelles logos/stade/cache Coil SVG, 5 marchés & sections Matchs du Jour / Prochains Matchs'
       : 'DRABO73 V4.0.1 — 13 compétitions, fenêtre 10j, 200 analyses classées par fiabilité & Analyse Personnalisée';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 

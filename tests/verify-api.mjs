@@ -3347,6 +3347,41 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(srvWf401.includes('versionCode = 11') && srvWf401.includes('versionName = "4.0.1"') && srvWf401.includes('v4.0.1-debug-apk'), 'workflow serveur android-apk.yml doit cibler v4.0.1 / versionCode 11');
     console.log(`PASS 28: Archives V4.0.1 vérifiées (DRABO73-ANDROID-V4.0.1.zip: ${and401List.length} fichiers v4.0.1/v11 + PronoRepository corrigé, DRABO73-SERVEUR-V4.0.1.zip: ${srv401List.length} fichiers + FIFA + render.yaml PANDASCORE_API_KEY sans secrets)`);
 
+    // 29. Vérification DRABO73-ANDROID-V4.0.2.zip (67 fichiers, versionCode 12, Coil SVG + cache, bannière stade, 5 marchés, Matchs du Jour / Prochains Matchs)
+    const r29 = await fetch(`${BASE_URL}/DRABO73-ANDROID-V4.0.2.zip`, { method: 'HEAD' });
+    assert.equal(r29.status, 200, '/DRABO73-ANDROID-V4.0.2.zip doit répondre 200');
+    assert.ok((r29.headers.get('content-disposition') || '').includes('DRABO73-ANDROID-V4.0.2.zip'), 'Content-Disposition doit cibler V4.0.2');
+    const and402 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.2.zip');
+    const and402List = execFileSync('unzip', ['-Z1', and402], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    assert.equal(and402List.length, 67, 'DRABO73-ANDROID-V4.0.2.zip doit contenir exactement 67 fichiers');
+    for (const reqDraw of [
+      'app/src/main/res/drawable/bg_stadium_luxury.xml',
+      'app/src/main/res/drawable/ic_crest_placeholder.xml',
+      'app/src/main/res/drawable/bg_market_chip.xml',
+    ]) {
+      assert.ok(and402List.includes(reqDraw), `V4.0.2 doit inclure ${reqDraw}`);
+    }
+    const gradle402 = execFileSync('unzip', ['-p', and402, 'app/build.gradle.kts'], { encoding: 'utf8' });
+    assert.ok(gradle402.includes('versionCode = 12') && gradle402.includes('versionName = "4.0.2"'), 'V4.0.2 doit avoir versionCode = 12 et versionName = "4.0.2"');
+    assert.ok(gradle402.includes('io.coil-kt:coil:2.6.0') && gradle402.includes('io.coil-kt:coil-svg:2.6.0'), 'V4.0.2 doit inclure Coil + SVG');
+    const app402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/Drabo73Application.kt'], { encoding: 'utf8' });
+    assert.ok(app402.includes('ImageLoaderFactory') && app402.includes('SvgDecoder.Factory') && app402.includes('IMAGE_CACHE_MAX_BYTES'), 'Drabo73Application doit configurer le cache mémoire/disque Coil SVG');
+    const strings402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
+    assert.ok(strings402.includes('Version 4.0.2') && strings402.includes('MATCHS DU JOUR') && strings402.includes('PROCHAINS MATCHS'), 'strings.xml V4.0.2 doit inclure version + sections');
+    const wf402 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
+    assert.ok(wf402.includes('versionCode = 12') && wf402.includes('versionName = "4.0.2"') && wf402.includes('v4.0.2-debug-apk'), 'public/android-apk.yml doit cibler v4.0.2 / versionCode 12');
+    const item402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/item_prono_ticket.xml'], { encoding: 'utf8' });
+    const adapter402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
+    for (const vid of ['ivStadiumBanner', 'ivAreaFlag', 'ivHomeCrest', 'ivAwayCrest', 'tvHalfTimeScore', 'layoutPlayersStrip', 'tvMarket1N2', 'tvMarketDc', 'tvMarketOu', 'tvMarketBtts', 'tvMarketCorners']) {
+      assert.ok(item402.includes(`@+id/${vid}`) && adapter402.includes(`binding.${vid}`), `V4.0.2 ViewBinding ${vid} manquant`);
+    }
+    const fragXml402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/fragment_pronos.xml'], { encoding: 'utf8' });
+    const fragKt402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
+    for (const fid of ['tvTodaySectionHeader', 'tvTodaySectionEmpty', 'rvTodayMatches', 'tvUpcomingSectionHeader', 'rvUpcomingMatches']) {
+      assert.ok(fragXml402.includes(`@+id/${fid}`) && fragKt402.includes(`.${fid}`), `V4.0.2 section ${fid} manquante`);
+    }
+    console.log(`PASS 29: DRABO73-ANDROID-V4.0.2.zip vérifié (${and402List.length} fichiers, versionCode 12 / v4.0.2, Coil SVG + cache 40 Mo, bannière stade luxe, 5 marchés, Matchs du Jour / Prochains Matchs)`);
+
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {
     serverProc.kill('SIGKILL');
