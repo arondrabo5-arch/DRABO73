@@ -3368,8 +3368,8 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(app402.includes('ImageLoaderFactory') && app402.includes('SvgDecoder.Factory') && app402.includes('IMAGE_CACHE_MAX_BYTES'), 'Drabo73Application doit configurer le cache mémoire/disque Coil SVG');
     const strings402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
     assert.ok(strings402.includes('Version 4.0.2') && strings402.includes('MATCHS DU JOUR') && strings402.includes('PROCHAINS MATCHS'), 'strings.xml V4.0.2 doit inclure version + sections');
-    const wf403 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
-    assert.ok(wf403.includes('versionCode = 13') && wf403.includes('versionName = "4.0.3"') && wf403.includes('v4.0.3-debug-apk'), 'public/android-apk.yml doit cibler v4.0.3 / versionCode 13');
+    const wf404 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
+    assert.ok(wf404.includes('versionCode = 14') && wf404.includes('versionName = "4.0.4"') && wf404.includes('v4.0.4-debug-apk'), 'public/android-apk.yml doit cibler v4.0.4 / versionCode 14');
     const item402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/item_prono_ticket.xml'], { encoding: 'utf8' });
     const adapter402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     for (const vid of ['ivStadiumBanner', 'ivAreaFlag', 'ivHomeCrest', 'ivAwayCrest', 'tvHalfTimeScore', 'layoutPlayersStrip', 'tvMarket1N2', 'tvMarketDc', 'tvMarketOu', 'tvMarketBtts', 'tvMarketCorners']) {
@@ -3402,8 +3402,35 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(vip403.includes('SafeJson.parseArray('), 'VipFragment.kt v4.0.3 doit utiliser SafeJson.parseArray');
     const adapter403 = execFileSync('unzip', ['-p', and403, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     assert.ok(adapter403.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.3 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
-    assert.ok(wf403.includes('SafeJson.kt') && wf403.includes('DRABO73-ANDROID-V4.0.3*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.3*.zip');
+    assert.ok(wf404.includes('SafeJson.kt') && wf404.includes('DRABO73-ANDROID-V4.0.4*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.4*.zip');
     console.log(`PASS 30: DRABO73-ANDROID-V4.0.3.zip vérifié (${and403List.length} fichiers, versionCode 13 / v4.0.3, SafeJson.kt, 0 appel Gson non sécurisé, 0 escape Kotlin invalide)`);
+
+    // 31. Vérification DRABO73-ANDROID-V4.0.4.zip (68 fichiers, versionCode 14, optimisation réseau Infinix Android 12)
+    const r31 = await fetch(`${BASE_URL}/DRABO73-ANDROID-V4.0.4.zip`, { method: 'HEAD' });
+    assert.equal(r31.status, 200, '/DRABO73-ANDROID-V4.0.4.zip doit répondre 200');
+    assert.ok((r31.headers.get('content-disposition') || '').includes('DRABO73-ANDROID-V4.0.4.zip'), 'Content-Disposition doit cibler V4.0.4');
+    const and404 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.4.zip');
+    const and404List = execFileSync('unzip', ['-Z1', and404], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    assert.equal(and404List.length, 68, 'DRABO73-ANDROID-V4.0.4.zip doit contenir exactement 68 fichiers');
+    const gradle404 = execFileSync('unzip', ['-p', and404, 'app/build.gradle.kts'], { encoding: 'utf8' });
+    assert.ok(gradle404.includes('versionCode = 14') && gradle404.includes('versionName = "4.0.4"'), 'V4.0.4 doit avoir versionCode = 14 et versionName = "4.0.4"');
+    const constants404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt'], { encoding: 'utf8' });
+    assert.ok(constants404.includes('APP_VERSION_NAME = "4.0.4"') && constants404.includes('APP_VERSION_CODE = 14'), 'Constants.kt V4.0.4 doit avoir version 4.0.4 / code 14');
+    const strings404 = execFileSync('unzip', ['-p', and404, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
+    assert.ok(strings404.includes('Version 4.0.4'), 'strings.xml V4.0.4 doit afficher Version 4.0.4');
+    const repo404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
+    assert.ok(!repo404.includes('.getAsJsonObject(') && !repo404.includes('.getAsJsonArray('), 'PronoRepository.kt v4.0.4 ne doit contenir aucun appel Gson non sécurisé');
+    for (const marker of ['GZIPInputStream', 'DISK_CACHE_STALE_MAX_MS', 'UnknownHostException', 'SSLException', 'parallelFetchPool', 'bulkLimit = matchesArray.size().coerceIn(30, 80)', 'loadDiskCachedMatches()', 'saveUpcomingDiskCache(']) {
+      assert.ok(repo404.includes(marker), `PronoRepository.kt v4.0.4 doit inclure ${marker}`);
+    }
+    const splash404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/SplashActivity.kt'], { encoding: 'utf8' });
+    assert.ok(splash404.includes('300') && splash404.includes('loadDiskCachedMatches') && splash404.includes('warmUpRenderConnection'), 'SplashActivity.kt v4.0.4 doit ouvrir vite (300ms) avec préchargement non bloquant');
+    const frag404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
+    assert.ok(frag404.includes('loadDiskCachedMatches') && frag404.includes('300_000L'), 'PronosFragment.kt v4.0.4 doit afficher le cache disque instantanément et rafraîchir toutes les 5 min');
+    const adapter404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
+    assert.ok(adapter404.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.4 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
+    assert.ok(wf404.includes('GZIPInputStream') && wf404.includes('DISK_CACHE_STALE_MAX_MS') && wf404.includes('UnknownHostException') && wf404.includes('SSLException'), 'public/android-apk.yml doit vérifier les marqueurs réseau v4.0.4');
+    console.log(`PASS 31: DRABO73-ANDROID-V4.0.4.zip vérifié (${and404List.length} fichiers, versionCode 14 / v4.0.4, cache disque, gzip/keep-alive, parallèle, délais 10s/18s, DNS/SSL, Splash 300ms, 0 Gson non sécurisé)`);
 
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {

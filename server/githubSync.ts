@@ -285,12 +285,15 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
     else entries.push({ relPath: '.github/workflows/android-apk.yml', buffer: wfBuf });
   }
 
-  // 3. Archive ZIP v4.0.3 (versionCode 13) en complément (avec fallback v4.0.2 / v4.0.1 / v4.0.0)
+  // 3. Archive ZIP v4.0.4 (versionCode 14) en complément (avec fallback v4.0.3 / v4.0.2 / v4.0.1 / v4.0.0)
+  const zipV404 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.4.zip');
   const zipV403 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.3.zip');
   const zipV402 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.2.zip');
   const zipV401 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.1.zip');
   const zipLegacy = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.0-REPARE.zip');
-  if (zipV403.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV403) && fs.statSync(zipV403).isFile()) {
+  if (zipV404.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV404) && fs.statSync(zipV404).isFile()) {
+    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.4.zip', buffer: fs.readFileSync(zipV404) });
+  } else if (zipV403.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV403) && fs.statSync(zipV403).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.3.zip', buffer: fs.readFileSync(zipV403) });
   } else if (zipV402.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV402) && fs.statSync(zipV402).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.2.zip', buffer: fs.readFileSync(zipV402) });
@@ -323,7 +326,7 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.3 — 68 fichiers (versionCode 13), correctif SafeJson anti-crash JsonNull, cartes visuelles logos/stade Coil SVG & 5 marchés'
+      ? 'DRABO73-ANDROID V4.0.4 — 68 fichiers (versionCode 14), optimisation réseau Infinix Android 12 (cache disque, gzip/keep-alive, requêtes parallèles, délais 10s/18s, diagnostic DNS/SSL) & SafeJson'
       : 'DRABO73 V4.0.1 — 13 compétitions, fenêtre 10j, 200 analyses classées par fiabilité & Analyse Personnalisée';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 

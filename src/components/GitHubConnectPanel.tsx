@@ -255,7 +255,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
           repo: targetRepo,
           commitMessage:
             targetRepo === 'DRABO73-ANDROID'
-              ? 'DRABO73-ANDROID V4.0.3 — 68 fichiers (versionCode 13), correctif SafeJson anti-crash JsonNull, cartes visuelles logos/stade Coil SVG & 5 marchés'
+              ? 'DRABO73-ANDROID V4.0.4 — 68 fichiers (versionCode 14), optimisation réseau Infinix Android 12 (cache disque, gzip/keep-alive, requêtes parallèles, délais 10s/18s, diagnostic DNS/SSL) & SafeJson'
               : commitMessage.trim(),
         }),
       });
