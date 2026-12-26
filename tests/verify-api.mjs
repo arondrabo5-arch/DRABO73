@@ -3368,8 +3368,8 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(app402.includes('ImageLoaderFactory') && app402.includes('SvgDecoder.Factory') && app402.includes('IMAGE_CACHE_MAX_BYTES'), 'Drabo73Application doit configurer le cache mémoire/disque Coil SVG');
     const strings402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
     assert.ok(strings402.includes('Version 4.0.2') && strings402.includes('MATCHS DU JOUR') && strings402.includes('PROCHAINS MATCHS'), 'strings.xml V4.0.2 doit inclure version + sections');
-    const wf402 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
-    assert.ok(wf402.includes('versionCode = 12') && wf402.includes('versionName = "4.0.2"') && wf402.includes('v4.0.2-debug-apk'), 'public/android-apk.yml doit cibler v4.0.2 / versionCode 12');
+    const wf403 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
+    assert.ok(wf403.includes('versionCode = 13') && wf403.includes('versionName = "4.0.3"') && wf403.includes('v4.0.3-debug-apk'), 'public/android-apk.yml doit cibler v4.0.3 / versionCode 13');
     const item402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/item_prono_ticket.xml'], { encoding: 'utf8' });
     const adapter402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     for (const vid of ['ivStadiumBanner', 'ivAreaFlag', 'ivHomeCrest', 'ivAwayCrest', 'tvHalfTimeScore', 'layoutPlayersStrip', 'tvMarket1N2', 'tvMarketDc', 'tvMarketOu', 'tvMarketBtts', 'tvMarketCorners']) {
@@ -3381,6 +3381,29 @@ print(f"XML_OK:{len(xml_files)}")
       assert.ok(fragXml402.includes(`@+id/${fid}`) && fragKt402.includes(`.${fid}`), `V4.0.2 section ${fid} manquante`);
     }
     console.log(`PASS 29: DRABO73-ANDROID-V4.0.2.zip vérifié (${and402List.length} fichiers, versionCode 12 / v4.0.2, Coil SVG + cache 40 Mo, bannière stade luxe, 5 marchés, Matchs du Jour / Prochains Matchs)`);
+
+    // 30. Vérification DRABO73-ANDROID-V4.0.3.zip (68 fichiers, versionCode 13, SafeJson anti-crash JsonNull)
+    const r30 = await fetch(`${BASE_URL}/DRABO73-ANDROID-V4.0.3.zip`, { method: 'HEAD' });
+    assert.equal(r30.status, 200, '/DRABO73-ANDROID-V4.0.3.zip doit répondre 200');
+    assert.ok((r30.headers.get('content-disposition') || '').includes('DRABO73-ANDROID-V4.0.3.zip'), 'Content-Disposition doit cibler V4.0.3');
+    const and403 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.3.zip');
+    const and403List = execFileSync('unzip', ['-Z1', and403], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    assert.equal(and403List.length, 68, 'DRABO73-ANDROID-V4.0.3.zip doit contenir exactement 68 fichiers');
+    assert.ok(and403List.includes('app/src/main/java/com/drabo73/vip/pronos/util/SafeJson.kt'), 'V4.0.3 doit inclure SafeJson.kt');
+    const gradle403 = execFileSync('unzip', ['-p', and403, 'app/build.gradle.kts'], { encoding: 'utf8' });
+    assert.ok(gradle403.includes('versionCode = 13') && gradle403.includes('versionName = "4.0.3"'), 'V4.0.3 doit avoir versionCode = 13 et versionName = "4.0.3"');
+    const strings403 = execFileSync('unzip', ['-p', and403, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
+    assert.ok(strings403.includes('Version 4.0.3'), 'strings.xml V4.0.3 doit afficher Version 4.0.3');
+    const repo403 = execFileSync('unzip', ['-p', and403, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
+    assert.ok(!repo403.includes('.getAsJsonObject(') && !repo403.includes('.getAsJsonArray('), 'PronoRepository.kt v4.0.3 ne doit contenir aucun appel Gson non sécurisé');
+    assert.ok(repo403.includes('safeObj("teamAverages")') && repo403.includes('safeObj("expectedCorners")') && repo403.includes('safeObj("mostCorners")'), 'PronoRepository.kt v4.0.3 doit sécuriser cornersData nullable');
+    assert.ok(repo403.includes('Serveur Render indisponible ou connexion coupée') && repo403.includes('Erreur de lecture JSON reçu de Render'), 'PronoRepository.kt v4.0.3 doit séparer erreurs réseau et erreurs JSON');
+    const vip403 = execFileSync('unzip', ['-p', and403, 'app/src/main/java/com/drabo73/vip/pronos/ui/vip/VipFragment.kt'], { encoding: 'utf8' });
+    assert.ok(vip403.includes('SafeJson.parseArray('), 'VipFragment.kt v4.0.3 doit utiliser SafeJson.parseArray');
+    const adapter403 = execFileSync('unzip', ['-p', and403, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
+    assert.ok(adapter403.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.3 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
+    assert.ok(wf403.includes('SafeJson.kt') && wf403.includes('DRABO73-ANDROID-V4.0.3*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.3*.zip');
+    console.log(`PASS 30: DRABO73-ANDROID-V4.0.3.zip vérifié (${and403List.length} fichiers, versionCode 13 / v4.0.3, SafeJson.kt, 0 appel Gson non sécurisé, 0 escape Kotlin invalide)`);
 
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {

@@ -255,7 +255,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
           repo: targetRepo,
           commitMessage:
             targetRepo === 'DRABO73-ANDROID'
-              ? 'DRABO73-ANDROID V4.0.2 — 67 fichiers (versionCode 12), cartes visuelles logos/stade/cache Coil SVG, 5 marchés & sections Matchs du Jour / Prochains Matchs'
+              ? 'DRABO73-ANDROID V4.0.3 — 68 fichiers (versionCode 13), correctif SafeJson anti-crash JsonNull, cartes visuelles logos/stade Coil SVG & 5 marchés'
               : commitMessage.trim(),
         }),
       });
