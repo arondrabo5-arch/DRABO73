@@ -805,6 +805,8 @@ app.get('/api/health', (_req, res) => {
       '/api/vip/owner-status',
       '/api/vip/owner-verify',
       '/api/vip/coupons',
+      '/api/vip/ranking',
+      '/api/backtest',
       '/api/vip/payment-methods',
       '/api/vip/subscribe',
       '/api/vip/activate-code',
@@ -1064,6 +1066,61 @@ async function handleBulkAnalysesRequest(req: express.Request, res: express.Resp
 
 app.get('/api/analyses', handleBulkAnalysesRequest);
 app.get('/api/analysis', handleBulkAnalysesRequest);
+
+/**
+ * Classement statistique VIP des meilleurs pronostics réels (/api/vip/ranking)
+ * Zéro cote inventée, zéro garantie de gain, marquage explicite des données insuffisantes.
+ */
+app.get('/api/vip/ranking', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const limit = Number(req.query.limit) || 20;
+    const risk = typeof req.query.risk === 'string' ? req.query.risk : undefined;
+    const days = Number(req.query.days) || 10;
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const result = await footballService.getVipRankings({ limit, risk, days, bypassCache });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, (result as any).httpStatus || 503, result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors du calcul du classement VIP.'
+    });
+  }
+});
+
+/**
+ * Backtest chronologique walk-forward sans fuite future (/api/backtest)
+ * Compare l'ancien moteur V1 (5M brut) au moteur V2 (10M pondéré + Dom/Ext + H2H + Shrinkage + Dixon-Coles).
+ */
+app.get('/api/backtest', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const rawComps = typeof req.query.competitions === 'string' ? req.query.competitions : '';
+    const competitions = rawComps
+      ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean)
+      : undefined;
+    const result = await footballService.getModelBacktestReport({ bypassCache, competitions });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, (result as any).httpStatus || 503, result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de l’exécution du backtest.'
+    });
+  }
+});
 
 /**
  * Recherche officielle d'équipes sur football-data.org API V4 (/api/teams/search?q=...)
@@ -3346,7 +3403,7 @@ app.post('/api/github/sync', async (req, res) => {
       ? req.body.commitMessage.trim().slice(0, 200)
       : isAndroidRepo
         ? 'DRABO73-ANDROID V4.0.4 — 68 fichiers (versionCode 14), optimisation réseau Infinix Android 12 (cache disque, gzip/keep-alive, requêtes parallèles, délais 10s/18s, diagnostic DNS/SSL) & SafeJson'
-        : 'DRABO73 V4.0.1 — 13 compétitions, fenêtre 10j, 200 analyses classées par fiabilité & Analyse Personnalisée';
+        : 'DRABO73 V4.0.4 — Moteur Poisson + Dixon-Coles V2, /api/vip/ranking, /api/backtest, FIFA, Corners, Orange Money/Wave & workflow APK V4.0.4 corrigé';
   try {
     const result = await syncProjectToGitHub(session.accessToken, {
       owner: DEFAULT_GITHUB_OWNER,

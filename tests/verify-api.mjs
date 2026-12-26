@@ -3430,7 +3430,8 @@ print(f"XML_OK:{len(xml_files)}")
     const adapter404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     assert.ok(adapter404.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.4 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
     assert.ok(wf404.includes('GZIPInputStream') && wf404.includes('DISK_CACHE_STALE_MAX_MS') && wf404.includes('UnknownHostException') && wf404.includes('SSLException'), 'public/android-apk.yml doit vérifier les marqueurs réseau v4.0.4');
-    console.log(`PASS 31: DRABO73-ANDROID-V4.0.4.zip vérifié (${and404List.length} fichiers, versionCode 14 / v4.0.4, cache disque, gzip/keep-alive, parallèle, délais 10s/18s, DNS/SSL, Splash 300ms, 0 Gson non sécurisé)`);
+    assert.ok(wf404.includes("          python3 - <<'PY'") && !wf404.includes('\nimport os, sys\n'), 'public/android-apk.yml doit indenter le bloc Python à 10 espaces (YAML valide)');
+    console.log(`PASS 31: DRABO73-ANDROID-V4.0.4.zip vérifié (${and404List.length} fichiers, versionCode 14 / v4.0.4, cache disque, gzip/keep-alive, parallèle, délais 10s/18s, DNS/SSL, Splash 300ms, workflow YAML valide)`);
 
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {

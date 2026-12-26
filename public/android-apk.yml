@@ -40,34 +40,42 @@ jobs:
             echo "ERREUR: appel Gson non sécurisé détecté!"
             exit 1
           fi
-          python3 -c "
-import os, sys
-valid = set(['t','b','n','r',"'",'"','\\','$','u'])
-bad = []
-for dp, _, fns in os.walk('app/src/main/java'):
-    for fn in fns:
-        if not fn.endswith('.kt'): continue
-        txt = open(os.path.join(dp, fn)).read()
-        for ln, line in enumerate(txt.splitlines(), 1):
-            st = line.strip()
-            if st.startswith('//') or st.startswith('*'): continue
-            i, instr = 0, False
-            while i < len(line):
-                c = line[i]
-                if not instr:
-                    if c == '"' and line[i:i+3] != '"""': instr = True
-                    i += 1
-                else:
-                    if c == '\\':
-                        nx = line[i+1] if i+1 < len(line) else ''
-                        if nx not in valid: bad.append((fn, ln, nx))
-                        i += 2
-                    elif c == '"': instr = False; i += 1
-                    else: i += 1
-if bad:
-    print('ILLEGAL_ESCAPES:', bad)
-    sys.exit(1)
-"
+          python3 - <<'PY'
+          import os, sys
+          valid = set(['t', 'b', 'n', 'r', "'", '"', '\\', '$', 'u'])
+          bad = []
+          for dp, _, fns in os.walk('app/src/main/java'):
+              for fn in fns:
+                  if not fn.endswith('.kt'):
+                      continue
+                  txt = open(os.path.join(dp, fn), encoding='utf-8').read()
+                  for ln, line in enumerate(txt.splitlines(), 1):
+                      st = line.strip()
+                      if st.startswith('//') or st.startswith('*'):
+                          continue
+                      i, instr = 0, False
+                      while i < len(line):
+                          c = line[i]
+                          if not instr:
+                              if c == '"' and line[i:i+3] != '"""':
+                                  instr = True
+                              i += 1
+                          else:
+                              if c == '\\':
+                                  nx = line[i+1] if i+1 < len(line) else ''
+                                  if nx not in valid:
+                                      bad.append((fn, ln, nx))
+                                  i += 2
+                              elif c == '"':
+                                  instr = False
+                                  i += 1
+                              else:
+                                  i += 1
+          if bad:
+              print('ILLEGAL_ESCAPES:', bad)
+              sys.exit(1)
+          print('Kotlin string escapes OK.')
+          PY
           grep -q 'https://drabo73-we6c.onrender.com' app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt
           grep -q 'signature_motto' app/src/main/res/values/strings.xml
 

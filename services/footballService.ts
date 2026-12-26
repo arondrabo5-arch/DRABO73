@@ -8,6 +8,13 @@
 import crypto from 'crypto';
 import dns from 'dns';
 import https from 'https';
+import {
+  ENGINE_V2_VERSION,
+  computeV2MatchParameters,
+  buildVipMarketPicksForAnalysis,
+  runHistoricalBacktest,
+  type VipMarketPick
+} from './poissonEngineV2.ts';
 
 if (typeof dns.setDefaultResultOrder === 'function') {
   dns.setDefaultResultOrder('ipv4first');
@@ -4085,7 +4092,21 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
         label: 'Données insuffisantes',
         motto: 'LA CONFIANCE RESTE',
         disclaimer: 'Données insuffisantes pour cette analyse : aucun pronostic ni indice généré.'
-      }
+      },
+      engineVersion: ENGINE_V2_VERSION,
+      simulationAudit: {
+        monteCarloExecuted: false,
+        method: 'Non exécuté (données insuffisantes)',
+        note: 'Aucune simulation ni probabilité générée sans au moins 2 matchs terminés réels par équipe.'
+      },
+      vipPicks: buildVipMarketPicksForAnalysis({
+        matchId: match.id,
+        matchName: `${homeName} vs ${awayName}`,
+        competition: match.competition?.name || 'Compétition Officielle',
+        utcDate: match.utcDate,
+        insufficientData: true,
+        reason: `Données insuffisantes pour cette analyse (${homeStats.matchesCount}/5 match(s) terminé(s) pour ${homeName}, ${awayStats.matchesCount}/5 pour ${awayName}). Aucune statistique ni pronostic inventé.`
+      })
     };
   }
 
@@ -4305,13 +4326,25 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
     ? 'Historique complet validé : 5/5 derniers matchs terminés officiels par équipe.'
     : `Historique partiel : ${homeStats.matchesCount}/5 matchs terminés (${homeShort}) et ${awayStats.matchesCount}/5 matchs terminés (${awayShort}). Aucun match inventé.`;
 
-  return {
+  const v2Engine = computeV2MatchParameters(match, finishedHistory);
+  const exactScoresTop5 = v2Engine.dixonColes.top5Scores.map((s, idx) => ({
+    score: `${s.home} - ${s.away}`,
+    probability: `${(s.prob * 100).toFixed(2)}%`,
+    rawProbability: Number((s.prob * 100).toFixed(4)),
+    label: `Score Dixon-Coles #${idx + 1}`
+  }));
+
+  const baseResult: any = {
     matchId: match.id,
     matchName: `${homeName} vs ${awayName}`,
     competition: match.competition?.name || 'Compétition Officielle',
     utcDate: match.utcDate,
     source: 'football-data.org V4',
     updatedAtUtc,
+    engineVersion: ENGINE_V2_VERSION,
+    simulationAudit: v2Engine.simulationAudit,
+    exactScoresTop5,
+    v2Engine,
     model: hasComplete5History
       ? 'Modèle Statistique Poisson (5/5 derniers matchs terminés validés)'
       : `Modèle Statistique Poisson (${homeStats.matchesCount}/5 + ${awayStats.matchesCount}/5 matchs terminés)`,
@@ -4405,12 +4438,15 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
       stars: `${(confidenceIndex.score / 20).toFixed(1)}/5`,
       isProbability: false,
       label: confidenceIndex.label,
+      maxAgeDays: confidenceIndex.maxAgeDays,
       breakdown: confidenceIndex.breakdown,
       formula: confidenceIndex.formula,
       motto: 'LA CONFIANCE RESTE',
       disclaimer: `Indice de qualité des données (${confidenceIndex.score}/100 — ${confidenceIndex.label}), jamais une probabilité de victoire. Modèle Poisson exact (grille ${poisson.maxGoalsUsed}×${poisson.maxGoalsUsed}, masse ${poisson.probabilityMassCapturedPct}%, 1+N+2 = ${poisson.probabilitySumCheck}%).`
     }
   };
+  baseResult.vipPicks = buildVipMarketPicksForAnalysis(baseResult);
+  return baseResult;
 }
 
 export type ReliabilityTier = 'HAUTE' | 'MODEREE' | 'LIMITEE' | 'INSUFFISANTE';
@@ -4670,10 +4706,17 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
     }
     const competitionsBreakdown = Array.from(compStatsMap.values()).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
 
+    const vipRanking: VipMarketPick[] = (analyses as any[])
+      .flatMap((a) => (Array.isArray(a?.vipPicks) ? a.vipPicks : []))
+      .filter((p: VipMarketPick) => p && !p.insufficientData)
+      .sort((a, b) => b.rankingScore - a.rankingScore || b.probabilityPct - a.probabilityPct)
+      .slice(0, 30);
+
     const payload = {
       status: 'OK',
       success: true,
-      model: 'Poisson',
+      model: 'Poisson + Dixon-Coles V2',
+      engineVersion: ENGINE_V2_VERSION,
       timezone: 'Africa/Ouagadougou',
       today: todayOuaga,
       windowDays: spanDays,
@@ -4691,13 +4734,14 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
         competitionsBreakdown,
         byReliability
       },
+      vipRanking,
       rateLimit: getRateLimitSnapshot(),
       rateLimitNote: rateLimitHit
         ? `Quota API football-data.org momentanément atteint (réessayez dans ${retryAfterSeconds || 60}s pour l'enrichissement complet).`
         : null,
       retryAfterSeconds: rateLimitHit ? (retryAfterSeconds || 60) : undefined,
       analyses,
-      disclaimer: 'Estimations statistiques classées par niveau de fiabilité des données, jamais des garanties. Analyses Poisson calculées uniquement sur les matchs réels terminés disponibles. Aucune statistique inventée. LA CONFIANCE RESTE.'
+      disclaimer: 'Estimations statistiques classées par niveau de fiabilité des données, jamais des garanties. Analyses Poisson + Dixon-Coles V2 calculées uniquement sur les matchs réels terminés disponibles. Aucune statistique ni cote inventée. LA CONFIANCE RESTE.'
     };
     if (!rateLimitHit) {
       setCached(bulkCacheKey, payload, CACHE_TTL_MATCHES_MS);
@@ -5768,3 +5812,111 @@ async function tryCustomMatchupViaApiFootball(
     disclaimer: 'Estimations statistiques basées sur le modèle de Poisson et les derniers matchs réellement terminés (API-Football v3), jamais des garanties. LA CONFIANCE RESTE.'
   };
 }
+
+/**
+ * Retourne le classement statistique VIP des meilleurs pronostics réels (zéro cote inventée, zéro garantie).
+ */
+export async function getVipRankings(options: { limit?: number; risk?: string; bypassCache?: boolean; days?: number } = {}) {
+  const safeLimit = Math.min(50, Math.max(1, Number(options.limit) || 20));
+  const riskFilter = String(options.risk || '').trim().toUpperCase();
+  const bulk = await getBulkAnalyses(80, { bypassCache: options.bypassCache, days: options.days });
+  if (bulk.status === 'ERROR') {
+    return bulk;
+  }
+  let picks: VipMarketPick[] = Array.isArray((bulk as any).vipRanking) ? (bulk as any).vipRanking : [];
+  if (riskFilter === 'FAIBLE' || riskFilter === 'MODERE' || riskFilter === 'ELEVE') {
+    picks = picks.filter((p) => p.riskLevel === riskFilter);
+  }
+  const insufficientMatches = Array.isArray((bulk as any).analyses)
+    ? (bulk as any).analyses
+        .filter((a: any) => a?.insufficientData)
+        .slice(0, 10)
+        .map((a: any) => ({
+          matchId: a.matchId,
+          matchName: a.matchName,
+          competition: a.competition,
+          reason: a.reason || 'Données insuffisantes (< 2 matchs terminés par équipe).'
+        }))
+    : [];
+  return {
+    status: 'OK',
+    success: true,
+    engineVersion: ENGINE_V2_VERSION,
+    totalPicks: picks.slice(0, safeLimit).length,
+    picks: picks.slice(0, safeLimit),
+    insufficientMatches,
+    summary: (bulk as any).summary || null,
+    simulationAudit: {
+      monteCarloExecuted: false,
+      method: 'Grille analytique exacte Poisson + ajustement Dixon-Coles',
+      note: 'Aucune cote inventée, aucune promesse de gain. Chaque proposition affiche probabilité calculée, risque, qualité et fraîcheur des données.'
+    },
+    disclaimer: 'Classement purement statistique à titre informatif — jamais une garantie de gain. LA CONFIANCE RESTE.'
+  };
+}
+
+/**
+ * Exécute un backtest walk-forward sans fuite future sur les vrais matchs terminés football-data.org V4.
+ * Cache serveur 30 minutes pour ménager le quota API.
+ */
+export async function getModelBacktestReport(options: { bypassCache?: boolean; competitions?: string[] } = {}) {
+  const bypassCache = Boolean(options.bypassCache);
+  const compList = Array.isArray(options.competitions) && options.competitions.length > 0
+    ? options.competitions.map((c) => String(c).trim().toUpperCase()).filter((c) => ALLOWED_STANDINGS_CODES.has(c)).slice(0, 4)
+    : ['ELC', 'PL', 'PD', 'SA'];
+  const cacheKey = `backtest_v2_${compList.join('_')}`;
+  if (!bypassCache) {
+    const cached = getCached(cacheKey, 30 * 60 * 1000);
+    if (cached) return { ...cached, cacheHit: true };
+  }
+
+  const historyResult = await getHistoryMatches({ bypassCache });
+  if (historyResult.status === 'ERROR') {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: historyResult.httpStatus || 503,
+      error: historyResult.error || 'HISTORY_FETCH_ERROR',
+      message: historyResult.message || 'Impossible de charger les matchs terminés pour le backtest.'
+    };
+  }
+
+  const combined: any[] = [];
+  const seen = new Set<number>();
+  const pushMatches = (arr: any[]) => {
+    for (const m of arr || []) {
+      if (m && m.status === 'FINISHED' && m.id && !seen.has(Number(m.id))) {
+        seen.add(Number(m.id));
+        combined.push(m);
+      }
+    }
+  };
+  pushMatches(historyResult.matches || []);
+
+  // Enrichir avec jusqu'à 2 compétitions en respectant le quota 10 req/min
+  let liveCalls = 0;
+  for (const code of compList) {
+    const cachedComp = !bypassCache && Boolean(getCached(`comp_finished_${code}`, CACHE_TTL_COMP_MS));
+    const snap = getRateLimitSnapshot();
+    if (!cachedComp && (liveCalls >= 2 || snap.cooldownActive || snap.requestsInCurrentMinute >= MAX_OUTBOUND_PER_WINDOW - 2)) {
+      continue;
+    }
+    const compRes = await fetchCompetitionFinishedMatches(code, { bypassCache });
+    if (!cachedComp) liveCalls++;
+    if (compRes.status === 'OK') {
+      pushMatches(compRes.matches || []);
+    }
+  }
+
+  const report = runHistoricalBacktest(combined);
+  const payload = {
+    ...report,
+    success: true,
+    source: 'football-data.org V4 (matchs officiels terminés)',
+    competitionsRequested: compList,
+    cacheHit: false
+  };
+  setCached(cacheKey, payload, 30 * 60 * 1000);
+  return payload;
+}
+
