@@ -85,7 +85,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
   const [permissions, setPermissions] = useState<GitHubAuthPermissions | null>(null);
   const [syncResult, setSyncResult] = useState<GitHubSyncResult | null>(null);
   const [commitMessage, setCommitMessage] = useState(
-    'DRABO73 V4.0.4 — Moteur Poisson + Dixon-Coles V2, /api/vip/ranking, /api/backtest, FIFA, Corners, Orange Money/Wave & workflow APK V4.0.4 corrigé'
+    'DRABO73 V4.0.4 — Cooldown API-Football, cache 30m, protection Render Free, displayMessage, diagnostic ACCOUNT_SUSPENDED & version 4.0.4'
   );
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [connecting, setConnecting] = useState(false);

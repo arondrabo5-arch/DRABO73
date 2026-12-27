@@ -265,7 +265,7 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
   const entries: Array<{ relPath: string; buffer: Buffer }> = [];
   const seen = new Set<string>();
 
-  // 1. Publie directement les 64 fichiers Android (dont app/build.gradle.kts v4.0.1, PronoRepository.kt, PronosFragment.kt, Constants.kt, workflow réparé)
+  // 1. Publie directement les 68 fichiers Android V4.0.4 (versionCode 14 : cache disque, gzip/keep-alive, SafeJson, Coil SVG, workflow YAML réparé)
   for (const [key, item] of Object.entries(ANDROID_FILES)) {
     const relPath = String(item?.path || key).replace(/^\/+/, '');
     if (!relPath || seen.has(relPath)) continue;

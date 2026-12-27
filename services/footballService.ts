@@ -2898,7 +2898,19 @@ export interface CornerSample {
   fixtureId?: number;
   cornersFor: number;
   cornersAgainst?: number;
+  cornersFirstHalfFor?: number;
+  cornersFirstHalfAgainst?: number;
   isHome?: boolean;
+  season?: number;
+  leagueId?: number;
+  leagueName?: string;
+  matchDate?: string;
+  homeTeamId?: number;
+  homeTeamName?: string;
+  awayTeamId?: number;
+  awayTeamName?: string;
+  scoreHome?: number | null;
+  scoreAway?: number | null;
   shotsFor?: number;
   shotsAgainst?: number;
   shotsOnTargetFor?: number;
@@ -2960,8 +2972,17 @@ export interface CornersTeamResolutionEntry {
   query: string;
   id: number | null;
   name: string | null;
+  candidatesCount?: number;
+  seasonsChecked?: number[];
+  lastMethodUsed?: 'last' | 'season_fallback' | 'direct_id' | null;
+  fixturesPaging?: { current: number; total: number } | null;
+  fixturesFound?: number;
   fixturesChecked?: number;
   fixturesWithCorners?: number;
+  homeFixturesWithCorners?: number;
+  awayFixturesWithCorners?: number;
+  firstHalfCornersCount?: number;
+  teamIdMismatchCount?: number;
   reasonCode?: string | null;
   reason?: string | null;
 }
@@ -2980,6 +3001,18 @@ export interface ExternalCornersFetchResult {
   };
 }
 
+export interface CornersFirstHalfResult {
+  available: boolean;
+  statusLabel: string;
+  expectedTotal: number | null;
+  expectedHome?: number | null;
+  expectedAway?: number | null;
+  sampleHome?: number;
+  sampleAway?: number;
+  overUnderLines?: CornerMarketLine[];
+  note: string;
+}
+
 export interface CornersAnalysisResult {
   available: boolean;
   insufficientData: boolean;
@@ -2991,16 +3024,14 @@ export interface CornersAnalysisResult {
   envVarName: string;
   reliability: 'Élevée' | 'Modérée' | 'Limitée' | 'Indisponible';
   reliabilityExplanation: string;
+  calculationBasis?: 'VENUE_SPECIFIC' | 'OVERALL_REAL' | null;
+  homeWindowUsed?: number;
+  awayWindowUsed?: number;
   dataDistinction: {
     official: string;
     estimated: string;
   };
-  firstHalfCorners: {
-    available: boolean;
-    statusLabel: string;
-    expectedTotal: number | null;
-    note: string;
-  };
+  firstHalfCorners: CornersFirstHalfResult;
   sampleHome: number;
   sampleAway: number;
   updatedAtUtc: string;
@@ -3032,20 +3063,158 @@ export interface CornersAnalysisResult {
 }
 
 const CORNERS_CACHE_TTL_MS = 30 * 60 * 1000;
-const CORNERS_NEG_CACHE_TTL_MS = 10 * 60 * 1000;
+const CORNERS_NEG_CACHE_TTL_MS = 5 * 60 * 1000;
 const CORNERS_ERR_CACHE_TTL_MS = 2 * 60 * 1000;
+const CORNERS_STATUS_CACHE_TTL_MS = 5 * 60 * 1000;
+const CORNERS_QUOTA_CACHE_TTL_MS = 15 * 60 * 1000;
+const CORNERS_SUSPENDED_CACHE_TTL_MS = 30 * 60 * 1000;
+const CORNERS_FATAL_AUTH_CODES = new Set(['ACCOUNT_SUSPENDED', 'INVALID_API_KEY', 'QUOTA_EXCEEDED']);
+const FINISHED_FIXTURE_STATUSES = new Set(['FT', 'AET', 'PEN']);
+const CORNERS_UNAVAILABLE_DISPLAY_MSG = 'Données corners temporairement indisponibles';
+
 const cornersRuntimeStats = {
   apiCalls: 0,
   cacheHits: 0,
+  lastFingerprint: null as string | null,
   lastFetchAtUtc: null as string | null,
   lastError: null as string | null,
   lastErrorCode: null as string | null,
   lastVerifiedConnected: null as boolean | null,
   lastCheckedAtUtc: null as string | null,
+  lastHttpStatus: null as number | null,
+  lastEndpoint: null as string | null,
+  lastPaging: null as { current: number; total: number } | null,
+  lastUpstreamErrors: null as any,
+  lastPlan: null as string | null,
+  lastSubscriptionActive: null as boolean | null,
+  lastMatchesFound: { home: 0, away: 0, total: 0, homeAtHome: 0, awayAtAway: 0 },
+  lastCornersRetrieved: { home: 0, away: 0, total: 0, firstHalfHome: 0, firstHalfAway: 0 },
+  lastSeasonsChecked: [] as number[],
   quotaCurrent: null as number | null,
   quotaLimitDay: null as number | null,
-  quotaExhausted: false
+  quotaRemaining: null as number | null,
+  quotaExhausted: false,
+  blockedUntilMs: null as number | null,
+  lastStatusCheckedAtMs: null as number | null,
+  lastStatusDiagnostic: null as any
 };
+
+function syncCornersRuntimeFingerprint(fingerprint: string | null) {
+  if (cornersRuntimeStats.lastFingerprint !== fingerprint) {
+    cornersRuntimeStats.lastFingerprint = fingerprint;
+    cornersRuntimeStats.lastError = null;
+    cornersRuntimeStats.lastErrorCode = null;
+    cornersRuntimeStats.lastVerifiedConnected = null;
+    cornersRuntimeStats.lastHttpStatus = null;
+    cornersRuntimeStats.lastUpstreamErrors = null;
+    cornersRuntimeStats.lastPlan = null;
+    cornersRuntimeStats.lastSubscriptionActive = null;
+    cornersRuntimeStats.quotaCurrent = null;
+    cornersRuntimeStats.quotaLimitDay = null;
+    cornersRuntimeStats.quotaRemaining = null;
+    cornersRuntimeStats.quotaExhausted = false;
+    cornersRuntimeStats.blockedUntilMs = null;
+    cornersRuntimeStats.lastStatusCheckedAtMs = null;
+    cornersRuntimeStats.lastStatusDiagnostic = null;
+  }
+}
+
+function recordCornersCooldown(errorCode: string | null) {
+  const now = Date.now();
+  if (errorCode === 'ACCOUNT_SUSPENDED' || errorCode === 'INVALID_API_KEY') {
+    cornersRuntimeStats.blockedUntilMs = now + CORNERS_SUSPENDED_CACHE_TTL_MS;
+  } else if (errorCode === 'QUOTA_EXCEEDED') {
+    cornersRuntimeStats.blockedUntilMs = now + CORNERS_QUOTA_CACHE_TTL_MS;
+  } else if (errorCode === 'NETWORK_ERROR' || errorCode === 'UPSTREAM_ERROR') {
+    cornersRuntimeStats.blockedUntilMs = now + CORNERS_ERR_CACHE_TTL_MS;
+  } else {
+    cornersRuntimeStats.blockedUntilMs = null;
+  }
+}
+
+function computeCornersAvailabilityMeta(configured: boolean, errorCode: string | null, verifiedConnected: boolean | null) {
+  const nextRetryAtUtc = cornersRuntimeStats.blockedUntilMs && cornersRuntimeStats.blockedUntilMs > Date.now()
+    ? new Date(cornersRuntimeStats.blockedUntilMs).toISOString()
+    : null;
+  const isSuspended = errorCode === 'ACCOUNT_SUSPENDED';
+  const availabilityState: 'AVAILABLE' | 'SUSPENDED' | 'QUOTA_EXCEEDED' | 'TEMPORARILY_UNAVAILABLE' | 'NOT_CONFIGURED' | 'NOT_TESTED' =
+    !configured
+      ? 'NOT_CONFIGURED'
+      : isSuspended
+        ? 'SUSPENDED'
+        : errorCode === 'QUOTA_EXCEEDED'
+          ? 'QUOTA_EXCEEDED'
+          : errorCode
+            ? 'TEMPORARILY_UNAVAILABLE'
+            : verifiedConnected === true
+              ? 'AVAILABLE'
+              : 'NOT_TESTED';
+  const displayMessage = availabilityState === 'AVAILABLE'
+    ? 'Données corners disponibles (API-Football v3)'
+    : CORNERS_UNAVAILABLE_DISPLAY_MSG;
+  return {
+    availabilityState,
+    isSuspended,
+    displayMessage,
+    nextRetryAtUtc,
+    renderFreeCompatible: true,
+    dedicatedIpRequired: false,
+    rateLimitPolicy: {
+      cacheTtlMinutes: Math.round(CORNERS_CACHE_TTL_MS / 60000),
+      suspendedCooldownMinutes: Math.round(CORNERS_SUSPENDED_CACHE_TTL_MS / 60000),
+      quotaCooldownMinutes: Math.round(CORNERS_QUOTA_CACHE_TTL_MS / 60000),
+      statusCacheMinutes: Math.round(CORNERS_STATUS_CACHE_TTL_MS / 60000),
+      bypassesUpstreamProtections: false
+    }
+  };
+}
+
+export function buildCornersActionRequired(errorCode: string | null, detail?: string | null): string {
+  switch (errorCode) {
+    case 'API_KEY_MISSING':
+      return 'Ajoutez une clé valide dans la variable d’environnement serveur API_FOOTBALL_KEY sur Render puis redéployez le service.';
+    case 'ACCOUNT_SUSPENDED':
+      return 'Le compte API-Football v3 est suspendu. Connectez-vous sur https://dashboard.api-football.com pour vérifier/réactiver l’abonnement, puis mettez à jour API_FOOTBALL_KEY sur Render.';
+    case 'INVALID_API_KEY':
+      return 'La clé API_FOOTBALL_KEY a été refusée par API-Football v3. Copiez une clé active depuis https://dashboard.api-football.com dans Render sans guillemets ni espaces.';
+    case 'QUOTA_EXCEEDED':
+      return 'Quota journalier API-Football v3 épuisé. Attendez la réinitialisation quotidienne (00:00 UTC) ou passez à un plan supérieur sur dashboard.api-football.com.';
+    case 'PLAN_RESTRICTED_LAST_PARAM':
+      return 'Le plan API-Football v3 ne permet pas le paramètre last=. Le serveur bascule automatiquement sur la requête par saison (?season=).';
+    case 'TEAM_NOT_FOUND':
+      return 'Vérifiez le nom exact de l’équipe ou fournissez ?homeId= / ?awayId= dans /api/corners/diagnostic.';
+    case 'NO_FINISHED_FIXTURES':
+      return 'Aucun match terminé retourné pour la saison vérifiée. Testez une autre saison via ?season=YYYY.';
+    case 'TEAM_ID_MISMATCH':
+      return 'L’ID d’équipe retourné par /teams ne correspond pas à celui présent dans /fixtures/statistics. Vérifiez ?homeId= / ?awayId=.';
+    case 'CORNERS_NOT_PROVIDED':
+      return 'Cette compétition ou ce plan API-Football v3 ne publie pas la statistique « Corner Kicks » pour ces matchs terminés. Aucune donnée inventée.';
+    case 'NETWORK_ERROR':
+    case 'UPSTREAM_ERROR':
+      return 'API-Football v3 est temporairement inaccessible. Réessayez dans quelques instants via /api/corners/diagnostic?refresh=1.';
+    case 'NOT_TESTED_YET':
+      return 'Lancez /api/corners/diagnostic?refresh=1 pour tester réellement la connexion API-Football v3.';
+    case null:
+    case undefined:
+    case 'OK':
+      return 'Aucune action requise : la source réelle API-Football v3 répond normalement.';
+    default:
+      return detail
+        ? `Vérifiez la réponse API-Football v3 : ${detail}`
+        : 'Vérifiez la configuration API_FOOTBALL_KEY et l’état du compte sur dashboard.api-football.com.';
+  }
+}
+
+export function getCornersCandidateSeasons(explicitSeason?: number | null): number[] {
+  if (typeof explicitSeason === 'number' && Number.isInteger(explicitSeason) && explicitSeason >= 2015 && explicitSeason <= 2035) {
+    return [explicitSeason];
+  }
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth(); // 0-indexed (6 = July)
+  const primary = month >= 6 ? year : year - 1;
+  return [primary, primary - 1];
+}
 
 export function sanitizeApiFootballKey(rawKey?: string | null): {
   key: string | null;
@@ -3080,7 +3249,25 @@ export function sanitizeApiFootballKey(rawKey?: string | null): {
 }
 
 function resolveApiFootballKeyMeta() {
-  return sanitizeApiFootballKey(process.env.API_FOOTBALL_KEY);
+  const meta = sanitizeApiFootballKey(process.env.API_FOOTBALL_KEY);
+  syncCornersRuntimeFingerprint(meta.tokenFingerprint);
+  return meta;
+}
+
+export function readApiFootballRateLimitHeaders(headers?: { get(name: string): string | null } | null): {
+  limitDay: number | null;
+  remaining: number | null;
+  current: number | null;
+} {
+  if (!headers || typeof headers.get !== 'function') {
+    return { limitDay: null, remaining: null, current: null };
+  }
+  const rawLimit = headers.get('x-ratelimit-requests-limit') || headers.get('X-RateLimit-requests-Limit');
+  const rawRem = headers.get('x-ratelimit-requests-remaining') || headers.get('X-RateLimit-requests-Remaining');
+  const limitDay = rawLimit && /^\d+$/.test(rawLimit.trim()) ? Number(rawLimit.trim()) : null;
+  const remaining = rawRem && /^\d+$/.test(rawRem.trim()) ? Number(rawRem.trim()) : null;
+  const current = limitDay !== null && remaining !== null ? Math.max(0, limitDay - remaining) : null;
+  return { limitDay, remaining, current };
 }
 
 /**
@@ -3091,6 +3278,7 @@ export function getCornersProviderStatus() {
   const isValidConfigured = Boolean(keyMeta.key);
   const baseUrl = String(process.env.API_FOOTBALL_BASE_URL || 'https://v3.football.api-sports.io').trim().replace(/\/+$/, '');
   const hasUpstreamError = Boolean(cornersRuntimeStats.lastErrorCode);
+  const exactCause = !isValidConfigured ? 'API_KEY_MISSING' : cornersRuntimeStats.lastErrorCode;
   const statusLabel = !isValidConfigured
     ? 'DONNÉES INDISPONIBLES'
     : hasUpstreamError
@@ -3108,6 +3296,10 @@ export function getCornersProviderStatus() {
           ? 'Connexion API-Football v3 vérifiée côté serveur pour les statistiques réelles de corners (cache 30 min actif).'
           : 'Clé API_FOOTBALL_KEY présente côté serveur (connexion réelle non encore testée — lancez /api/corners/diagnostic?refresh=1).';
 
+  const diagnosticCause = exactCause || (cornersRuntimeStats.lastVerifiedConnected ? 'OK' : 'NOT_TESTED_YET');
+  const actionRequired = buildCornersActionRequired(diagnosticCause, cornersRuntimeStats.lastError);
+  const availMeta = computeCornersAvailabilityMeta(isValidConfigured, exactCause, cornersRuntimeStats.lastVerifiedConnected);
+
   return {
     configured: isValidConfigured,
     keyPresent: isValidConfigured,
@@ -3118,7 +3310,14 @@ export function getCornersProviderStatus() {
     tokenFingerprint: keyMeta.tokenFingerprint,
     connected: isValidConfigured && !hasUpstreamError ? cornersRuntimeStats.lastVerifiedConnected : false,
     statusLabel,
-    errorCode: !isValidConfigured ? 'API_KEY_MISSING' : cornersRuntimeStats.lastErrorCode,
+    displayMessage: availMeta.displayMessage,
+    availabilityState: availMeta.availabilityState,
+    isSuspended: availMeta.isSuspended,
+    nextRetryAtUtc: availMeta.nextRetryAtUtc,
+    renderFreeCompatible: availMeta.renderFreeCompatible,
+    dedicatedIpRequired: availMeta.dedicatedIpRequired,
+    rateLimitPolicy: availMeta.rateLimitPolicy,
+    errorCode: exactCause,
     provider: isValidConfigured ? 'API-Football v3' : null,
     recommendedSource: 'API-Football v3 (v3.football.api-sports.io)',
     envVarName: 'API_FOOTBALL_KEY',
@@ -3133,9 +3332,39 @@ export function getCornersProviderStatus() {
       lastCheckedAtUtc: cornersRuntimeStats.lastCheckedAtUtc,
       lastError: cornersRuntimeStats.lastError,
       lastErrorCode: cornersRuntimeStats.lastErrorCode,
+      lastHttpStatus: cornersRuntimeStats.lastHttpStatus,
+      lastEndpoint: cornersRuntimeStats.lastEndpoint,
+      lastPaging: cornersRuntimeStats.lastPaging,
       quotaCurrent: cornersRuntimeStats.quotaCurrent,
       quotaLimitDay: cornersRuntimeStats.quotaLimitDay,
+      quotaRemaining: cornersRuntimeStats.quotaRemaining,
       quotaExhausted: cornersRuntimeStats.quotaExhausted
+    },
+    diagnosticSummary: {
+      keyConfigured: isValidConfigured,
+      availabilityState: availMeta.availabilityState,
+      isSuspended: availMeta.isSuspended,
+      displayMessage: availMeta.displayMessage,
+      nextRetryAtUtc: availMeta.nextRetryAtUtc,
+      renderFreeCompatible: true,
+      dedicatedIpRequired: false,
+      apiResponse: {
+        httpStatus: cornersRuntimeStats.lastHttpStatus,
+        endpoint: cornersRuntimeStats.lastEndpoint,
+        errors: cornersRuntimeStats.lastUpstreamErrors,
+        plan: cornersRuntimeStats.lastPlan,
+        active: cornersRuntimeStats.lastSubscriptionActive,
+        quotaCurrent: cornersRuntimeStats.quotaCurrent,
+        quotaLimitDay: cornersRuntimeStats.quotaLimitDay,
+        quotaRemaining: cornersRuntimeStats.quotaRemaining,
+        quotaExhausted: cornersRuntimeStats.quotaExhausted,
+        paging: cornersRuntimeStats.lastPaging
+      },
+      matchesFound: cornersRuntimeStats.lastMatchesFound,
+      cornersRetrieved: cornersRuntimeStats.lastCornersRetrieved,
+      seasonsChecked: cornersRuntimeStats.lastSeasonsChecked,
+      exactCause: diagnosticCause,
+      actionRequired
     },
     supportedLines: [6.5, 7.5, 8.5, 9.5, 10.5, 11.5],
     requestedLabels: [
@@ -3184,6 +3413,13 @@ function classifyApiFootballError(httpStatus: number | null, errText: string | n
       transient: false
     };
   }
+  if (low.includes('last parameter') || (low.includes('plan') && low.includes('last'))) {
+    return {
+      code: 'PLAN_RESTRICTED_LAST_PARAM',
+      message: errText || 'Plan API-Football v3 : le paramètre last= n’est pas disponible (bascule automatique vers ?season=).',
+      transient: false
+    };
+  }
   if (httpStatus === 401 || httpStatus === 403 || low.includes('api key') || low.includes('token') || low.includes('access')) {
     return { code: 'INVALID_API_KEY', message: errText || `Clé API-Football v3 invalide ou non autorisée (HTTP ${httpStatus ?? 401}).`, transient: false };
   }
@@ -3199,7 +3435,7 @@ function classifyApiFootballError(httpStatus: number | null, errText: string | n
   return { code: 'NETWORK_ERROR', message: 'Impossible de joindre API-Football v3 (timeout ou réseau).', transient: true };
 }
 
-function parseStrictCornerCount(val: any): number | null {
+export function parseStrictCornerCount(val: any): number | null {
   if (typeof val === 'number') {
     return Number.isInteger(val) && val >= 0 ? val : null;
   }
@@ -3211,6 +3447,100 @@ function parseStrictCornerCount(val: any): number | null {
     }
   }
   return null;
+}
+
+function readApiFootballStatByNames(statsList: any, names: string[]): number | null {
+  if (!Array.isArray(statsList)) return null;
+  const targets = names.map((n) => n.trim().toLowerCase().replace(/\s+/g, ' '));
+  const entry = statsList.find((st: any) => {
+    const t = String(st?.type || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return targets.includes(t);
+  });
+  return entry ? parseStrictCornerCount(entry.value) : null;
+}
+
+/**
+ * Extrait strictement les corners (« Corner Kicks ») et statistiques secondaires d'une réponse
+ * API-Football v3 /fixtures/statistics. Détecte les écarts d'ID équipe et lit les corners HT uniquement
+ * si l'API fournit explicitement une ventilation 1ère mi-temps (zéro division par 2).
+ */
+export function extractCornerStatsFromApiFootballResponse(
+  rows: any[],
+  teamId: number
+): {
+  mismatch: boolean;
+  cornersFor: number | null;
+  cornersAgainst: number | null;
+  cornersFirstHalfFor: number | null;
+  cornersFirstHalfAgainst: number | null;
+  shotsFor: number | null;
+  shotsAgainst: number | null;
+  shotsOnTargetFor: number | null;
+  shotsOnTargetAgainst: number | null;
+  yellowCardsFor: number | null;
+  yellowCardsAgainst: number | null;
+} {
+  const empty = {
+    mismatch: false,
+    cornersFor: null,
+    cornersAgainst: null,
+    cornersFirstHalfFor: null,
+    cornersFirstHalfAgainst: null,
+    shotsFor: null,
+    shotsAgainst: null,
+    shotsOnTargetFor: null,
+    shotsOnTargetAgainst: null,
+    yellowCardsFor: null,
+    yellowCardsAgainst: null
+  };
+  if (!Array.isArray(rows) || rows.length < 2) return empty;
+  const targetId = Number(teamId);
+  const ownRow = rows.find((r: any) => Number(r?.team?.id) === targetId);
+  if (!ownRow) {
+    return { ...empty, mismatch: true };
+  }
+  const oppRow = rows.find((r: any) => Number(r?.team?.id) !== targetId);
+
+  const cornerNames = ['corner kicks', 'corner kick', 'corners'];
+  const htCornerNames = [
+    '1st half corner kicks',
+    'first half corner kicks',
+    'corner kicks (1st half)',
+    'corner kicks 1st half'
+  ];
+
+  const extractHtForRow = (row: any): number | null => {
+    if (!row) return null;
+    if (Array.isArray(row.statistics_first_half)) {
+      const v = readApiFootballStatByNames(row.statistics_first_half, cornerNames);
+      if (v !== null) return v;
+    }
+    const inlineHt = readApiFootballStatByNames(row.statistics, htCornerNames);
+    if (inlineHt !== null) return inlineHt;
+    if (Array.isArray(row.statistics)) {
+      const htEntry = row.statistics.find((st: any) => {
+        const halfTag = String(st?.half || st?.period || '').trim().toLowerCase();
+        const typeNorm = String(st?.type || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        return (halfTag === '1st' || halfTag === '1h' || halfTag === 'first') && cornerNames.includes(typeNorm);
+      });
+      if (htEntry) return parseStrictCornerCount(htEntry.value);
+    }
+    return null;
+  };
+
+  return {
+    mismatch: false,
+    cornersFor: readApiFootballStatByNames(ownRow.statistics, cornerNames),
+    cornersAgainst: oppRow ? readApiFootballStatByNames(oppRow.statistics, cornerNames) : null,
+    cornersFirstHalfFor: extractHtForRow(ownRow),
+    cornersFirstHalfAgainst: oppRow ? extractHtForRow(oppRow) : null,
+    shotsFor: readApiFootballStatByNames(ownRow.statistics, ['total shots']),
+    shotsAgainst: oppRow ? readApiFootballStatByNames(oppRow.statistics, ['total shots']) : null,
+    shotsOnTargetFor: readApiFootballStatByNames(ownRow.statistics, ['shots on goal', 'shots on target']),
+    shotsOnTargetAgainst: oppRow ? readApiFootballStatByNames(oppRow.statistics, ['shots on goal', 'shots on target']) : null,
+    yellowCardsFor: readApiFootballStatByNames(ownRow.statistics, ['yellow cards']),
+    yellowCardsAgainst: oppRow ? readApiFootballStatByNames(oppRow.statistics, ['yellow cards']) : null
+  };
 }
 
 function normalizeTeamLookup(name: string): string {
@@ -3227,83 +3557,177 @@ function pickBestApiFootballTeam(rows: any[], queryName: string): { id: number; 
   if (!Array.isArray(rows) || rows.length === 0) return null;
   const qNorm = normalizeTeamLookup(queryName);
   const qRaw = String(queryName || '').toLowerCase().trim();
+  const qTokens = qNorm.split(' ').filter((t) => t.length >= 2);
   const exact = rows.find((r) => String(r?.team?.name || '').toLowerCase().trim() === qRaw);
   const normMatch = !exact ? rows.find((r) => normalizeTeamLookup(r?.team?.name || '') === qNorm) : null;
   const partialMatch = !exact && !normMatch && qNorm.length >= 3
     ? rows.find((r) => {
         const tn = normalizeTeamLookup(r?.team?.name || '');
+        if (!tn) return false;
         return tn.includes(qNorm) || qNorm.includes(tn);
       })
     : null;
-  const chosen = exact || normMatch || partialMatch || rows[0];
-  const id = chosen?.team?.id;
+  const tokenOverlap = !exact && !normMatch && !partialMatch && qTokens.length > 0
+    ? rows.find((r) => {
+        const tTokens = normalizeTeamLookup(r?.team?.name || '').split(' ').filter(Boolean);
+        return qTokens.every((qt) => tTokens.includes(qt));
+      })
+    : null;
+  const chosen = exact || normMatch || partialMatch || tokenOverlap || null;
+  if (!chosen) return null;
+  const id = Number(chosen?.team?.id);
   if (!Number.isInteger(id) || id <= 0) return null;
   return { id, name: String(chosen?.team?.name || queryName) };
 }
 
+function sortAndDedupeFixturesDesc(fixtures: any[]): any[] {
+  const seen = new Set<number>();
+  const valid: any[] = [];
+  for (const fx of fixtures || []) {
+    const fxId = Number(fx?.fixture?.id);
+    if (!Number.isInteger(fxId) || fxId <= 0 || seen.has(fxId)) continue;
+    const shortStatus = String(fx?.fixture?.status?.short || '').trim().toUpperCase();
+    if (shortStatus && !FINISHED_FIXTURE_STATUSES.has(shortStatus)) continue;
+    seen.add(fxId);
+    valid.push(fx);
+  }
+  valid.sort((a, b) => {
+    const ta = typeof a?.fixture?.timestamp === 'number' ? a.fixture.timestamp : Date.parse(a?.fixture?.date || '') / 1000 || 0;
+    const tb = typeof b?.fixture?.timestamp === 'number' ? b.fixture.timestamp : Date.parse(b?.fixture?.date || '') / 1000 || 0;
+    return tb - ta;
+  });
+  return valid;
+}
+
 /**
- * Adaptateur serveur réel API-Football v3 avec cache par équipe (30 min, 10 min négatif, 2 min erreur transitoire),
- * détection des erreurs HTTP / quotas / JSON `errors`, et suivi du lieu (domicile/extérieur).
+ * Adaptateur serveur réel API-Football v3 avec cache par équipe (30 min, 5 min négatif, 2 min erreur transitoire),
+ * lecture des headers de quota, bascule automatique ?last= → ?season= (pagination incluse),
+ * extraction stricte « Corner Kicks » (+ HT si fourni), et court-circuit en cas de compte suspendu / quota épuisé.
  * Retourne strictement null si la clé serveur API_FOOTBALL_KEY est absente.
  * Aucune statistique fictive n'est jamais inventée.
  */
 export async function fetchExternalCornersSamples(
   homeTeamName: string,
   awayTeamName: string,
-  options?: { bypassCache?: boolean }
+  options?: {
+    bypassCache?: boolean;
+    homeTeamId?: number | null;
+    awayTeamId?: number | null;
+    season?: number | null;
+    includeFirstHalf?: boolean;
+  }
 ): Promise<ExternalCornersFetchResult | null> {
   const keyMeta = resolveApiFootballKeyMeta();
   const apiKey = keyMeta.key;
   if (!apiKey) return null;
   const status = getCornersProviderStatus();
 
-  const safeFetchJson = async (url: string): Promise<{ data: any | null; errorCode: string | null; errorMessage: string | null; transient: boolean }> => {
+  // Respecter les limites du compte gratuit : court-circuit si compte suspendu/quota épuisé encore en cooldown
+  if (!options?.bypassCache && cornersRuntimeStats.blockedUntilMs && cornersRuntimeStats.blockedUntilMs > Date.now()) {
+    cornersRuntimeStats.cacheHits++;
+    const errCode = cornersRuntimeStats.lastErrorCode || 'TEMPORARILY_UNAVAILABLE';
+    const errMsg = cornersRuntimeStats.lastError || CORNERS_UNAVAILABLE_DISPLAY_MSG;
+    return {
+      home: [],
+      away: [],
+      sourceName: 'API-Football v3 (cache cooldown)',
+      cacheHit: true,
+      updatedAtUtc: cornersRuntimeStats.lastCheckedAtUtc || new Date().toISOString(),
+      reasonCode: errCode,
+      unavailableReason: `${CORNERS_UNAVAILABLE_DISPLAY_MSG} (${errMsg})`
+    };
+  }
+
+  const safeFetchJson = async (
+    url: string,
+    endpointLabel: string
+  ): Promise<{
+    data: any | null;
+    errorCode: string | null;
+    errorMessage: string | null;
+    transient: boolean;
+    httpStatus: number | null;
+    paging: { current: number; total: number } | null;
+  }> => {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const timer = setTimeout(() => ctrl.abort(), 8000);
     cornersRuntimeStats.apiCalls++;
     cornersRuntimeStats.lastFetchAtUtc = new Date().toISOString();
+    cornersRuntimeStats.lastEndpoint = endpointLabel;
     try {
       const resp = await fetch(url, {
         headers: { 'x-apisports-key': apiKey },
         signal: ctrl.signal
       });
+      cornersRuntimeStats.lastHttpStatus = resp.status;
+      const rl = readApiFootballRateLimitHeaders(resp.headers);
+      if (rl.limitDay !== null) cornersRuntimeStats.quotaLimitDay = rl.limitDay;
+      if (rl.remaining !== null) {
+        cornersRuntimeStats.quotaRemaining = rl.remaining;
+        cornersRuntimeStats.quotaExhausted = rl.remaining <= 0;
+      }
+      if (rl.current !== null) cornersRuntimeStats.quotaCurrent = rl.current;
+
       const json: any = await resp.json().catch(() => null);
+      const paging = json?.paging && typeof json.paging.current === 'number' && typeof json.paging.total === 'number'
+        ? { current: json.paging.current, total: json.paging.total }
+        : null;
+      cornersRuntimeStats.lastPaging = paging;
+
       if (!resp.ok) {
         const apiErr = parseApiFootballErrors(json?.errors);
         const cls = classifyApiFootballError(resp.status, apiErr);
+        cornersRuntimeStats.lastUpstreamErrors = json?.errors || null;
         cornersRuntimeStats.lastError = cls.message;
         cornersRuntimeStats.lastErrorCode = cls.code;
+        if (CORNERS_FATAL_AUTH_CODES.has(cls.code)) cornersRuntimeStats.lastVerifiedConnected = false;
         if (cls.code === 'QUOTA_EXCEEDED') cornersRuntimeStats.quotaExhausted = true;
-        return { data: null, errorCode: cls.code, errorMessage: cls.message, transient: cls.transient };
+        recordCornersCooldown(cls.code);
+        return { data: null, errorCode: cls.code, errorMessage: cls.message, transient: cls.transient, httpStatus: resp.status, paging };
       }
       const apiErr = parseApiFootballErrors(json?.errors);
       if (apiErr) {
         const cls = classifyApiFootballError(resp.status, apiErr);
-        cornersRuntimeStats.lastError = cls.message;
-        cornersRuntimeStats.lastErrorCode = cls.code;
-        if (cls.code === 'QUOTA_EXCEEDED') cornersRuntimeStats.quotaExhausted = true;
-        return { data: null, errorCode: cls.code, errorMessage: cls.message, transient: cls.transient };
+        cornersRuntimeStats.lastUpstreamErrors = json?.errors || null;
+        if (cls.code !== 'PLAN_RESTRICTED_LAST_PARAM') {
+          cornersRuntimeStats.lastError = cls.message;
+          cornersRuntimeStats.lastErrorCode = cls.code;
+          if (CORNERS_FATAL_AUTH_CODES.has(cls.code)) cornersRuntimeStats.lastVerifiedConnected = false;
+          if (cls.code === 'QUOTA_EXCEEDED') cornersRuntimeStats.quotaExhausted = true;
+          recordCornersCooldown(cls.code);
+        }
+        return { data: null, errorCode: cls.code, errorMessage: cls.message, transient: cls.transient, httpStatus: resp.status, paging };
       }
+      cornersRuntimeStats.lastUpstreamErrors = null;
       cornersRuntimeStats.lastError = null;
       cornersRuntimeStats.lastErrorCode = null;
-      return { data: json, errorCode: null, errorMessage: null, transient: false };
+      cornersRuntimeStats.lastVerifiedConnected = true;
+      cornersRuntimeStats.blockedUntilMs = null;
+      return { data: json, errorCode: null, errorMessage: null, transient: false, httpStatus: resp.status, paging };
     } catch (err: any) {
       const msg = err?.name === 'AbortError'
-        ? 'Délai dépassé (timeout 7s) vers API-Football v3.'
+        ? 'Délai dépassé (timeout 8s) vers API-Football v3.'
         : (err?.message || 'Erreur réseau vers API-Football v3.');
+      cornersRuntimeStats.lastHttpStatus = null;
+      cornersRuntimeStats.lastUpstreamErrors = null;
       cornersRuntimeStats.lastError = msg;
       cornersRuntimeStats.lastErrorCode = 'NETWORK_ERROR';
-      return { data: null, errorCode: 'NETWORK_ERROR', errorMessage: msg, transient: true };
+      return { data: null, errorCode: 'NETWORK_ERROR', errorMessage: msg, transient: true, httpStatus: null, paging: null };
     } finally {
       clearTimeout(timer);
     }
   };
 
+  const explicitSeason = typeof options?.season === 'number' && Number.isInteger(options.season) ? options.season : null;
+  const includeFirstHalf = options?.includeFirstHalf === true;
+
   const fetchTeamCornersCached = async (
-    teamName: string
+    teamName: string,
+    explicitTeamId?: number | null
   ): Promise<{ samples: CornerSample[]; cacheHit: boolean; updatedAtUtc: string; resolution: CornersTeamResolutionEntry }> => {
     const cleanName = String(teamName || '').trim();
-    if (cleanName.length < 2) {
+    const hasExplicitId = typeof explicitTeamId === 'number' && Number.isInteger(explicitTeamId) && explicitTeamId > 0;
+    if (!hasExplicitId && cleanName.length < 2) {
       return {
         samples: [],
         cacheHit: false,
@@ -3311,7 +3735,8 @@ export async function fetchExternalCornersSamples(
         resolution: { query: cleanName, id: null, name: null, reasonCode: 'INVALID_TEAM_NAME', reason: 'Nom d’équipe invalide pour la recherche API-Football v3.' }
       };
     }
-    const cacheKey = `corners_team_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+
+    const cacheKey = `corners_v2_${hasExplicitId ? `id_${explicitTeamId}` : cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_s_${explicitSeason || 'auto'}_ht_${includeFirstHalf ? '1' : '0'}`;
     if (!options?.bypassCache) {
       const cached = getCached(cacheKey, CORNERS_CACHE_TTL_MS);
       if (cached && Array.isArray(cached.samples)) {
@@ -3320,138 +3745,264 @@ export async function fetchExternalCornersSamples(
           samples: cached.samples,
           cacheHit: true,
           updatedAtUtc: cached.updatedAtUtc || new Date().toISOString(),
-          resolution: cached.resolution || { query: cleanName, id: null, name: null }
+          resolution: cached.resolution || { query: cleanName, id: hasExplicitId ? explicitTeamId! : null, name: null }
         };
       }
     }
 
     return runDeduplicated(cacheKey, async () => {
       const updatedAtUtc = new Date().toISOString();
-      const searchRes = await safeFetchJson(`${status.baseUrl}/teams?search=${encodeURIComponent(cleanName)}`);
-      if (!searchRes.data) {
-        const resEntry: CornersTeamResolutionEntry = {
-          query: cleanName,
-          id: null,
-          name: null,
-          reasonCode: searchRes.errorCode || 'NETWORK_ERROR',
-          reason: searchRes.errorMessage || 'Échec de recherche de l’équipe sur API-Football v3.'
-        };
-        setCached(cacheKey, { samples: [], updatedAtUtc, resolution: resEntry }, searchRes.transient ? CORNERS_ERR_CACHE_TTL_MS : CORNERS_NEG_CACHE_TTL_MS);
-        return { samples: [], cacheHit: false, updatedAtUtc, resolution: resEntry };
-      }
-      const picked = pickBestApiFootballTeam(searchRes.data?.response, cleanName);
-      if (!picked) {
-        const resEntry: CornersTeamResolutionEntry = {
-          query: cleanName,
-          id: null,
-          name: null,
-          reasonCode: 'TEAM_NOT_FOUND',
-          reason: `Équipe « ${cleanName} » introuvable dans API-Football v3.`
-        };
-        setCached(cacheKey, { samples: [], updatedAtUtc, resolution: resEntry }, CORNERS_NEG_CACHE_TTL_MS);
-        return { samples: [], cacheHit: false, updatedAtUtc, resolution: resEntry };
+      let picked: { id: number; name: string } | null = null;
+      let candidatesCount = 0;
+      let lastMethodUsed: CornersTeamResolutionEntry['lastMethodUsed'] = null;
+
+      if (hasExplicitId) {
+        picked = { id: explicitTeamId!, name: cleanName || `Team #${explicitTeamId}` };
+        lastMethodUsed = 'direct_id';
+      } else {
+        const searchRes = await safeFetchJson(`${status.baseUrl}/teams?search=${encodeURIComponent(cleanName)}`, '/teams?search=...');
+        if (!searchRes.data) {
+          const resEntry: CornersTeamResolutionEntry = {
+            query: cleanName,
+            id: null,
+            name: null,
+            candidatesCount: 0,
+            reasonCode: searchRes.errorCode || 'NETWORK_ERROR',
+            reason: searchRes.errorMessage || 'Échec de recherche de l’équipe sur API-Football v3.'
+          };
+          setCached(cacheKey, { samples: [], updatedAtUtc, resolution: resEntry }, searchRes.transient ? CORNERS_ERR_CACHE_TTL_MS : CORNERS_NEG_CACHE_TTL_MS);
+          return { samples: [], cacheHit: false, updatedAtUtc, resolution: resEntry };
+        }
+        const rows = Array.isArray(searchRes.data?.response) ? searchRes.data.response : [];
+        candidatesCount = rows.length;
+        picked = pickBestApiFootballTeam(rows, cleanName);
+        if (!picked) {
+          const resEntry: CornersTeamResolutionEntry = {
+            query: cleanName,
+            id: null,
+            name: null,
+            candidatesCount,
+            reasonCode: 'TEAM_NOT_FOUND',
+            reason: `Équipe « ${cleanName} » introuvable dans API-Football v3 (${candidatesCount} candidat(s) évalué(s)).`
+          };
+          setCached(cacheKey, { samples: [], updatedAtUtc, resolution: resEntry }, CORNERS_NEG_CACHE_TTL_MS);
+          return { samples: [], cacheHit: false, updatedAtUtc, resolution: resEntry };
+        }
       }
 
-      const fixturesRes = await safeFetchJson(`${status.baseUrl}/fixtures?team=${picked.id}&status=FT&last=10`);
-      if (!fixturesRes.data) {
-        const resEntry: CornersTeamResolutionEntry = {
-          query: cleanName,
-          id: picked.id,
-          name: picked.name,
-          reasonCode: fixturesRes.errorCode || 'NETWORK_ERROR',
-          reason: fixturesRes.errorMessage || 'Impossible de récupérer les 5 à 10 derniers matchs terminés.'
-        };
-        setCached(cacheKey, { samples: [], updatedAtUtc, resolution: resEntry }, fixturesRes.transient ? CORNERS_ERR_CACHE_TTL_MS : CORNERS_NEG_CACHE_TTL_MS);
-        return { samples: [], cacheHit: false, updatedAtUtc, resolution: resEntry };
+      const seasonsChecked: number[] = [];
+      let fixturesPaging: { current: number; total: number } | null = null;
+      let rawFixtures: any[] = [];
+      let lastFixturesErrCode: string | null = null;
+      let lastFixturesErrMsg: string | null = null;
+
+      // 1) Essai rapide via ?last=15 (sauf si une saison précise est demandée)
+      if (!explicitSeason) {
+        const lastRes = await safeFetchJson(
+          `${status.baseUrl}/fixtures?team=${picked.id}&status=FT&last=15`,
+          `/fixtures?team=${picked.id}&status=FT&last=15`
+        );
+        if (lastRes.data) {
+          fixturesPaging = lastRes.paging;
+          rawFixtures = sortAndDedupeFixturesDesc(lastRes.data?.response || []);
+          lastMethodUsed = 'last';
+          for (const fx of rawFixtures) {
+            const s = Number(fx?.league?.season);
+            if (Number.isInteger(s) && !seasonsChecked.includes(s)) seasonsChecked.push(s);
+          }
+        } else {
+          lastFixturesErrCode = lastRes.errorCode;
+          lastFixturesErrMsg = lastRes.errorMessage;
+          if (CORNERS_FATAL_AUTH_CODES.has(String(lastRes.errorCode || ''))) {
+            const resEntry: CornersTeamResolutionEntry = {
+              query: cleanName,
+              id: picked.id,
+              name: picked.name,
+              candidatesCount,
+              reasonCode: lastRes.errorCode,
+              reason: lastRes.errorMessage
+            };
+            setCached(cacheKey, { samples: [], updatedAtUtc, resolution: resEntry }, CORNERS_NEG_CACHE_TTL_MS);
+            return { samples: [], cacheHit: false, updatedAtUtc, resolution: resEntry };
+          }
+        }
       }
-      const fixtures = Array.isArray(fixturesRes.data?.response) ? fixturesRes.data.response : [];
-      if (fixtures.length === 0) {
+
+      // 2) Repli automatique par saison (+ page 2 max si pagination) si last= non supporté ou insuffisant
+      if (rawFixtures.length < 5) {
+        const candidateSeasons = getCornersCandidateSeasons(explicitSeason);
+        const collected = [...rawFixtures];
+        for (const s of candidateSeasons) {
+          if (!seasonsChecked.includes(s)) seasonsChecked.push(s);
+          const seasonRes = await safeFetchJson(
+            `${status.baseUrl}/fixtures?team=${picked.id}&season=${s}&status=FT`,
+            `/fixtures?team=${picked.id}&season=${s}&status=FT`
+          );
+          if (!seasonRes.data) {
+            lastFixturesErrCode = seasonRes.errorCode;
+            lastFixturesErrMsg = seasonRes.errorMessage;
+            if (CORNERS_FATAL_AUTH_CODES.has(String(seasonRes.errorCode || ''))) break;
+            continue;
+          }
+          lastMethodUsed = 'season_fallback';
+          fixturesPaging = seasonRes.paging;
+          const pageRows = Array.isArray(seasonRes.data?.response) ? seasonRes.data.response : [];
+          collected.push(...pageRows);
+
+          if (seasonRes.paging && seasonRes.paging.total > 1 && pageRows.length > 0) {
+            const nextPageRes = await safeFetchJson(
+              `${status.baseUrl}/fixtures?team=${picked.id}&season=${s}&status=FT&page=2`,
+              `/fixtures?team=${picked.id}&season=${s}&status=FT&page=2`
+            );
+            if (nextPageRes.data) {
+              fixturesPaging = nextPageRes.paging || fixturesPaging;
+              collected.push(...(Array.isArray(nextPageRes.data?.response) ? nextPageRes.data.response : []));
+            }
+          }
+
+          rawFixtures = sortAndDedupeFixturesDesc(collected);
+          if (rawFixtures.length >= 10) break;
+        }
+      }
+
+      if (rawFixtures.length === 0) {
+        const errCode = lastFixturesErrCode && lastFixturesErrCode !== 'PLAN_RESTRICTED_LAST_PARAM'
+          ? lastFixturesErrCode
+          : 'NO_FINISHED_FIXTURES';
         const resEntry: CornersTeamResolutionEntry = {
           query: cleanName,
           id: picked.id,
           name: picked.name,
+          candidatesCount,
+          seasonsChecked,
+          lastMethodUsed,
+          fixturesPaging,
+          fixturesFound: 0,
           fixturesChecked: 0,
           fixturesWithCorners: 0,
-          reasonCode: 'NO_FINISHED_FIXTURES',
-          reason: `Aucun match terminé retourné par API-Football v3 pour ${picked.name}.`
+          homeFixturesWithCorners: 0,
+          awayFixturesWithCorners: 0,
+          firstHalfCornersCount: 0,
+          reasonCode: errCode,
+          reason: lastFixturesErrMsg && errCode !== 'NO_FINISHED_FIXTURES'
+            ? lastFixturesErrMsg
+            : `Aucun match terminé retourné par API-Football v3 pour ${picked.name} (saisons : ${seasonsChecked.join(', ') || 'auto'}).`
         };
         setCached(cacheKey, { samples: [], updatedAtUtc, resolution: resEntry }, CORNERS_NEG_CACHE_TTL_MS);
         return { samples: [], cacheHit: false, updatedAtUtc, resolution: resEntry };
       }
 
-      const seen = new Set<number>();
+      // Prioriser les 5 derniers matchs à domicile et les 5 derniers matchs à l'extérieur (plafond 12 requêtes stats par équipe)
+      const homeFixtures = rawFixtures.filter((fx) => Number(fx?.teams?.home?.id) === picked!.id).slice(0, 6);
+      const awayFixtures = rawFixtures.filter((fx) => Number(fx?.teams?.away?.id) === picked!.id).slice(0, 6);
+      const prioritized: any[] = [];
+      const pickedIds = new Set<number>();
+      for (const fx of [...homeFixtures.slice(0, 5), ...awayFixtures.slice(0, 5), ...rawFixtures]) {
+        const fxId = Number(fx?.fixture?.id);
+        if (!Number.isInteger(fxId) || pickedIds.has(fxId)) continue;
+        pickedIds.add(fxId);
+        prioritized.push(fx);
+        if (prioritized.length >= 12) break;
+      }
+
       const samples: CornerSample[] = [];
       let statsErrCode: string | null = null;
       let statsErrMsg: string | null = null;
       let fixturesChecked = 0;
+      let teamIdMismatchCount = 0;
+      let homeFixturesWithCorners = 0;
+      let awayFixturesWithCorners = 0;
+      let firstHalfCornersCount = 0;
 
-      for (const fx of fixtures) {
-        const fxId = fx?.fixture?.id;
-        if (!Number.isInteger(fxId) || seen.has(fxId)) continue;
-        seen.add(fxId);
+      for (const fx of prioritized) {
+        const fxId = Number(fx?.fixture?.id);
+        if (!Number.isInteger(fxId) || fxId <= 0) continue;
         fixturesChecked++;
 
-        const statsRes = await safeFetchJson(`${status.baseUrl}/fixtures/statistics?fixture=${fxId}`);
+        const statsUrl = `${status.baseUrl}/fixtures/statistics?fixture=${fxId}${includeFirstHalf ? '&half=true' : ''}`;
+        const statsRes = await safeFetchJson(statsUrl, `/fixtures/statistics?fixture=${fxId}${includeFirstHalf ? '&half=true' : ''}`);
         if (!statsRes.data) {
           statsErrCode = statsRes.errorCode;
           statsErrMsg = statsRes.errorMessage;
-          if (statsRes.errorCode === 'QUOTA_EXCEEDED' || statsRes.errorCode === 'INVALID_API_KEY' || statsRes.errorCode === 'ACCOUNT_SUSPENDED') break;
+          if (CORNERS_FATAL_AUTH_CODES.has(String(statsRes.errorCode || ''))) break;
           continue;
         }
         const rows = Array.isArray(statsRes.data?.response) ? statsRes.data.response : [];
         if (rows.length < 2) continue;
 
-        const ownRow = rows.find((r: any) => r?.team?.id === picked.id);
-        const oppRow = rows.find((r: any) => r?.team?.id !== picked.id);
-        const readStatByNames = (row: any, names: string[]): number | null => {
-          if (!Array.isArray(row?.statistics)) return null;
-          const entry = row.statistics.find((st: any) =>
-            names.includes(String(st?.type || '').trim().toLowerCase())
-          );
-          return parseStrictCornerCount(entry?.value);
-        };
-        const cFor = readStatByNames(ownRow, ['corner kicks']);
-        const cAgainst = readStatByNames(oppRow, ['corner kicks']);
-        const shFor = readStatByNames(ownRow, ['total shots']);
-        const shAgainst = readStatByNames(oppRow, ['total shots']);
-        const sotFor = readStatByNames(ownRow, ['shots on goal', 'shots on target']);
-        const sotAgainst = readStatByNames(oppRow, ['shots on goal', 'shots on target']);
-        const ycFor = readStatByNames(ownRow, ['yellow cards']);
-        const ycAgainst = readStatByNames(oppRow, ['yellow cards']);
-        const fxHomeId = fx?.teams?.home?.id;
-        const fxAwayId = fx?.teams?.away?.id;
+        const parsed = extractCornerStatsFromApiFootballResponse(rows, picked.id);
+        if (parsed.mismatch) {
+          teamIdMismatchCount++;
+          continue;
+        }
+
+        const fxHomeId = Number(fx?.teams?.home?.id);
+        const fxAwayId = Number(fx?.teams?.away?.id);
         const isHome = Number.isInteger(fxHomeId) && Number.isInteger(fxAwayId)
           ? fxHomeId === picked.id
           : undefined;
-        if (cFor !== null) {
+        const fxSeason = Number(fx?.league?.season);
+
+        if (parsed.cornersFor !== null) {
+          if (isHome === true) homeFixturesWithCorners++;
+          if (isHome === false) awayFixturesWithCorners++;
+          if (parsed.cornersFirstHalfFor !== null) firstHalfCornersCount++;
+
           samples.push({
             fixtureId: fxId,
-            cornersFor: cFor,
-            ...(cAgainst !== null ? { cornersAgainst: cAgainst } : {}),
+            cornersFor: parsed.cornersFor,
+            ...(parsed.cornersAgainst !== null ? { cornersAgainst: parsed.cornersAgainst } : {}),
+            ...(parsed.cornersFirstHalfFor !== null ? { cornersFirstHalfFor: parsed.cornersFirstHalfFor } : {}),
+            ...(parsed.cornersFirstHalfAgainst !== null ? { cornersFirstHalfAgainst: parsed.cornersFirstHalfAgainst } : {}),
             ...(isHome !== undefined ? { isHome } : {}),
-            ...(shFor !== null ? { shotsFor: shFor } : {}),
-            ...(shAgainst !== null ? { shotsAgainst: shAgainst } : {}),
-            ...(sotFor !== null ? { shotsOnTargetFor: sotFor } : {}),
-            ...(sotAgainst !== null ? { shotsOnTargetAgainst: sotAgainst } : {}),
-            ...(ycFor !== null ? { yellowCardsFor: ycFor } : {}),
-            ...(ycAgainst !== null ? { yellowCardsAgainst: ycAgainst } : {})
+            ...(Number.isInteger(fxSeason) ? { season: fxSeason } : {}),
+            ...(Number.isInteger(Number(fx?.league?.id)) ? { leagueId: Number(fx.league.id) } : {}),
+            ...(fx?.league?.name ? { leagueName: String(fx.league.name) } : {}),
+            ...(fx?.fixture?.date ? { matchDate: String(fx.fixture.date) } : {}),
+            ...(Number.isInteger(fxHomeId) ? { homeTeamId: fxHomeId } : {}),
+            ...(fx?.teams?.home?.name ? { homeTeamName: String(fx.teams.home.name) } : {}),
+            ...(Number.isInteger(fxAwayId) ? { awayTeamId: fxAwayId } : {}),
+            ...(fx?.teams?.away?.name ? { awayTeamName: String(fx.teams.away.name) } : {}),
+            scoreHome: typeof fx?.goals?.home === 'number' ? fx.goals.home : null,
+            scoreAway: typeof fx?.goals?.away === 'number' ? fx.goals.away : null,
+            ...(parsed.shotsFor !== null ? { shotsFor: parsed.shotsFor } : {}),
+            ...(parsed.shotsAgainst !== null ? { shotsAgainst: parsed.shotsAgainst } : {}),
+            ...(parsed.shotsOnTargetFor !== null ? { shotsOnTargetFor: parsed.shotsOnTargetFor } : {}),
+            ...(parsed.shotsOnTargetAgainst !== null ? { shotsOnTargetAgainst: parsed.shotsOnTargetAgainst } : {}),
+            ...(parsed.yellowCardsFor !== null ? { yellowCardsFor: parsed.yellowCardsFor } : {}),
+            ...(parsed.yellowCardsAgainst !== null ? { yellowCardsAgainst: parsed.yellowCardsAgainst } : {})
           });
         }
+
+        if (homeFixturesWithCorners >= 5 && awayFixturesWithCorners >= 5) break;
         if (samples.length >= 10) break;
       }
 
       const reasonCode = samples.length >= 3
         ? null
-        : (statsErrCode || 'CORNERS_NOT_PROVIDED');
+        : (statsErrCode || (teamIdMismatchCount > 0 && samples.length === 0 ? 'TEAM_ID_MISMATCH' : 'CORNERS_NOT_PROVIDED'));
       const reason = samples.length >= 3
         ? null
-        : (statsErrMsg || `La compétition/API ne fournit pas assez de statistiques de corners pour ${picked.name} (${samples.length}/${fixturesChecked} matchs avec corners).`);
+        : (statsErrMsg ||
+          (teamIdMismatchCount > 0 && samples.length === 0
+            ? `Écart d'ID équipe détecté entre /teams (${picked.id}) et /fixtures/statistics pour ${picked.name}.`
+            : `API-Football v3 ne fournit pas assez de statistiques « Corner Kicks » pour ${picked.name} (${samples.length}/${fixturesChecked} matchs avec corners).`));
+
       const resEntry: CornersTeamResolutionEntry = {
         query: cleanName,
         id: picked.id,
         name: picked.name,
+        candidatesCount,
+        seasonsChecked,
+        lastMethodUsed,
+        fixturesPaging,
+        fixturesFound: rawFixtures.length,
         fixturesChecked,
         fixturesWithCorners: samples.length,
+        homeFixturesWithCorners,
+        awayFixturesWithCorners,
+        firstHalfCornersCount,
+        teamIdMismatchCount,
         reasonCode,
         reason
       };
@@ -3464,10 +4015,44 @@ export async function fetchExternalCornersSamples(
   };
 
   try {
-    const [homeRes, awayRes] = await Promise.all([
-      fetchTeamCornersCached(homeTeamName),
-      fetchTeamCornersCached(awayTeamName)
+    // Exécuter la 1ère équipe d'abord pour éviter de gaspiller le quota si le compte est suspendu ou épuisé
+    const homeRes = await fetchTeamCornersCached(homeTeamName, options?.homeTeamId);
+    const homeFatal = CORNERS_FATAL_AUTH_CODES.has(String(homeRes.resolution.reasonCode || ''));
+    const awayRes = homeFatal
+      ? {
+          samples: [] as CornerSample[],
+          cacheHit: false,
+          updatedAtUtc: homeRes.updatedAtUtc,
+          resolution: {
+            query: String(awayTeamName || '').trim(),
+            id: typeof options?.awayTeamId === 'number' ? options.awayTeamId : null,
+            name: null,
+            reasonCode: homeRes.resolution.reasonCode,
+            reason: homeRes.resolution.reason
+          } as CornersTeamResolutionEntry
+        }
+      : await fetchTeamCornersCached(awayTeamName, options?.awayTeamId);
+
+    const seasonsSet = new Set<number>([
+      ...(homeRes.resolution.seasonsChecked || []),
+      ...(awayRes.resolution.seasonsChecked || [])
     ]);
+    cornersRuntimeStats.lastSeasonsChecked = Array.from(seasonsSet).sort((a, b) => b - a);
+    cornersRuntimeStats.lastMatchesFound = {
+      home: homeRes.resolution.fixturesFound || 0,
+      away: awayRes.resolution.fixturesFound || 0,
+      total: (homeRes.resolution.fixturesFound || 0) + (awayRes.resolution.fixturesFound || 0),
+      homeAtHome: homeRes.resolution.homeFixturesWithCorners || 0,
+      awayAtAway: awayRes.resolution.awayFixturesWithCorners || 0
+    };
+    cornersRuntimeStats.lastCornersRetrieved = {
+      home: homeRes.samples.length,
+      away: awayRes.samples.length,
+      total: homeRes.samples.length + awayRes.samples.length,
+      firstHalfHome: homeRes.resolution.firstHalfCornersCount || 0,
+      firstHalfAway: awayRes.resolution.firstHalfCornersCount || 0
+    };
+
     const reasonCode = homeRes.samples.length < 3
       ? (homeRes.resolution.reasonCode || 'INSUFFICIENT_CORNERS_DATA')
       : awayRes.samples.length < 3
@@ -3475,7 +4060,9 @@ export async function fetchExternalCornersSamples(
         : null;
     const reasons: string[] = [];
     if (homeRes.samples.length < 3 && homeRes.resolution.reason) reasons.push(homeRes.resolution.reason);
-    if (awayRes.samples.length < 3 && awayRes.resolution.reason) reasons.push(awayRes.resolution.reason);
+    if (awayRes.samples.length < 3 && awayRes.resolution.reason && awayRes.resolution.reason !== homeRes.resolution.reason) {
+      reasons.push(awayRes.resolution.reason);
+    }
 
     return {
       home: homeRes.samples,
@@ -3505,15 +4092,25 @@ export async function fetchExternalCornersSamples(
 
 /**
  * Diagnostic serveur API-Football v3 (sans exposer API_FOOTBALL_KEY).
- * Vérifie la connexion réelle (/status), le quota restant et optionnellement les corners reçus pour 2 équipes (?home=...&away=...).
+ * Vérifie la connexion réelle (/status), le quota restant, la réponse API exacte et optionnellement
+ * les corners reçus pour 2 équipes (?home=...&away=..., ?homeId=..., ?awayId=..., ?season=..., ?half=1).
  */
-export async function diagnoseCornersProvider(options?: { home?: string; away?: string; bypassCache?: boolean }) {
+export async function diagnoseCornersProvider(options?: {
+  home?: string;
+  away?: string;
+  homeTeamId?: number | null;
+  awayTeamId?: number | null;
+  season?: number | null;
+  includeFirstHalf?: boolean;
+  bypassCache?: boolean;
+}) {
   const keyMeta = resolveApiFootballKeyMeta();
   const providerMeta = getCornersProviderStatus();
   const checkedAtUtc = new Date().toISOString();
   if (!keyMeta.key) {
     cornersRuntimeStats.lastVerifiedConnected = false;
     cornersRuntimeStats.lastCheckedAtUtc = checkedAtUtc;
+    const actionRequired = buildCornersActionRequired('API_KEY_MISSING');
     return {
       status: 'UNAVAILABLE',
       success: false,
@@ -3533,50 +4130,95 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
       primarySource: providerMeta.primarySource,
       cacheTtlMinutes: providerMeta.cacheTtlMinutes,
       cacheStats: getCornersProviderStatus().cacheStats,
+      diagnosticSummary: {
+        keyConfigured: false,
+        apiResponse: null,
+        matchesFound: { home: 0, away: 0, total: 0, homeAtHome: 0, awayAtAway: 0 },
+        cornersRetrieved: { home: 0, away: 0, total: 0, firstHalfHome: 0, firstHalfAway: 0 },
+        seasonsChecked: [],
+        exactCause: 'API_KEY_MISSING',
+        actionRequired
+      },
       checkedAtUtc,
       message: 'API_FOOTBALL_KEY absente sur le serveur. Aucune requête envoyée à API-Football v3 et aucune donnée de corners inventée.'
     };
   }
 
   const apiKey = keyMeta.key;
+  const home = String(options?.home || '').trim();
+  const away = String(options?.away || '').trim();
+  const hasTeamQuery = (home.length >= 2 || Boolean(options?.homeTeamId)) && (away.length >= 2 || Boolean(options?.awayTeamId));
+
+  // Protéger les limites du compte gratuit : réutiliser le diagnostic /status en cache si encore frais
+  const statusAgeMs = cornersRuntimeStats.lastStatusCheckedAtMs ? Date.now() - cornersRuntimeStats.lastStatusCheckedAtMs : Infinity;
+  const isBlockedActive = Boolean(cornersRuntimeStats.blockedUntilMs && cornersRuntimeStats.blockedUntilMs > Date.now());
+  if (!options?.bypassCache && !hasTeamQuery && cornersRuntimeStats.lastStatusDiagnostic && (isBlockedActive || statusAgeMs < CORNERS_STATUS_CACHE_TTL_MS)) {
+    cornersRuntimeStats.cacheHits++;
+    const cachedAvail = computeCornersAvailabilityMeta(true, cornersRuntimeStats.lastErrorCode, cornersRuntimeStats.lastVerifiedConnected);
+    return {
+      ...cornersRuntimeStats.lastStatusDiagnostic,
+      cacheHit: true,
+      displayMessage: cachedAvail.displayMessage,
+      availabilityState: cachedAvail.availabilityState,
+      isSuspended: cachedAvail.isSuspended,
+      nextRetryAtUtc: cachedAvail.nextRetryAtUtc,
+      cacheStats: getCornersProviderStatus().cacheStats
+    };
+  }
+
   let upstreamStatus: any = null;
   let connected = false;
   let statusError: string | null = null;
   let statusErrorCode: string | null = null;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 7000);
+  const timer = setTimeout(() => ctrl.abort(), 8000);
   cornersRuntimeStats.apiCalls++;
   cornersRuntimeStats.lastFetchAtUtc = checkedAtUtc;
   cornersRuntimeStats.lastCheckedAtUtc = checkedAtUtc;
+  cornersRuntimeStats.lastStatusCheckedAtMs = Date.now();
+  cornersRuntimeStats.lastEndpoint = '/status';
   try {
     const resp = await fetch(`${providerMeta.baseUrl}/status`, {
       headers: { 'x-apisports-key': apiKey },
       signal: ctrl.signal
     });
+    cornersRuntimeStats.lastHttpStatus = resp.status;
+    const rl = readApiFootballRateLimitHeaders(resp.headers);
+    if (rl.limitDay !== null) cornersRuntimeStats.quotaLimitDay = rl.limitDay;
+    if (rl.remaining !== null) cornersRuntimeStats.quotaRemaining = rl.remaining;
+
     const json: any = await resp.json().catch(() => null);
     const apiErrText = parseApiFootballErrors(json?.errors);
     if (resp.ok && json && !apiErrText) {
-      const current = typeof json?.response?.requests?.current === 'number' ? json.response.requests.current : null;
-      const limitDay = typeof json?.response?.requests?.limit_day === 'number' ? json.response.requests.limit_day : null;
-      const remaining = current !== null && limitDay !== null ? Math.max(0, limitDay - current) : null;
+      const current = typeof json?.response?.requests?.current === 'number' ? json.response.requests.current : rl.current;
+      const limitDay = typeof json?.response?.requests?.limit_day === 'number' ? json.response.requests.limit_day : rl.limitDay;
+      const remaining = current !== null && limitDay !== null ? Math.max(0, limitDay - current) : rl.remaining;
       const quotaExhausted = remaining !== null && remaining <= 0;
+      const plan = json?.response?.subscription?.plan || null;
+      const active = json?.response?.subscription?.active ?? null;
       cornersRuntimeStats.quotaCurrent = current;
       cornersRuntimeStats.quotaLimitDay = limitDay;
+      cornersRuntimeStats.quotaRemaining = remaining;
       cornersRuntimeStats.quotaExhausted = quotaExhausted;
+      cornersRuntimeStats.lastPlan = plan;
+      cornersRuntimeStats.lastSubscriptionActive = active;
+      cornersRuntimeStats.lastUpstreamErrors = null;
       connected = !quotaExhausted;
       if (quotaExhausted) {
         statusErrorCode = 'QUOTA_EXCEEDED';
         statusError = `Quota journalier API-Football v3 épuisé (${current}/${limitDay}).`;
         cornersRuntimeStats.lastErrorCode = statusErrorCode;
         cornersRuntimeStats.lastError = statusError;
+        recordCornersCooldown(statusErrorCode);
       } else {
         cornersRuntimeStats.lastErrorCode = null;
         cornersRuntimeStats.lastError = null;
+        recordCornersCooldown(null);
       }
       upstreamStatus = {
         httpStatus: resp.status,
-        plan: json?.response?.subscription?.plan || null,
-        active: json?.response?.subscription?.active ?? null,
+        plan,
+        active,
         requestsCurrent: current,
         requestsLimitDay: limitDay,
         quotaRemaining: remaining,
@@ -3589,7 +4231,9 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
       statusError = cls.message;
       cornersRuntimeStats.lastErrorCode = cls.code;
       cornersRuntimeStats.lastError = cls.message;
+      cornersRuntimeStats.lastUpstreamErrors = json?.errors || null;
       if (cls.code === 'QUOTA_EXCEEDED') cornersRuntimeStats.quotaExhausted = true;
+      recordCornersCooldown(cls.code);
       upstreamStatus = {
         httpStatus: resp.status,
         ...(apiErrText ? { errors: json?.errors } : {})
@@ -3597,45 +4241,73 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
     }
   } catch (err: any) {
     statusErrorCode = 'NETWORK_ERROR';
-    statusError = err?.name === 'AbortError' ? 'Timeout 7s vers API-Football v3 (/status).' : (err?.message || 'NETWORK_ERROR');
+    statusError = err?.name === 'AbortError' ? 'Timeout 8s vers API-Football v3 (/status).' : (err?.message || 'NETWORK_ERROR');
+    cornersRuntimeStats.lastHttpStatus = null;
+    cornersRuntimeStats.lastUpstreamErrors = null;
     cornersRuntimeStats.lastErrorCode = statusErrorCode;
     cornersRuntimeStats.lastError = statusError;
+    recordCornersCooldown(statusErrorCode);
   } finally {
     clearTimeout(timer);
   }
   cornersRuntimeStats.lastVerifiedConnected = connected;
 
   let sampleCheck: any = null;
-  const home = String(options?.home || '').trim();
-  const away = String(options?.away || '').trim();
-  if (home.length >= 2 && away.length >= 2) {
-    const fetched = await fetchExternalCornersSamples(home, away, { bypassCache: options?.bypassCache });
-    if (fetched) {
-      const analysis = computeCornersAnalysis(fetched.home, fetched.away, fetched.sourceName, {
-        cacheHit: fetched.cacheHit,
-        updatedAtUtc: fetched.updatedAtUtc,
-        unavailableReason: fetched.unavailableReason,
-        reasonCode: fetched.reasonCode,
-        teamResolution: fetched.teamResolution
-      });
+
+  if (hasTeamQuery) {
+    if (!connected && CORNERS_FATAL_AUTH_CODES.has(String(statusErrorCode || ''))) {
       sampleCheck = {
-        homeTeam: home,
-        awayTeam: away,
-        cacheHit: fetched.cacheHit,
-        teamResolution: fetched.teamResolution || null,
-        samplesReceived: {
-          home: fetched.home,
-          away: fetched.away
-        },
-        analysis
+        homeTeam: home || `Team #${options?.homeTeamId}`,
+        awayTeam: away || `Team #${options?.awayTeamId}`,
+        cacheHit: false,
+        skippedReason: `Requêtes de matchs annulées car /status a retourné ${statusErrorCode} (économie de quota).`,
+        teamResolution: null,
+        samplesReceived: { home: [], away: [] },
+        analysis: computeCornersAnalysis([], [], 'API-Football v3', {
+          reasonCode: statusErrorCode,
+          unavailableReason: statusError
+        })
       };
+    } else {
+      const fetched = await fetchExternalCornersSamples(home, away, {
+        bypassCache: options?.bypassCache,
+        homeTeamId: options?.homeTeamId,
+        awayTeamId: options?.awayTeamId,
+        season: options?.season,
+        includeFirstHalf: options?.includeFirstHalf
+      });
+      if (fetched) {
+        const analysis = computeCornersAnalysis(fetched.home, fetched.away, fetched.sourceName, {
+          cacheHit: fetched.cacheHit,
+          updatedAtUtc: fetched.updatedAtUtc,
+          unavailableReason: fetched.unavailableReason,
+          reasonCode: fetched.reasonCode,
+          teamResolution: fetched.teamResolution
+        });
+        sampleCheck = {
+          homeTeam: home || fetched.teamResolution?.home.name || `Team #${options?.homeTeamId}`,
+          awayTeam: away || fetched.teamResolution?.away.name || `Team #${options?.awayTeamId}`,
+          cacheHit: fetched.cacheHit,
+          teamResolution: fetched.teamResolution || null,
+          samplesReceived: {
+            home: fetched.home,
+            away: fetched.away
+          },
+          analysis
+        };
+      }
     }
   }
 
-  return {
+  const effectiveCause = statusErrorCode || sampleCheck?.analysis?.reasonCode || (connected ? 'OK' : 'UNKNOWN_ERROR');
+  const actionRequired = buildCornersActionRequired(effectiveCause, statusError || sampleCheck?.analysis?.note);
+  const availMeta = computeCornersAvailabilityMeta(true, statusErrorCode || sampleCheck?.analysis?.reasonCode || null, connected);
+
+  const diagResult = {
     status: connected ? 'OK' : 'ERROR',
     success: connected,
     connected,
+    cacheHit: false,
     configured: true,
     keyPresent: true,
     keyLength: keyMeta.length,
@@ -3644,20 +4316,63 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
     hadQuotesOrPrefixCleaned: keyMeta.cleaned,
     tokenFingerprint: keyMeta.tokenFingerprint,
     statusLabel: connected ? 'CONNECTÉ' : 'DONNÉES INDISPONIBLES',
+    displayMessage: availMeta.displayMessage,
+    availabilityState: availMeta.availabilityState,
+    isSuspended: availMeta.isSuspended,
+    nextRetryAtUtc: availMeta.nextRetryAtUtc,
+    renderFreeCompatible: availMeta.renderFreeCompatible,
+    dedicatedIpRequired: availMeta.dedicatedIpRequired,
+    rateLimitPolicy: availMeta.rateLimitPolicy,
     provider: 'API-Football v3',
     envVarName: 'API_FOOTBALL_KEY',
     primarySource: providerMeta.primarySource,
     cacheTtlMinutes: providerMeta.cacheTtlMinutes,
     cacheStats: getCornersProviderStatus().cacheStats,
     upstreamStatus,
+    diagnosticSummary: {
+      keyConfigured: true,
+      availabilityState: availMeta.availabilityState,
+      isSuspended: availMeta.isSuspended,
+      displayMessage: availMeta.displayMessage,
+      nextRetryAtUtc: availMeta.nextRetryAtUtc,
+      renderFreeCompatible: true,
+      dedicatedIpRequired: false,
+      apiResponse: upstreamStatus,
+      matchesFound: sampleCheck?.teamResolution
+        ? {
+            home: sampleCheck.teamResolution.home?.fixturesFound || 0,
+            away: sampleCheck.teamResolution.away?.fixturesFound || 0,
+            total: (sampleCheck.teamResolution.home?.fixturesFound || 0) + (sampleCheck.teamResolution.away?.fixturesFound || 0),
+            homeAtHome: sampleCheck.teamResolution.home?.homeFixturesWithCorners || 0,
+            awayAtAway: sampleCheck.teamResolution.away?.awayFixturesWithCorners || 0
+          }
+        : cornersRuntimeStats.lastMatchesFound,
+      cornersRetrieved: sampleCheck
+        ? {
+            home: sampleCheck.samplesReceived?.home?.length || 0,
+            away: sampleCheck.samplesReceived?.away?.length || 0,
+            total: (sampleCheck.samplesReceived?.home?.length || 0) + (sampleCheck.samplesReceived?.away?.length || 0),
+            firstHalfHome: sampleCheck.teamResolution?.home?.firstHalfCornersCount || 0,
+            firstHalfAway: sampleCheck.teamResolution?.away?.firstHalfCornersCount || 0
+          }
+        : cornersRuntimeStats.lastCornersRetrieved,
+      seasonsChecked: sampleCheck?.teamResolution
+        ? Array.from(new Set([...(sampleCheck.teamResolution.home?.seasonsChecked || []), ...(sampleCheck.teamResolution.away?.seasonsChecked || [])])).sort((a, b) => b - a)
+        : cornersRuntimeStats.lastSeasonsChecked,
+      exactCause: effectiveCause,
+      actionRequired
+    },
     ...(statusErrorCode ? { errorCode: statusErrorCode } : {}),
     ...(statusError ? { error: statusError } : {}),
     ...(sampleCheck ? { sampleCheck } : {}),
     checkedAtUtc,
     message: connected
       ? 'Connexion API-Football v3 vérifiée côté serveur.'
-      : `Connexion API-Football v3 non confirmée (${statusError || 'erreur API'}).`
+      : `${CORNERS_UNAVAILABLE_DISPLAY_MSG} (${statusError || 'erreur API'}).`
   };
+  const { sampleCheck: _ignoredSample, ...statusOnlyCopy } = diagResult;
+  cornersRuntimeStats.lastStatusDiagnostic = statusOnlyCopy;
+  return diagResult;
 }
 
 /**
@@ -3665,6 +4380,8 @@ export async function diagnoseCornersProvider(options?: { home?: string; away?: 
  * N'utilise JAMAIS les buts ni aucune approximation inventée.
  * Retourne strictement "DONNÉES INDISPONIBLES" avec le motif précis tant que les données historiques
  * réelles et vérifiées de corners ne sont pas disponibles (< 3 matchs par équipe).
+ * Exploite la ventilation domicile/extérieur dès que >= 3 matchs Dom (hôte) et >= 3 matchs Ext (visiteur) sont réels.
+ * N'active les corners 1ère mi-temps QUE si l'API fournit de véritables données HT (>= 3 matchs par équipe).
  */
 export function computeCornersAnalysis(
   homeCornerSamples: Array<CornerSample>,
@@ -3700,12 +4417,46 @@ export function computeCornersAnalysis(
 
   const cornerLines = [6.5, 7.5, 8.5, 9.5, 10.5, 11.5];
 
-  const firstHalfCornersPayload = {
-    available: false,
-    statusLabel: 'Données insuffisantes',
-    expectedTotal: null,
-    note: 'Données insuffisantes : API-Football v3 ne fournit pas de ventilation officielle garantie des corners en 1ère mi-temps (jamais calculé en divisant les corners finaux par 2).'
+  const buildFirstHalfCorners = (): CornersFirstHalfResult => {
+    const hHtFor = validHome.filter((s) => Number.isInteger(s.cornersFirstHalfFor) && (s.cornersFirstHalfFor as number) >= 0);
+    const aHtFor = validAway.filter((s) => Number.isInteger(s.cornersFirstHalfFor) && (s.cornersFirstHalfFor as number) >= 0);
+    if (hHtFor.length < 3 || aHtFor.length < 3) {
+      return {
+        available: false,
+        statusLabel: 'Données insuffisantes',
+        expectedTotal: null,
+        note: `Données insuffisantes : ventilation officielle des corners 1ère mi-temps indisponible (${hHtFor.length}M Dom, ${aHtFor.length}M Ext avec HT — jamais calculé en divisant les corners finaux par 2).`
+      };
+    }
+    const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+    const hHtAg = hHtFor.map((s) => s.cornersFirstHalfAgainst).filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0);
+    const aHtAg = aHtFor.map((s) => s.cornersFirstHalfAgainst).filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0);
+    const hMean = mean(hHtFor.map((s) => s.cornersFirstHalfFor as number));
+    const aMean = mean(aHtFor.map((s) => s.cornersFirstHalfFor as number));
+    const lamHtH = hHtAg.length >= 3 && aHtAg.length >= 3 ? (hMean + mean(aHtAg)) / 2 : hMean;
+    const lamHtA = hHtAg.length >= 3 && aHtAg.length >= 3 ? (aMean + mean(hHtAg)) / 2 : aMean;
+    const lamHtTot = lamHtH + lamHtA;
+    const htLines: CornerMarketLine[] = [2.5, 3.5, 4.5, 5.5].map((line) => {
+      const underExact = poissonCdf(Math.floor(line), lamHtTot);
+      const overExact = Math.max(0, Math.min(1, 1 - underExact));
+      const underPct = Number((underExact * 100).toFixed(1));
+      const overPct = Number((100 - underPct).toFixed(1));
+      return { line, overRaw: overExact * 100, underRaw: underExact * 100, overPct, underPct };
+    });
+    return {
+      available: true,
+      statusLabel: 'Disponible (HT officiel)',
+      expectedHome: Number(lamHtH.toFixed(2)),
+      expectedAway: Number(lamHtA.toFixed(2)),
+      expectedTotal: Number(lamHtTot.toFixed(2)),
+      sampleHome: hHtFor.length,
+      sampleAway: aHtFor.length,
+      overUnderLines: htLines,
+      note: `Corners 1ère mi-temps calculés uniquement sur données HT officielles (${hHtFor.length}M Dom, ${aHtFor.length}M Ext).`
+    };
   };
+
+  const firstHalfCornersPayload = buildFirstHalfCorners();
 
   if (validHome.length < 3 || validAway.length < 3) {
     const resolvedReasonCode = meta?.reasonCode || (providerMeta.configured ? 'INSUFFICIENT_CORNERS_DATA' : 'API_KEY_MISSING');
@@ -3716,12 +4467,14 @@ export function computeCornersAnalysis(
       resolvedReasonCode === 'API_KEY_MISSING'
         ? 'Confiance indisponible : la clé serveur API_FOOTBALL_KEY n’est pas configurée pour récupérer les statistiques réelles de corners.'
         : resolvedReasonCode === 'ACCOUNT_SUSPENDED'
-          ? 'Confiance indisponible : le compte API-Football v3 est actuellement suspendu (reactivez-le sur dashboard.api-football.com puis mettez à jour API_FOOTBALL_KEY sur Render).'
+          ? 'Confiance indisponible : le compte API-Football v3 est actuellement suspendu (réactivez-le sur dashboard.api-football.com puis mettez à jour API_FOOTBALL_KEY sur Render).'
           : resolvedReasonCode === 'QUOTA_EXCEEDED'
             ? 'Confiance indisponible : le quota API-Football v3 est temporairement épuisé.'
             : resolvedReasonCode === 'INVALID_API_KEY'
               ? 'Confiance indisponible : la clé serveur API-Football v3 a été refusée.'
-              : `Confiance indisponible : minimum 3 matchs terminés avec corners requis par équipe (${validHome.length}/5 Dom, ${validAway.length}/5 Ext actuellement).`;
+              : resolvedReasonCode === 'TEAM_ID_MISMATCH'
+                ? 'Confiance indisponible : écart d’identifiant équipe entre /teams et /fixtures/statistics.'
+                : `Confiance indisponible : minimum 3 matchs terminés avec corners requis par équipe (${validHome.length}/5 Dom, ${validAway.length}/5 Ext actuellement).`;
     return {
       available: false,
       insufficientData: true,
@@ -3733,6 +4486,9 @@ export function computeCornersAnalysis(
       envVarName: providerMeta.envVarName,
       reliability: 'Indisponible',
       reliabilityExplanation: unavailableReliabilityExplanation,
+      calculationBasis: null,
+      homeWindowUsed: validHome.length,
+      awayWindowUsed: validAway.length,
       dataDistinction: {
         official: 'Aucune statistique officielle de corners disponible pour cette affiche.',
         estimated: 'Aucune estimation calculée (zéro donnée inventée).'
@@ -3776,10 +4532,17 @@ export function computeCornersAnalysis(
     };
   };
 
-  const hForAvg = avg(validHome.map((s) => s.cornersFor));
-  const aForAvg = avg(validAway.map((s) => s.cornersFor));
-  const hAgainstArr = validHome.filter((s) => typeof s.cornersAgainst === 'number').map((s) => s.cornersAgainst as number);
-  const aAgainstArr = validAway.filter((s) => typeof s.cornersAgainst === 'number').map((s) => s.cornersAgainst as number);
+  // Utiliser la fenêtre spécifique domicile (équipe A) / extérieur (équipe B) dès que >= 3 matchs réels sont présents par lieu
+  const homeVenueSamples = validHome.filter((s) => s.isHome === true).slice(0, 5);
+  const awayVenueSamples = validAway.filter((s) => s.isHome === false).slice(0, 5);
+  const useVenueSpecific = homeVenueSamples.length >= 3 && awayVenueSamples.length >= 3;
+  const activeHomeWindow = useVenueSpecific ? homeVenueSamples : validHome;
+  const activeAwayWindow = useVenueSpecific ? awayVenueSamples : validAway;
+
+  const hForAvg = avg(activeHomeWindow.map((s) => s.cornersFor));
+  const aForAvg = avg(activeAwayWindow.map((s) => s.cornersFor));
+  const hAgainstArr = activeHomeWindow.filter((s) => typeof s.cornersAgainst === 'number').map((s) => s.cornersAgainst as number);
+  const aAgainstArr = activeAwayWindow.filter((s) => typeof s.cornersAgainst === 'number').map((s) => s.cornersAgainst as number);
 
   const lambdaHome = hAgainstArr.length >= 3 && aAgainstArr.length >= 3
     ? (hForAvg + avg(aAgainstArr)) / 2
@@ -3819,15 +4582,16 @@ export function computeCornersAnalysis(
     { key: 'under_11_5', label: 'Moins de 11.5 corners', line: 11.5, side: 'UNDER', probabilityPct: findLine(11.5).underPct }
   ];
 
-  const minSample = Math.min(validHome.length, validAway.length);
+  const minSample = Math.min(activeHomeWindow.length, activeAwayWindow.length);
   const reliability: CornersAnalysisResult['reliability'] =
     minSample >= 5 ? 'Élevée' : minSample >= 4 ? 'Modérée' : 'Limitée';
+  const basisLabel = useVenueSpecific ? 'spécifique domicile/extérieur' : 'globale réelle (lieu mixte)';
   const reliabilityExplanation =
     reliability === 'Élevée'
-      ? `Échantillon complet : ${validHome.length}/5 matchs Dom et ${validAway.length}/5 matchs Ext vérifiés avec corners officiels. Moyennes exploitables (estimation statistique, jamais une garantie).`
+      ? `Échantillon complet (${basisLabel}) : ${activeHomeWindow.length}/5 matchs Dom et ${activeAwayWindow.length}/5 matchs Ext vérifiés avec corners officiels. Moyennes exploitables (estimation statistique, jamais une garantie).`
       : reliability === 'Modérée'
-        ? `Échantillon partiel : ${validHome.length}/5 matchs Dom et ${validAway.length}/5 matchs Ext vérifiés. Tendance cohérente mais sensible à un match atypique.`
-        : `Échantillon réduit : ${validHome.length}/5 matchs Dom et ${validAway.length}/5 matchs Ext vérifiés. Prudence recommandée, dispersion statistique plus élevée.`;
+        ? `Échantillon partiel (${basisLabel}) : ${activeHomeWindow.length}/5 matchs Dom et ${activeAwayWindow.length}/5 matchs Ext vérifiés. Tendance cohérente mais sensible à un match atypique.`
+        : `Échantillon réduit (${basisLabel}) : ${activeHomeWindow.length}/5 matchs Dom et ${activeAwayWindow.length}/5 matchs Ext vérifiés. Prudence recommandée, dispersion statistique plus élevée.`;
 
   const computeMostOutcome = (lamH: number, lamA: number, maxK = 35): MostOutcomePoisson => {
     const safeH = Math.max(0, lamH);
@@ -3930,8 +4694,11 @@ export function computeCornersAnalysis(
     envVarName: providerMeta.envVarName,
     reliability,
     reliabilityExplanation,
+    calculationBasis: useVenueSpecific ? 'VENUE_SPECIFIC' : 'OVERALL_REAL',
+    homeWindowUsed: activeHomeWindow.length,
+    awayWindowUsed: activeAwayWindow.length,
     dataDistinction: {
-      official: `Moyennes obtenues/concédées issues des ${validHome.length}M (Dom) et ${validAway.length}M (Ext) terminés vérifiés (${sourceName}).`,
+      official: `Moyennes obtenues/concédées issues des ${validHome.length}M (hôte) et ${validAway.length}M (visiteur) terminés vérifiés (${sourceName})${useVenueSpecific ? ` — modèle calculé sur les ${activeHomeWindow.length} derniers matchs à domicile vs ${activeAwayWindow.length} derniers à l'extérieur` : ''}.`,
       estimated: 'Total de corners attendu, 1/X/2 plus de corners et probabilités Plus/Moins (6.5 à 11.5) issus d’une estimation Poisson indépendante.'
     },
     firstHalfCorners: firstHalfCornersPayload,
@@ -3954,7 +4721,7 @@ export function computeCornersAnalysis(
     requestedMarkets,
     mostCorners,
     extraStats,
-    note: `Modèle Poisson corners calculé uniquement sur ${validHome.length}M domicile / ${validAway.length}M extérieur avec statistiques réelles vérifiées.`,
+    note: `Modèle Poisson corners calculé uniquement sur ${activeHomeWindow.length}M domicile / ${activeAwayWindow.length}M extérieur avec statistiques réelles vérifiées (${useVenueSpecific ? 'spécifique lieu' : 'global réel'}).`,
     disclaimer: 'Estimations statistiques indépendantes (jamais une garantie). Ne remplace pas la lecture tactique ni les compositions officielles.'
   };
 }

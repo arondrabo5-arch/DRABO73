@@ -653,7 +653,7 @@ const publishedCoupons: PublishedVipCoupon[] = initialVipStore.publishedCoupons;
 // ================= API ROUTES =================
 
 /**
- * Diagnostic et Statut du Serveur DRABO73 VIP PRONOS V4.0.1
+ * Diagnostic et Statut du Serveur DRABO73 VIP PRONOS V4.0.4
  */
 app.get('/api/status', async (req, res) => {
   try {
@@ -674,7 +674,7 @@ app.get('/api/status', async (req, res) => {
       app: 'DRABO73 VIP PRONOS',
       application: 'DRABO73 VIP PRONOS',
       slogan: 'LA CONFIANCE RESTE',
-      version: '4.0.1',
+      version: '4.0.4',
       server: 'server.ts',
       backendEntry: 'server.ts',
       entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
@@ -771,7 +771,7 @@ app.get('/api/health', (_req, res) => {
     app: 'DRABO73 VIP PRONOS',
     application: 'DRABO73 VIP PRONOS',
     slogan: 'LA CONFIANCE RESTE',
-    version: '4.0.1',
+    version: '4.0.4',
     backendEntry: 'server.ts',
     entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
     server: 'server.ts',
@@ -1794,10 +1794,29 @@ app.get('/api/corners/status', (_req, res) => {
 app.get('/api/corners/diagnostic', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
-    const home = String(req.query.home || '').trim();
+    const home = String(req.query.home || req.query.team || '').trim();
     const away = String(req.query.away || '').trim();
+    const parsePosInt = (v: any): number | null => {
+      const s = String(v || '').trim();
+      if (!/^\d+$/.test(s)) return null;
+      const n = Number(s);
+      return Number.isInteger(n) && n > 0 ? n : null;
+    };
+    const homeTeamId = parsePosInt(req.query.homeId);
+    const awayTeamId = parsePosInt(req.query.awayId);
+    const rawSeason = parsePosInt(req.query.season);
+    const season = rawSeason !== null && rawSeason >= 2015 && rawSeason <= 2035 ? rawSeason : null;
+    const includeFirstHalf = req.query.half === '1' || req.query.half === 'true';
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
-    const result = await footballService.diagnoseCornersProvider({ home, away, bypassCache });
+    const result = await footballService.diagnoseCornersProvider({
+      home,
+      away,
+      homeTeamId,
+      awayTeamId,
+      season,
+      includeFirstHalf,
+      bypassCache
+    });
     return res.json(result);
   } catch (err: any) {
     return res.status(500).json({
@@ -3403,7 +3422,7 @@ app.post('/api/github/sync', async (req, res) => {
       ? req.body.commitMessage.trim().slice(0, 200)
       : isAndroidRepo
         ? 'DRABO73-ANDROID V4.0.4 — 68 fichiers (versionCode 14), optimisation réseau Infinix Android 12 (cache disque, gzip/keep-alive, requêtes parallèles, délais 10s/18s, diagnostic DNS/SSL) & SafeJson'
-        : 'DRABO73 V4.0.4 — Moteur Poisson + Dixon-Coles V2, /api/vip/ranking, /api/backtest, FIFA, Corners, Orange Money/Wave & workflow APK V4.0.4 corrigé';
+        : 'DRABO73 V4.0.4 — Cooldown API-Football, cache 30m, protection Render Free, displayMessage, diagnostic ACCOUNT_SUSPENDED & version 4.0.4';
   try {
     const result = await syncProjectToGitHub(session.accessToken, {
       owner: DEFAULT_GITHUB_OWNER,
@@ -3588,7 +3607,7 @@ async function startServer() {
   }
 
   app.listen(PORT, () => {
-    console.log(`[DRABO73 VIP PRONOS V4.0.1] Serveur actif sur le port ${PORT}`);
+    console.log(`[DRABO73 VIP PRONOS V4.0.4] Serveur actif sur le port ${PORT}`);
     console.log(`[DRABO73 VIP PRONOS] Slogan : LA CONFIANCE RESTE`);
     console.log(`[DRABO73 VIP PRONOS] Serveur Render : https://drabo73-we6c.onrender.com`);
   });

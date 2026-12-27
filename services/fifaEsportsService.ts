@@ -814,7 +814,7 @@ async function fetchPandaScoreJson(
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
-        'User-Agent': 'DRABO73-VIP-PRONOS/4.0.1',
+        'User-Agent': 'DRABO73-VIP-PRONOS/4.0.4',
       },
       signal: controller.signal,
     });

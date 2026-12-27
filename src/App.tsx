@@ -3189,7 +3189,7 @@ export default function App() {
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
                   ? `Route /api/analyses/${match.id} absente sur ce déploiement (HTTP 404) : calcul Poisson effectué uniquement sur les matchs terminés réels déjà chargés.`
-                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.1 pour corriger le fetch IPv4).`
+                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.4 pour corriger le fetch IPv4).`
               );
             } else {
               const hCount = localFallback.sampleSizes?.homeFinishedMatches ?? 0;
@@ -3203,7 +3203,7 @@ export default function App() {
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
                   ? `Render exécute encore l'ancienne version sans /api/analyses/:matchId (HTTP 404 Route introuvable). Déployez DRABO73-SERVEUR-V4.0.1.zip pour charger les 5 derniers matchs réels de ${match.homeTeam.name} (ID ${match.homeTeam.id}) et ${match.awayTeam.name} (ID ${match.awayTeam.id}).`
-                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.1 (repli HTTPS IPv4) sur Render puis réessayez.`
+                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.4 (repli HTTPS IPv4) sur Render puis réessayez.`
               );
             }
           } else {
@@ -3879,9 +3879,9 @@ export default function App() {
     document.body.removeChild(a);
   };
 
-  // Téléchargement ZIP Android V4.0.1 (versionCode 11)
+  // Téléchargement ZIP Android V4.0.4 (versionCode 14)
   const handleDownloadZip = async () =>
-    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.1.zip', 'DRABO73-ANDROID-V4.0.1.zip', true);
+    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.4.zip', 'DRABO73-ANDROID-V4.0.4.zip', true);
 
   const handleDownloadBackendFixZip = async () =>
     triggerArchiveDownload('/DRABO73-SERVEUR-V4.0.1.zip', 'DRABO73-SERVEUR-V4.0.1.zip', false);
@@ -3977,7 +3977,7 @@ export default function App() {
               }`}
             >
               <Code2 className="w-3.5 h-3.5" />
-              <span>Projet Android (64 fichiers)</span>
+              <span>Projet Android (68 fichiers)</span>
             </button>
 
             <button
@@ -4005,7 +4005,7 @@ export default function App() {
             </button>
           </div>
 
-          {/* Actions APK V4.0.1 (versionCode 11), GitHub OAuth & ZIP Android */}
+          {/* Actions APK V4.0.4 (versionCode 14), GitHub OAuth & ZIP Android */}
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
@@ -4024,21 +4024,21 @@ export default function App() {
               </span>
             </button>
             <a
-              href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51547193641/artifacts/17751928576"
+              href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51999497203/artifacts/17931916555"
               target="_blank"
               rel="noopener noreferrer"
-              title="Télécharger l'APK V4.0.1 (versionCode 11) compilé par GitHub Actions (connexion GitHub requise)"
+              title="Télécharger l'APK V4.0.4 (versionCode 14) compilé par GitHub Actions (connexion GitHub requise)"
               className="flex items-center gap-1.5 bg-[#1b1810] hover:bg-[#2a2414] text-[#f5d77f] px-3.5 py-2 rounded-xl text-xs font-bold border border-[#d4af37]/50 transition-all"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>APK V4.0.1 (v11)</span>
+              <span>APK V4.0.4 (v14)</span>
             </a>
             <button
               onClick={handleDownloadZip}
               className="flex items-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 text-black px-4 py-2 rounded-xl text-xs font-bold shadow-lg shadow-[#d4af37]/20 transition-all border border-[#fff2be]/40"
             >
               <Download className="w-4 h-4 text-black" />
-              <span>DRABO73-ANDROID-V4.0.1.zip</span>
+              <span>DRABO73-ANDROID-V4.0.4.zip</span>
             </button>
           </div>
         </div>
@@ -4291,7 +4291,7 @@ export default function App() {
                     <div className="absolute inset-x-0 top-[53px] bottom-[58px] bg-[#0a0a0e]/98 backdrop-blur-md z-40 overflow-y-auto p-3.5 space-y-3 border-b border-[#d4af37]/30">
                       <div className="flex items-center justify-between bg-[#15151c] border border-[#2f2716] rounded-2xl p-3">
                         <div className="min-w-0">
-                          <div className="text-xs font-black text-[#f3cf55]">MENU DRABO73 VIP V4.0.1</div>
+                          <div className="text-xs font-black text-[#f3cf55]">MENU DRABO73 VIP V4.0.4</div>
                           <div className="text-[10px] text-gray-400 truncate">
                             {isOwnerAdmin
                               ? '👑 ADMIN • VIP ILLIMITÉ (ARON73 / DRABO ARON)'
@@ -4343,7 +4343,7 @@ export default function App() {
 
                       <div className="bg-[#14141b] border border-[#2a2417] rounded-xl p-3 flex items-center justify-between gap-2 text-[10px]">
                         <div className="min-w-0">
-                          <div className="font-bold text-white">Source : {effectiveTarget === 'local' ? 'Local (/api)' : 'Render V4.0.1'}</div>
+                          <div className="font-bold text-white">Source : {effectiveTarget === 'local' ? 'Local (/api)' : 'Render V4.0.4'}</div>
                           <div className="text-gray-400 truncate">football-data.org v4 exclusif</div>
                         </div>
                         <button
@@ -5576,8 +5576,8 @@ export default function App() {
                                 <div className="bg-[#0d0d12] border border-[#3a3019] rounded-lg p-2 text-[9px] space-y-1">
                                   <div className={`font-bold ${cornersSuspended ? 'text-red-300' : 'text-amber-300'}`}>
                                     {cornersSuspended
-                                      ? '⚠️ Compte API-Football v3 suspendu — aucune statistique réelle reçue.'
-                                      : 'ℹ️ Aucune statistique réelle de corners chargée pour le moment.'}
+                                      ? '⚠️ Données corners temporairement indisponibles (compte API-Football v3 suspendu).'
+                                      : 'ℹ️ Données corners temporairement indisponibles.'}
                                   </div>
                                   <div className="text-gray-400 leading-snug">
                                     {cornersSuspended
@@ -6578,7 +6578,7 @@ export default function App() {
                                   <a
                                     href={`https://wa.me/?text=${encodeURIComponent(
                                       [
-                                        '👑 DRABO73 VIP PRONOS V4.0.1 — « LA CONFIANCE RESTE »',
+                                        '👑 DRABO73 VIP PRONOS V4.0.4 — « LA CONFIANCE RESTE »',
                                         securiteItems.length > 0 ? `\n🛡️ Coupon Sécurité:\n${securiteItems.map((c: any) => `• ${c.matchName} -> ${c.pick}`).join('\n')}` : '',
                                         hasVipAccess && duoItems.length > 0 ? `\n⭐ Coupon Duo:\n${duoItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.confidence}%)`).join('\n')}` : '',
                                         hasVipAccess && trioItems.length > 0 ? `\n👑 Coupon Trio:\n${trioItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.confidence}%)`).join('\n')}` : '',
@@ -7694,7 +7694,7 @@ export default function App() {
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Version :</span>
-                            <span className="text-white">4.0.1 VIP (Zéro Démo)</span>
+                            <span className="text-white">4.0.4 VIP (Moteur V2 • Zéro Démo)</span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Package Android :</span>
@@ -8323,10 +8323,10 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-base font-black text-white">
-                    APK V4.0.1 (versionCode 11) &amp; Sources Android (64 fichiers)
+                    APK V4.0.4 (versionCode 14) &amp; Sources Android (68 fichiers)
                   </h3>
                   <p className="text-xs text-[#d4af37]">
-                    Workflow GitHub Actions V4.0.1 (Gradle 8.4 + JDK 17 + Android SDK 34)
+                    Workflow GitHub Actions V4.0.4 (Gradle 8.4 + JDK 17 + Android SDK 34)
                   </p>
                 </div>
               </div>
@@ -8334,13 +8334,13 @@ export default function App() {
               <div className="bg-[#0e1f15] border border-[#10b981]/50 p-4 rounded-xl text-xs text-emerald-100 space-y-2 mb-4 leading-relaxed">
                 <p className="font-bold text-[#34d399] flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-[#34d399]" />
-                  <span>APK V4.0.1 (versionCode 11) compilé sur GitHub Actions — DRABO73-VIP-PRONOS-v4.0.1-debug-apk</span>
+                  <span>APK V4.0.4 (versionCode 14) compilé sur GitHub Actions — DRABO73-VIP-PRONOS-v4.0.4-debug-apk</span>
                 </p>
                 <p>
-                  Sources complètes (<strong>64 fichiers</strong> dont <code className="text-white">MatchAnalysis.kt</code>) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.1.zip</code> : <code className="text-white">versionCode = 11</code>, <code className="text-white">versionName = 4.0.1</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
+                  Sources complètes (<strong>68 fichiers</strong> dont <code className="text-white">SafeJson.kt</code>, cache disque 6&nbsp;h, gzip/keep-alive, requêtes parallèles et Coil SVG) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.4.zip</code> : <code className="text-white">versionCode = 14</code>, <code className="text-white">versionName = 4.0.4</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
                 </p>
                 <p className="text-emerald-200/90">
-                  Run GitHub Actions vérifié : <code className="text-white">51547193641</code> (commit <code className="text-white">8742a6ffc6</code>, 5&nbsp;732&nbsp;899 octets, <code className="text-white">sha256:3a399f0b…1884</code>). Le téléchargement de l&apos;artefact nécessite d&apos;être connecté à GitHub (APK debug — pour un APK release signé, ajouter les secrets keystore dans <code className="text-white">DRABO73-ANDROID</code>).
+                  Run GitHub Actions vérifié : <code className="text-white">51999497203</code> (commit <code className="text-white">1a4d78bcb4da</code>, artifact <code className="text-white">17931916555</code>, 6&nbsp;944&nbsp;847 octets). Le téléchargement de l&apos;artefact nécessite d&apos;être connecté à GitHub (APK debug — pour un APK release signé, ajouter les secrets keystore dans <code className="text-white">DRABO73-ANDROID</code>).
                 </p>
               </div>
 
@@ -8349,9 +8349,9 @@ export default function App() {
                   <div className="w-6 h-6 rounded-full bg-[#10b981] text-black font-bold text-xs flex items-center justify-center mb-2">
                     1
                   </div>
-                  <h5 className="text-xs font-bold text-white mb-1">APK V4.0.1 (GitHub Actions)</h5>
+                  <h5 className="text-xs font-bold text-white mb-1">APK V4.0.4 (GitHub Actions)</h5>
                   <p className="text-[11px] text-gray-400">
-                    Téléchargez l&apos;artefact <code className="text-[#f5d77f]">DRABO73-VIP-PRONOS-v4.0.1-debug-apk</code> depuis GitHub Actions, décompressez le ZIP et installez l&apos;APK sur Android.
+                    Téléchargez l&apos;artefact <code className="text-[#f5d77f]">DRABO73-VIP-PRONOS-v4.0.4-debug-apk</code> depuis GitHub Actions, décompressez le ZIP et installez l&apos;APK sur Android.
                   </p>
                 </div>
 
@@ -8388,23 +8388,23 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#252014] pt-4">
-                <div className="text-xs text-gray-400">APK V4.0.1 (versionCode 11) • 64 fichiers sources Android vérifiés • Archive locale héritée v4.0.0 (v10) conservée</div>
+                <div className="text-xs text-gray-400">APK V4.0.4 (versionCode 14) • 68 fichiers sources Android vérifiés • Moteur Poisson + Dixon-Coles V2</div>
                 <div className="flex flex-wrap items-center gap-2">
                   <a
-                    href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51547193641/artifacts/17751928576"
+                    href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51999497203/artifacts/17931916555"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger APK V4.0.1 (v11 — GitHub Actions)</span>
+                    <span>Télécharger APK V4.0.4 (v14 — GitHub Actions)</span>
                   </a>
                   <button
                     onClick={handleDownloadZip}
                     className="bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger DRABO73-ANDROID-V4.0.1.zip</span>
+                    <span>Télécharger DRABO73-ANDROID-V4.0.4.zip</span>
                   </button>
                   <button
                     onClick={handleDownloadBackendFixZip}

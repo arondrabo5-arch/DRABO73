@@ -3277,11 +3277,11 @@ print(f"XML_OK:{len(xml_files)}")
     }
     console.log('PASS 27: Poisson cohérent (clean-sheet ~2.53 sans effondrement, O+U=100.0% exact), Smouha vs Pyramids (relais API-Football v3 réel + ACCOUNT_SUSPENDED), alias /api/custom-analysis & /api/health routes');
 
-    // 28. Vérification des archives ZIP V4.0.1, des workflows APK v4.0.1 (versionCode 11) et de /api/health version 4.0.1
+    // 28. Vérification des archives ZIP V4.0.1 et de /api/health + /api/status version 4.0.4
     const health28 = await (await fetch(`${BASE_URL}/api/health`)).json();
-    assert.equal(health28.version, '4.0.1', '/api/health doit retourner version 4.0.1');
+    assert.equal(health28.version, '4.0.4', '/api/health doit retourner version 4.0.4');
     const status28 = await (await fetch(`${BASE_URL}/api/status`)).json();
-    assert.equal(status28.version, '4.0.1', '/api/status doit retourner version 4.0.1');
+    assert.equal(status28.version, '4.0.4', '/api/status doit retourner version 4.0.4');
 
     for (const dl28 of [
       '/DRABO73-ANDROID-V4.0.1.zip',
