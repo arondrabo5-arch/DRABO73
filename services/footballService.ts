@@ -22,8 +22,17 @@ import {
   runChronologicalV3Backtest,
   type LearnedEnsembleParams
 } from './poissonEngineV3.ts';
+import {
+  ENGINE_V4_VERSION,
+  FALLBACK_V4_PARAMS,
+  computeV4MatchPrediction,
+  buildVipMarketPicksV4,
+  runChronologicalV4Backtest,
+  type LearnedV4MarketParams
+} from './poissonEngineV4.ts';
 
 let latestLearnedV3Params: LearnedEnsembleParams | null = null;
+let latestLearnedV4Params: LearnedV4MarketParams | null = null;
 
 if (typeof dns.setDefaultResultOrder === 'function') {
   dns.setDefaultResultOrder('ipv4first');
@@ -4871,6 +4880,9 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
       },
       engineVersion: ENGINE_V2_VERSION,
       engineV3Version: ENGINE_V3_VERSION,
+      engineV4Version: ENGINE_V4_VERSION,
+      confidenceTier: 'PASSER',
+      vipPicksV4: [],
       secondHalfPrediction: {
         available: false,
         half: '2H',
@@ -5149,6 +5161,9 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
   const engineV3 = computeV3MatchPrediction(match, finishedHistory, {
     learnedParams: latestLearnedV3Params ?? FALLBACK_V3_PARAMS
   });
+  const engineV4 = computeV4MatchPrediction(match, finishedHistory, {
+    learnedParams: latestLearnedV4Params ?? FALLBACK_V4_PARAMS
+  });
   const exactScoresTop5 = v2Engine.dixonColes.top5Scores.map((s, idx) => ({
     score: `${s.home} - ${s.away}`,
     probability: `${(s.prob * 100).toFixed(2)}%`,
@@ -5165,10 +5180,13 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
     updatedAtUtc,
     engineVersion: ENGINE_V2_VERSION,
     engineV3Version: ENGINE_V3_VERSION,
+    engineV4Version: ENGINE_V4_VERSION,
+    confidenceTier: engineV4.confidence.tier,
     simulationAudit: v2Engine.simulationAudit,
     exactScoresTop5,
     v2Engine,
     engineV3,
+    engineV4,
     secondHalfPrediction: engineV3.secondHalfPrediction,
     smartFilter: engineV3.smartFilter,
     bonusStats: engineV3.bonusStats,
@@ -5273,6 +5291,7 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
     }
   };
   baseResult.vipPicks = buildVipMarketPicksForAnalysis(baseResult);
+  baseResult.vipPicksV4 = buildVipMarketPicksV4(baseResult);
   return baseResult;
 }
 
@@ -5539,11 +5558,22 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
       .sort((a, b) => b.rankingScore - a.rankingScore || b.probabilityPct - a.probabilityPct)
       .slice(0, 30);
 
+    const allV4Picks = (analyses as any[])
+      .flatMap((a) => (Array.isArray(a?.vipPicksV4) ? a.vipPicksV4 : []))
+      .filter((p: any) => p && !p.insufficientData);
+    const filteredOutPasser = allV4Picks.filter((p: any) => p.confidenceTier === 'PASSER').length;
+    const vipRankingV4 = allV4Picks
+      .filter((p: any) => p.confidenceTier !== 'PASSER')
+      .sort((a: any, b: any) => b.rankingScore - a.rankingScore || b.probabilityPct - a.probabilityPct)
+      .slice(0, 40);
+
     const payload = {
       status: 'OK',
       success: true,
       model: 'Poisson + Dixon-Coles V2',
       engineVersion: ENGINE_V2_VERSION,
+      engineV3Version: ENGINE_V3_VERSION,
+      engineV4Version: ENGINE_V4_VERSION,
       timezone: 'Africa/Ouagadougou',
       today: todayOuaga,
       windowDays: spanDays,
@@ -5562,6 +5592,8 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
         byReliability
       },
       vipRanking,
+      vipRankingV4,
+      filteredOutPasser,
       rateLimit: getRateLimitSnapshot(),
       rateLimitNote: rateLimitHit
         ? `Quota API football-data.org momentanément atteint (réessayez dans ${retryAfterSeconds || 60}s pour l'enrichissement complet).`
@@ -6650,9 +6682,19 @@ export async function getVipRankings(options: { limit?: number; risk?: string; b
   if (bulk.status === 'ERROR') {
     return bulk;
   }
-  let picks: VipMarketPick[] = Array.isArray((bulk as any).vipRanking) ? (bulk as any).vipRanking : [];
+  const v4List: any[] = Array.isArray((bulk as any).vipRankingV4) ? (bulk as any).vipRankingV4 : [];
+  const legacyList: VipMarketPick[] = Array.isArray((bulk as any).vipRanking) ? (bulk as any).vipRanking : [];
+  const usingV4 = v4List.length > 0;
+  let picks: any[] = usingV4 ? v4List : legacyList;
   if (riskFilter === 'FAIBLE' || riskFilter === 'MODERE' || riskFilter === 'ELEVE') {
     picks = picks.filter((p) => p.riskLevel === riskFilter);
+  }
+  const tierCounts = { JOUABLE: 0, PRUDENT: 0, 'TRÈS PRUDENT': 0, PASSER: 0 };
+  if (Array.isArray((bulk as any).analyses)) {
+    for (const a of (bulk as any).analyses) {
+      const t = a?.confidenceTier || a?.engineV4?.confidence?.tier || 'PASSER';
+      if (t in tierCounts) (tierCounts as any)[t]++;
+    }
   }
   const insufficientMatches = Array.isArray((bulk as any).analyses)
     ? (bulk as any).analyses
@@ -6668,17 +6710,24 @@ export async function getVipRankings(options: { limit?: number; risk?: string; b
   return {
     status: 'OK',
     success: true,
-    engineVersion: ENGINE_V2_VERSION,
+    engineVersion: usingV4 ? ENGINE_V4_VERSION : ENGINE_V2_VERSION,
+    legacyEngineV2Version: ENGINE_V2_VERSION,
+    calibrationMode: usingV4 ? 'independent_per_market' : 'legacy_v2',
+    learnedFromData: Boolean(latestLearnedV4Params?.learnedFromData),
+    filteredOutPasserPicks: Number((bulk as any).filteredOutPasser || 0),
+    confidenceTiersSummary: tierCounts,
     totalPicks: picks.slice(0, safeLimit).length,
     picks: picks.slice(0, safeLimit),
     insufficientMatches,
     summary: (bulk as any).summary || null,
     simulationAudit: {
       monteCarloExecuted: false,
-      method: 'Grille analytique exacte Poisson + ajustement Dixon-Coles',
-      note: 'Aucune cote inventée, aucune promesse de gain. Chaque proposition affiche probabilité calculée, risque, qualité et fraîcheur des données.'
+      method: usingV4
+        ? 'Moteur V4 : calibration indépendante par marché (1N2, Double Chance, O/U, BTTS, 1H) + filtre 4 niveaux'
+        : 'Grille analytique exacte Poisson + ajustement Dixon-Coles',
+      note: 'Aucune cote inventée, aucune promesse de gain. Une probabilité élevée ne garantit jamais la réussite.'
     },
-    disclaimer: 'Classement purement statistique à titre informatif — jamais une garantie de gain. LA CONFIANCE RESTE.'
+    disclaimer: 'Classement purement statistique à titre informatif — probabilité élevée ≠ garantie de gain. LA CONFIANCE RESTE.'
   };
 }
 
@@ -6691,7 +6740,7 @@ export async function getModelBacktestReport(options: { bypassCache?: boolean; c
   const compList = Array.isArray(options.competitions) && options.competitions.length > 0
     ? options.competitions.map((c) => String(c).trim().toUpperCase()).filter((c) => ALLOWED_STANDINGS_CODES.has(c)).slice(0, 4)
     : ['ELC', 'PL', 'PD', 'SA'];
-  const cacheKey = `backtest_v3_${compList.join('_')}`;
+  const cacheKey = `backtest_v4_${compList.join('_')}`;
   if (!bypassCache) {
     const cached = getCached(cacheKey, 30 * 60 * 1000);
     if (cached) return { ...cached, cacheHit: true };
@@ -6740,10 +6789,16 @@ export async function getModelBacktestReport(options: { bypassCache?: boolean; c
   if (v3Backtest.learnedParams.learnedFromData) {
     latestLearnedV3Params = v3Backtest.learnedParams;
   }
+  const v4Backtest = runChronologicalV4Backtest(combined);
+  if (v4Backtest.learnedParams.learnedFromData) {
+    latestLearnedV4Params = v4Backtest.learnedParams;
+  }
   const payload = {
     ...report,
     engineV3Version: ENGINE_V3_VERSION,
     engineV3Backtest: v3Backtest,
+    engineV4Version: ENGINE_V4_VERSION,
+    engineV4Backtest: v4Backtest,
     success: true,
     source: 'football-data.org V4 (matchs officiels terminés)',
     competitionsRequested: compList,
