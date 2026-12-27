@@ -1120,13 +1120,15 @@ export function computeV3MatchPrediction(
     referenceTimeMs?: number;
     learnedParams?: LearnedEnsembleParams;
     halfLifeDays?: number;
+    strictHistory?: StrictFinishedMatchV3[];
+    cachedRatings?: ReturnType<typeof fitOpponentStrengthRatings>;
   } = {},
 ): EngineV3MatchResult {
   const refMs = options.referenceTimeMs ?? Date.now();
   const params = options.learnedParams ?? FALLBACK_V3_PARAMS;
   const halfLifeDays = options.halfLifeDays ?? DEFAULT_V3_HALF_LIFE_DAYS;
-  const strictHistory = filterStrictFinishedMatchesV3(rawHistory, refMs);
-  const subs = computeFourSubModels(match, strictHistory, refMs, params.rho, halfLifeDays);
+  const strictHistory = options.strictHistory ?? filterStrictFinishedMatchesV3(rawHistory, refMs);
+  const subs = computeFourSubModels(match, strictHistory, refMs, params.rho, halfLifeDays, options.cachedRatings);
 
   const w = params.weights;
   const wSum = w.baseline + w.dixonColes + w.opponentAdjusted + w.formVenue || 1;

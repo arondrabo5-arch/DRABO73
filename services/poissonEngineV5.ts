@@ -24,7 +24,9 @@ import {
 } from './poissonEngineV2.ts';
 import {
   type StrictFinishedMatchV3,
+  DEFAULT_V3_HALF_LIFE_DAYS,
   filterStrictFinishedMatchesV3,
+  fitOpponentStrengthRatings,
   computeV3MatchPrediction,
 } from './poissonEngineV3.ts';
 import {
@@ -446,16 +448,34 @@ export function computeContextAuditV5(input: {
 export function computeV5MatchPrediction(
   match: any,
   rawHistory: any[],
-  options: { referenceTimeMs?: number; learnedParams?: LearnedV5Params } = {},
+  options: {
+    referenceTimeMs?: number;
+    learnedParams?: LearnedV5Params;
+    strictHistory?: StrictFinishedMatchV3[];
+    cachedRatings?: ReturnType<typeof fitOpponentStrengthRatings>;
+    precomputed?: {
+      v2: ReturnType<typeof computeV2MatchParameters>;
+      v3: ReturnType<typeof computeV3MatchPrediction>;
+      v4: ReturnType<typeof computeV4MatchPrediction>;
+    };
+  } = {},
 ): V5MatchResult {
   const refMs = options.referenceTimeMs ?? Date.now();
   const params = options.learnedParams ?? FALLBACK_V5_PARAMS;
-  const strictHistory = filterStrictFinishedMatchesV3(rawHistory, refMs);
+  const strictHistory = options.strictHistory ?? filterStrictFinishedMatchesV3(rawHistory, refMs);
   const compCode = String(match?.competition?.code || '').trim().toUpperCase();
 
-  const v2 = computeV2MatchParameters(match, rawHistory, { referenceTimeMs: refMs });
-  const v3 = computeV3MatchPrediction(match, rawHistory, { referenceTimeMs: refMs });
-  const v4 = computeV4MatchPrediction(match, rawHistory, { referenceTimeMs: refMs });
+  const v2 = options.precomputed?.v2 ?? computeV2MatchParameters(match, rawHistory, { referenceTimeMs: refMs });
+  const v3 = options.precomputed?.v3 ?? computeV3MatchPrediction(match, rawHistory, {
+    referenceTimeMs: refMs,
+    strictHistory,
+    cachedRatings: options.cachedRatings,
+  });
+  const v4 = options.precomputed?.v4 ?? computeV4MatchPrediction(match, rawHistory, {
+    referenceTimeMs: refMs,
+    strictHistory,
+    cachedRatings: options.cachedRatings,
+  });
   const raw = buildV5RawBlend(v2, v3, v4, compCode, strictHistory);
 
   // Calibration hiérarchique par championnat (uniquement si >= 60 matchs de ligue)
@@ -812,35 +832,57 @@ export function runMultiWindowV5Backtest(rawFinishedMatches: any[]) {
   }> = [];
   let skipped = 0;
 
+  const rawAll = allClean.map((p) => ({
+    id: p.id, utcDate: p.utcDate, status: 'FINISHED',
+    competition: { code: p.competitionCode, name: p.competitionName },
+    homeTeam: { id: p.homeTeamId, name: p.homeTeamName },
+    awayTeam: { id: p.awayTeamId, name: p.awayTeamName },
+    score: {
+      fullTime: { home: p.ftHome, away: p.ftAway },
+      halfTime: p.htHome !== null && p.htAway !== null ? { home: p.htHome, away: p.htAway } : undefined,
+    },
+  }));
+  const ratingsCache = new Map<string, ReturnType<typeof fitOpponentStrengthRatings>>();
+
   for (let i = 0; i < allClean.length; i++) {
     const t = allClean[i];
-    const priorAsc = allClean.slice(0, i).filter((x) => x.tsMs < t.tsMs);
-    if (priorAsc.length < 4) { skipped++; continue; }
-    const priorDesc = priorAsc.slice().reverse();
+    // allClean est trié par tsMs croissant : les matchs strictement antérieurs sont un préfixe contigu
+    let priorEnd = i;
+    while (priorEnd > 0 && allClean[priorEnd - 1].tsMs >= t.tsMs) priorEnd--;
+    if (priorEnd < 4) { skipped++; continue; }
+    const priorDesc = allClean.slice(0, priorEnd).reverse();
     const hCnt = priorDesc.filter((m) => teamMatchesRow(m, t.homeTeamId, t.homeTeamName.toLowerCase())).length;
     const aCnt = priorDesc.filter((m) => teamMatchesRow(m, t.awayTeamId, t.awayTeamName.toLowerCase())).length;
     if (hCnt < 2 || aCnt < 2) { skipped++; continue; }
 
-    // Optimisation légère : évite de recalculer inutilement si l'historique est immense
-    const rawPrior = priorDesc.map((p) => ({
-      id: p.id, utcDate: p.utcDate, status: 'FINISHED',
-      competition: { code: p.competitionCode, name: p.competitionName },
-      homeTeam: { id: p.homeTeamId, name: p.homeTeamName },
-      awayTeam: { id: p.awayTeamId, name: p.awayTeamName },
-      score: {
-        fullTime: { home: p.ftHome, away: p.ftAway },
-        halfTime: p.htHome !== null && p.htAway !== null ? { home: p.htHome, away: p.htAway } : undefined,
-      },
-    }));
+    const rawPrior = rawAll.slice(0, priorEnd).reverse();
     const matchObj = {
       id: t.id, utcDate: t.utcDate,
       competition: { code: t.competitionCode, name: t.competitionName },
       homeTeam: { id: t.homeTeamId, name: t.homeTeamName },
       awayTeam: { id: t.awayTeamId, name: t.awayTeamName },
     };
+    // Cache partagé V3/V4 (même halfLifeDays = 32) invalidé tous les 4 nouveaux matchs par ligue
+    const rKey = `${t.competitionCode}|${Math.floor(priorDesc.length / 4)}`;
+    let cachedRatings = ratingsCache.get(rKey);
+    if (!cachedRatings) {
+      cachedRatings = fitOpponentStrengthRatings(priorDesc, t.tsMs, {
+        competitionCode: t.competitionCode,
+        halfLifeDays: DEFAULT_V3_HALF_LIFE_DAYS,
+      });
+      ratingsCache.set(rKey, cachedRatings);
+    }
     const v2 = computeV2MatchParameters(matchObj, rawPrior, { referenceTimeMs: t.tsMs });
-    const v3 = computeV3MatchPrediction(matchObj, rawPrior, { referenceTimeMs: t.tsMs });
-    const v4 = computeV4MatchPrediction(matchObj, rawPrior, { referenceTimeMs: t.tsMs });
+    const v3 = computeV3MatchPrediction(matchObj, rawPrior, {
+      referenceTimeMs: t.tsMs,
+      strictHistory: priorDesc,
+      cachedRatings,
+    });
+    const v4 = computeV4MatchPrediction(matchObj, rawPrior, {
+      referenceTimeMs: t.tsMs,
+      strictHistory: priorDesc,
+      cachedRatings,
+    });
     const raw5 = buildV5RawBlend(v2, v3, v4, t.competitionCode, priorDesc);
     const ctx = computeContextAuditV5({ v2, v3, v4, rawP1: raw5.p1, rawPX: raw5.px, rawP2: raw5.p2 });
     items.push({ t, v2, v3, v4, raw5, ctx });

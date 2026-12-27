@@ -905,12 +905,17 @@ function applyV4ParamsToFeatures(f: MatchFeaturesV4, params: LearnedV4MarketPara
 export function computeV4MatchPrediction(
   match: any,
   rawHistory: any[],
-  options: { referenceTimeMs?: number; learnedParams?: LearnedV4MarketParams } = {},
+  options: {
+    referenceTimeMs?: number;
+    learnedParams?: LearnedV4MarketParams;
+    strictHistory?: StrictFinishedMatchV3[];
+    cachedRatings?: ReturnType<typeof fitOpponentStrengthRatings>;
+  } = {},
 ): EngineV4MatchResult {
   const refMs = options.referenceTimeMs ?? Date.now();
   const params = options.learnedParams ?? FALLBACK_V4_PARAMS;
-  const strictHistory = filterStrictFinishedMatchesV3(rawHistory, refMs);
-  const f = extractFeaturesV4(match, strictHistory, refMs, params.rho);
+  const strictHistory = options.strictHistory ?? filterStrictFinishedMatchesV3(rawHistory, refMs);
+  const f = extractFeaturesV4(match, strictHistory, refMs, params.rho, options.cachedRatings);
   const out = applyV4ParamsToFeatures(f, params);
 
   const p1Pct = round1(out.p1 * 100);

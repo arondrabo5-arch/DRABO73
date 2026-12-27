@@ -18,8 +18,12 @@ import {
 import {
   ENGINE_V3_VERSION,
   FALLBACK_V3_PARAMS,
+  DEFAULT_V3_HALF_LIFE_DAYS,
+  filterStrictFinishedMatchesV3,
+  fitOpponentStrengthRatings,
   computeV3MatchPrediction,
   runChronologicalV3Backtest,
+  type StrictFinishedMatchV3,
   type LearnedEnsembleParams
 } from './poissonEngineV3.ts';
 import {
@@ -916,24 +920,59 @@ async function safeParseJsonResponse(res: Response, contextLabel: string): Promi
   }
 }
 
-export function formatOuagadougouDate(date: Date = new Date()): string {
+const OUAGA_DATE_FMT = (() => {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Africa/Ouagadougou',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    }).formatToParts(date);
-    const y = parts.find((p) => p.type === 'year')?.value;
-    const m = parts.find((p) => p.type === 'month')?.value;
-    const d = parts.find((p) => p.type === 'day')?.value;
-    if (y && m && d) return `${y}-${m}-${d}`;
     return new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Africa/Ouagadougou',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit'
-    }).format(date);
+    });
+  } catch {
+    return null;
+  }
+})();
+
+const OUAGA_TIME_FMT = (() => {
+  try {
+    return new Intl.DateTimeFormat('fr-FR', {
+      timeZone: 'Africa/Ouagadougou',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    });
+  } catch {
+    return null;
+  }
+})();
+
+const FR_SHORT_DATE_FMT = (() => {
+  try {
+    return new Intl.DateTimeFormat('fr-FR', {
+      timeZone: 'Africa/Ouagadougou',
+      day: '2-digit',
+      month: '2-digit'
+    });
+  } catch {
+    return null;
+  }
+})();
+
+export function formatOuagadougouDate(date: Date = new Date()): string {
+  try {
+    if (!OUAGA_DATE_FMT) return date.toISOString().split('T')[0];
+    const parts = OUAGA_DATE_FMT.formatToParts(date);
+    let y = '';
+    let m = '';
+    let d = '';
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.type === 'year') y = p.value;
+      else if (p.type === 'month') m = p.value;
+      else if (p.type === 'day') d = p.value;
+    }
+    if (y && m && d) return `${y}-${m}-${d}`;
+    return OUAGA_DATE_FMT.format(date);
   } catch {
     return date.toISOString().split('T')[0];
   }
@@ -941,12 +980,8 @@ export function formatOuagadougouDate(date: Date = new Date()): string {
 
 export function formatOuagadougouTime(date: Date = new Date()): string {
   try {
-    return new Intl.DateTimeFormat('fr-FR', {
-      timeZone: 'Africa/Ouagadougou',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false
-    }).format(date);
+    if (!OUAGA_TIME_FMT) return date.toISOString().slice(11, 16);
+    return OUAGA_TIME_FMT.format(date);
   } catch {
     return date.toISOString().slice(11, 16);
   }
@@ -2497,11 +2532,10 @@ function formatFrShortDate(utcDate?: string): string {
   const d = new Date(utcDate);
   if (Number.isNaN(d.getTime())) return '--/--';
   try {
-    return new Intl.DateTimeFormat('fr-FR', {
-      timeZone: 'Africa/Ouagadougou',
-      day: '2-digit',
-      month: '2-digit'
-    }).format(d);
+    if (FR_SHORT_DATE_FMT) return FR_SHORT_DATE_FMT.format(d);
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    return `${dd}/${mm}`;
   } catch {
     const dd = String(d.getUTCDate()).padStart(2, '0');
     const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
@@ -4831,12 +4865,23 @@ function computeDataConfidenceIndex(
  * ZÉRO DONNÉE INVENTÉE : si les données sont insuffisantes (< 2 matchs terminés par équipe),
  * retourne insufficientData: true avec le message « Données insuffisantes pour cette analyse ».
  */
-export function generateStatisticalAnalysis(match: any, finishedHistory: any[] = []) {
+export interface AnalysisPerfContext {
+  referenceTimeMs: number;
+  strictHistory: StrictFinishedMatchV3[];
+  ratingsByComp: Map<string, ReturnType<typeof fitOpponentStrengthRatings>>;
+}
+
+export function generateStatisticalAnalysis(
+  match: any,
+  finishedHistory: any[] = [],
+  perfCtx?: AnalysisPerfContext
+) {
   const homeName = match.homeTeam?.name || 'Équipe Domicile';
   const awayName = match.awayTeam?.name || 'Équipe Extérieur';
   const homeShort = match.homeTeam?.shortName || homeName;
   const awayShort = match.awayTeam?.shortName || awayName;
-  const updatedAtUtc = new Date().toISOString();
+  const refMs = perfCtx?.referenceTimeMs ?? Date.now();
+  const updatedAtUtc = new Date(refMs).toISOString();
 
   const homeStats = computeTeamLast5Stats(match.homeTeam?.id, homeName, finishedHistory);
   const awayStats = computeTeamLast5Stats(match.awayTeam?.id, awayName, finishedHistory);
@@ -5181,15 +5226,36 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
     ? 'Historique complet validé : 5/5 derniers matchs terminés officiels par équipe.'
     : `Historique partiel : ${homeStats.matchesCount}/5 matchs terminés (${homeShort}) et ${awayStats.matchesCount}/5 matchs terminés (${awayShort}). Aucun match inventé.`;
 
-  const v2Engine = computeV2MatchParameters(match, finishedHistory);
+  const strictHistory = perfCtx?.strictHistory ?? filterStrictFinishedMatchesV3(finishedHistory, refMs);
+  const compKey = String(match?.competition?.code || '').trim().toUpperCase();
+  let cachedRatings = perfCtx?.ratingsByComp.get(compKey);
+  if (!cachedRatings && perfCtx) {
+    cachedRatings = fitOpponentStrengthRatings(strictHistory, refMs, {
+      competitionCode: compKey || undefined,
+      halfLifeDays: DEFAULT_V3_HALF_LIFE_DAYS
+    });
+    perfCtx.ratingsByComp.set(compKey, cachedRatings);
+  }
+
+  const v2Engine = computeV2MatchParameters(match, finishedHistory, { referenceTimeMs: refMs });
   const engineV3 = computeV3MatchPrediction(match, finishedHistory, {
-    learnedParams: latestLearnedV3Params ?? FALLBACK_V3_PARAMS
+    referenceTimeMs: refMs,
+    learnedParams: latestLearnedV3Params ?? FALLBACK_V3_PARAMS,
+    strictHistory,
+    cachedRatings
   });
   const engineV4 = computeV4MatchPrediction(match, finishedHistory, {
-    learnedParams: latestLearnedV4Params ?? FALLBACK_V4_PARAMS
+    referenceTimeMs: refMs,
+    learnedParams: latestLearnedV4Params ?? FALLBACK_V4_PARAMS,
+    strictHistory,
+    cachedRatings
   });
   const engineV5 = computeV5MatchPrediction(match, finishedHistory, {
-    learnedParams: latestLearnedV5Params ?? FALLBACK_V5_PARAMS
+    referenceTimeMs: refMs,
+    learnedParams: latestLearnedV5Params ?? FALLBACK_V5_PARAMS,
+    strictHistory,
+    cachedRatings,
+    precomputed: { v2: v2Engine, v3: engineV3, v4: engineV4 }
   });
   const exactScoresTop5 = v2Engine.dixonColes.top5Scores.map((s, idx) => ({
     score: `${s.home} - ${s.away}`,
@@ -5384,11 +5450,53 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
   const spanDays = Number.isFinite(Number(options.days)) && Number(options.days) >= 1 && Number(options.days) <= 30
     ? Math.floor(Number(options.days))
     : 10;
-  const bulkCacheKey = `bulk_analyses_${safeLimit}_${spanDays}d`;
+  const computeLimit = safeLimit <= 120 ? 120 : safeLimit;
+  const bulkCacheKey = computeLimit === 120
+    ? `bulk_analyses_full_${spanDays}d`
+    : `bulk_analyses_${computeLimit}_${spanDays}d`;
+
+  const sliceBulkPayload = (fullPayload: any, sourceLabel?: string) => {
+    const base = sourceLabel ? { ...fullPayload, source: sourceLabel } : { ...fullPayload };
+    if (!Array.isArray(base.analyses) || base.analyses.length <= safeLimit) {
+      return { ...base, rateLimit: getRateLimitSnapshot() };
+    }
+    const sliced = base.analyses.slice(0, safeLimit);
+    let analyzableCount = 0;
+    let todayMatchesCount = 0;
+    let todayAnalyzableCount = 0;
+    const byReliability = { HAUTE: 0, MODEREE: 0, LIMITEE: 0, INSUFFISANTE: 0 };
+    for (const a of sliced as any[]) {
+      if (a.reliabilityTier === 'HAUTE') byReliability.HAUTE++;
+      else if (a.reliabilityTier === 'MODEREE') byReliability.MODEREE++;
+      else if (a.reliabilityTier === 'LIMITEE') byReliability.LIMITEE++;
+      else byReliability.INSUFFISANTE++;
+      if (!a.insufficientData) analyzableCount++;
+      if (a.isTodayOuaga) {
+        todayMatchesCount++;
+        if (!a.insufficientData) todayAnalyzableCount++;
+      }
+    }
+    return {
+      ...base,
+      totalAnalyses: sliced.length,
+      summary: {
+        ...base.summary,
+        totalAnalyzed: sliced.length,
+        analyzableCount,
+        insufficientCount: sliced.length - analyzableCount,
+        todayMatchesCount,
+        todayAnalyzableCount,
+        byReliability
+      },
+      analyses: sliced,
+      rateLimit: getRateLimitSnapshot()
+    };
+  };
+
   if (!bypassCache) {
     const cachedBulk = getCached(bulkCacheKey, CACHE_TTL_MATCHES_MS);
     if (cachedBulk) {
-      return { ...cachedBulk, rateLimit: getRateLimitSnapshot() };
+      return sliceBulkPayload(cachedBulk, 'cache');
     }
   }
 
@@ -5523,10 +5631,21 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
     }
 
     const todayOuaga = formatOuagadougouDate(new Date());
+    const refMs = Date.now();
+    const perfCtx: AnalysisPerfContext = {
+      referenceTimeMs: refMs,
+      strictHistory: filterStrictFinishedMatchesV3(combinedFinished, refMs),
+      ratingsByComp: new Map()
+    };
+    const upcomingById = new Map<number, any>();
+    for (const m of upcomingMatches) {
+      if (m && m.id) upcomingById.set(Number(m.id), m);
+    }
+
     const analyses = upcomingMatches
-      .slice(0, safeLimit)
+      .slice(0, computeLimit)
       .map((m: any) => {
-        const raw = generateStatisticalAnalysis(m, combinedFinished);
+        const raw = generateStatisticalAnalysis(m, combinedFinished, perfCtx);
         const tier = classifyAnalysisReliability(raw);
         const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
         return {
@@ -5572,7 +5691,7 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
         if (!a.insufficientData) todayAnalyzableCount++;
       }
       const cName = String(a.competition || 'Compétition Officielle').trim();
-      const matchedUpcoming = upcomingMatches.find((m: any) => Number(m.id) === Number(a.matchId));
+      const matchedUpcoming = upcomingById.get(Number(a.matchId));
       const cCode = String(matchedUpcoming?.competition?.code || cName).trim();
       const existing = compStatsMap.get(cCode);
       if (existing) {
@@ -5649,7 +5768,7 @@ export async function getBulkAnalyses(limit = 120, options: { bypassCache?: bool
     if (!rateLimitHit) {
       setCached(bulkCacheKey, payload, CACHE_TTL_MATCHES_MS);
     }
-    return { ...payload, source: 'live' };
+    return sliceBulkPayload(payload, 'live');
   });
 }
 
@@ -6812,71 +6931,73 @@ export async function getModelBacktestReport(options: { bypassCache?: boolean; c
     if (cached) return { ...cached, cacheHit: true };
   }
 
-  const historyResult = await getHistoryMatches({ bypassCache });
-  if (historyResult.status === 'ERROR') {
-    return {
-      status: 'ERROR',
-      success: false,
-      httpStatus: historyResult.httpStatus || 503,
-      error: historyResult.error || 'HISTORY_FETCH_ERROR',
-      message: historyResult.message || 'Impossible de charger les matchs terminés pour le backtest.'
-    };
-  }
+  return runDeduplicated(bypassCache ? `${cacheKey}:refresh` : cacheKey, async () => {
+    const historyResult = await getHistoryMatches({ bypassCache });
+    if (historyResult.status === 'ERROR') {
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: historyResult.httpStatus || 503,
+        error: historyResult.error || 'HISTORY_FETCH_ERROR',
+        message: historyResult.message || 'Impossible de charger les matchs terminés pour le backtest.'
+      };
+    }
 
-  const combined: any[] = [];
-  const seen = new Set<number>();
-  const pushMatches = (arr: any[]) => {
-    for (const m of arr || []) {
-      if (m && m.status === 'FINISHED' && m.id && !seen.has(Number(m.id))) {
-        seen.add(Number(m.id));
-        combined.push(m);
+    const combined: any[] = [];
+    const seen = new Set<number>();
+    const pushMatches = (arr: any[]) => {
+      for (const m of arr || []) {
+        if (m && m.status === 'FINISHED' && m.id && !seen.has(Number(m.id))) {
+          seen.add(Number(m.id));
+          combined.push(m);
+        }
+      }
+    };
+    pushMatches(historyResult.matches || []);
+
+    // Enrichir avec jusqu'à 2 compétitions en respectant le quota 10 req/min
+    let liveCalls = 0;
+    for (const code of compList) {
+      const cachedComp = !bypassCache && Boolean(getCached(`comp_finished_${code}`, CACHE_TTL_COMP_MS));
+      const snap = getRateLimitSnapshot();
+      if (!cachedComp && (liveCalls >= 2 || snap.cooldownActive || snap.requestsInCurrentMinute >= MAX_OUTBOUND_PER_WINDOW - 2)) {
+        continue;
+      }
+      const compRes = await fetchCompetitionFinishedMatches(code, { bypassCache });
+      if (!cachedComp) liveCalls++;
+      if (compRes.status === 'OK') {
+        pushMatches(compRes.matches || []);
       }
     }
-  };
-  pushMatches(historyResult.matches || []);
 
-  // Enrichir avec jusqu'à 2 compétitions en respectant le quota 10 req/min
-  let liveCalls = 0;
-  for (const code of compList) {
-    const cachedComp = !bypassCache && Boolean(getCached(`comp_finished_${code}`, CACHE_TTL_COMP_MS));
-    const snap = getRateLimitSnapshot();
-    if (!cachedComp && (liveCalls >= 2 || snap.cooldownActive || snap.requestsInCurrentMinute >= MAX_OUTBOUND_PER_WINDOW - 2)) {
-      continue;
+    const report = runHistoricalBacktest(combined);
+    const v3Backtest = runChronologicalV3Backtest(combined);
+    if (v3Backtest.learnedParams.learnedFromData) {
+      latestLearnedV3Params = v3Backtest.learnedParams;
     }
-    const compRes = await fetchCompetitionFinishedMatches(code, { bypassCache });
-    if (!cachedComp) liveCalls++;
-    if (compRes.status === 'OK') {
-      pushMatches(compRes.matches || []);
+    const v4Backtest = runChronologicalV4Backtest(combined);
+    if (v4Backtest.learnedParams.learnedFromData) {
+      latestLearnedV4Params = v4Backtest.learnedParams;
     }
-  }
-
-  const report = runHistoricalBacktest(combined);
-  const v3Backtest = runChronologicalV3Backtest(combined);
-  if (v3Backtest.learnedParams.learnedFromData) {
-    latestLearnedV3Params = v3Backtest.learnedParams;
-  }
-  const v4Backtest = runChronologicalV4Backtest(combined);
-  if (v4Backtest.learnedParams.learnedFromData) {
-    latestLearnedV4Params = v4Backtest.learnedParams;
-  }
-  const v5Backtest = runMultiWindowV5Backtest(combined);
-  if (v5Backtest.learnedParams.learnedFromData) {
-    latestLearnedV5Params = v5Backtest.learnedParams;
-  }
-  const payload = {
-    ...report,
-    engineV3Version: ENGINE_V3_VERSION,
-    engineV3Backtest: v3Backtest,
-    engineV4Version: ENGINE_V4_VERSION,
-    engineV4Backtest: v4Backtest,
-    engineV5Version: ENGINE_V5_VERSION,
-    engineV5Backtest: v5Backtest,
-    success: true,
-    source: 'football-data.org V4 (matchs officiels terminés)',
-    competitionsRequested: compList,
-    cacheHit: false
-  };
-  setCached(cacheKey, payload, 30 * 60 * 1000);
-  return payload;
+    const v5Backtest = runMultiWindowV5Backtest(combined);
+    if (v5Backtest.learnedParams.learnedFromData) {
+      latestLearnedV5Params = v5Backtest.learnedParams;
+    }
+    const payload = {
+      ...report,
+      engineV3Version: ENGINE_V3_VERSION,
+      engineV3Backtest: v3Backtest,
+      engineV4Version: ENGINE_V4_VERSION,
+      engineV4Backtest: v4Backtest,
+      engineV5Version: ENGINE_V5_VERSION,
+      engineV5Backtest: v5Backtest,
+      success: true,
+      source: 'football-data.org V4 (matchs officiels terminés)',
+      competitionsRequested: compList,
+      cacheHit: false
+    };
+    setCached(cacheKey, payload, 30 * 60 * 1000);
+    return payload;
+  });
 }
 
