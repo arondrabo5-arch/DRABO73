@@ -2733,7 +2733,23 @@ export default function App() {
         }
 
         if (!hasManualDateFilterRef.current) {
-          setSelectedDateFilter(resolvedTodayOuaga);
+          const todayHasMatches = mergedUpcoming.some(
+            (m) => getMatchOuagaDateKey(m) === resolvedTodayOuaga
+          );
+          const firstFutureMatch = mergedUpcoming
+            .filter((m) => getMatchOuagaDateKey(m) > resolvedTodayOuaga)
+            .sort((a, b) => getMatchOuagaDateKey(a).localeCompare(getMatchOuagaDateKey(b)))[0];
+          // Ne pas laisser l'écran Football vide si aucun match n'est programmé aujourd'hui :
+          // ouvrir automatiquement la première journée réelle disponible (sans créer de match).
+          const defaultDate = todayHasMatches
+            ? resolvedTodayOuaga
+            : firstFutureMatch
+              ? getMatchOuagaDateKey(firstFutureMatch)
+              : resolvedTodayOuaga;
+          setSelectedDateFilter(defaultDate);
+          if (!todayHasMatches && firstFutureMatch && (matchStatusFilter === 'LIVE' || matchStatusFilter === 'FINISHED')) {
+            setMatchStatusFilter('ALL');
+          }
         }
 
         const combinedError = upcomingErrorMessage || (mergedUpcoming.length === 0 ? todayErrorMessage : null);
