@@ -2733,21 +2733,32 @@ export default function App() {
         }
 
         if (!hasManualDateFilterRef.current) {
-          const todayHasMatches = mergedUpcoming.some(
-            (m) => getMatchOuagaDateKey(m) === resolvedTodayOuaga
+          // Une journée n'est considérée comme disponible que si elle contient au moins
+          // un match réellement à venir ou en cours. Les journées composées uniquement
+          // de matchs terminés/annulés ne doivent pas rester sélectionnées par défaut.
+          const isRelevantMatchDayStatus = (status: string) =>
+            !['FINISHED', 'CANCELLED', 'POSTPONED', 'AWARDED'].includes(String(status || '').toUpperCase());
+          const todayHasRelevantMatches = mergedUpcoming.some(
+            (m) => getMatchOuagaDateKey(m) === resolvedTodayOuaga && isRelevantMatchDayStatus(m.status)
           );
-          const firstFutureMatch = mergedUpcoming
-            .filter((m) => getMatchOuagaDateKey(m) > resolvedTodayOuaga)
-            .sort((a, b) => getMatchOuagaDateKey(a).localeCompare(getMatchOuagaDateKey(b)))[0];
-          // Ne pas laisser l'écran Football vide si aucun match n'est programmé aujourd'hui :
-          // ouvrir automatiquement la première journée réelle disponible (sans créer de match).
-          const defaultDate = todayHasMatches
+          const nextRealMatch = mergedUpcoming
+            .filter((m) =>
+              getMatchOuagaDateKey(m) >= resolvedTodayOuaga &&
+              isRelevantMatchDayStatus(m.status)
+            )
+            .sort((a, b) =>
+              getMatchOuagaDateKey(a).localeCompare(getMatchOuagaDateKey(b)) ||
+              new Date(a.utcDate).getTime() - new Date(b.utcDate).getTime()
+            )[0];
+          // Si aujourd'hui est vide ou entièrement terminé, ouvrir la prochaine journée
+          // comportant un match réel non terminé. Aucun match n'est fabriqué.
+          const defaultDate = todayHasRelevantMatches
             ? resolvedTodayOuaga
-            : firstFutureMatch
-              ? getMatchOuagaDateKey(firstFutureMatch)
+            : nextRealMatch
+              ? getMatchOuagaDateKey(nextRealMatch)
               : resolvedTodayOuaga;
           setSelectedDateFilter(defaultDate);
-          if (!todayHasMatches && firstFutureMatch && (matchStatusFilter === 'LIVE' || matchStatusFilter === 'FINISHED')) {
+          if (!todayHasRelevantMatches && nextRealMatch && matchStatusFilter !== 'ALL') {
             setMatchStatusFilter('ALL');
           }
         }
