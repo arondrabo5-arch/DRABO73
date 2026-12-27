@@ -1723,7 +1723,7 @@ export async function getFifaMatches(options: {
       ? `/matches/upcoming?sort=begin_at&page[number]=${page}&page[size]=${limit}`
       : type === 'running'
         ? `/matches/running?page[number]=${page}&page[size]=${limit}`
-        : `/matches/past?sort=-begin_at&page[number]=${page}&page[size]=${limit}`;
+        : `/matches/past?filter[status]=finished&page[number]=${page}&page[size]=${limit}`;
 
   const result = await fetchWithGameFallback<FifaMatchRecord[]>(
     `matches:${type}:${limit}:${page}`,
@@ -1731,11 +1731,17 @@ export async function getFifaMatches(options: {
     Boolean(options.bypassCache),
     (raw, slug) => {
       if (!Array.isArray(raw)) return [];
-      return deduplicateFifaMatches(
+      const normalized = deduplicateFifaMatches(
         raw
           .map((item) => normalizePandaScoreMatch(item, slug))
           .filter((m): m is FifaMatchRecord => m !== null),
       );
+      if (type === 'past') {
+        const finishedOnly = normalized.filter((m) => m.status === 'finished');
+        finishedOnly.sort((a, b) => parseTs(b.endAt || b.beginAt) - parseTs(a.endAt || a.beginAt) || b.id - a.id);
+        return finishedOnly;
+      }
+      return normalized;
     },
   );
 
@@ -1744,7 +1750,8 @@ export async function getFifaMatches(options: {
   // Mémorise la date du dernier match officiel terminé pour le diagnostic « À venir »
   if (type === 'past' && list.length > 0) {
     const newest = list
-      .map((m) => m.beginAt)
+      .filter((m) => m.status === 'finished')
+      .map((m) => m.endAt || m.beginAt)
       .filter((d): d is string => Boolean(d))
       .sort()
       .pop();
@@ -1823,16 +1830,19 @@ export async function getFifaHistoryPool(options: {
   const perPage = clamp(Math.floor(Number(options.perPage) || 100), 10, 100);
   const maxPages = clamp(Math.floor(Number(options.maxPages) || 2), 1, 3);
   const page1 = await getFifaMatches({ type: 'past', limit: perPage, page: 1, bypassCache: options.bypassCache });
-  if (!page1.available || page1.data.length < perPage || maxPages < 2) {
-    return page1;
+  if (!page1.available || page1.data.length < Math.max(10, Math.floor(perPage * 0.5)) || maxPages < 2) {
+    const finished1 = (page1.data || []).filter((m) => m.status === 'finished');
+    return { ...page1, data: finished1 };
   }
   const extraPromises: Array<Promise<FifaFetchResult<FifaMatchRecord[]>>> = [];
   for (let p = 2; p <= maxPages; p += 1) {
     extraPromises.push(getFifaMatches({ type: 'past', limit: perPage, page: p, bypassCache: options.bypassCache }));
   }
   const extras = await Promise.all(extraPromises);
-  const combined = deduplicateFifaMatches([...page1.data, ...extras.flatMap((r) => r.data || [])]);
-  combined.sort((a, b) => parseTs(b.beginAt) - parseTs(a.beginAt) || b.id - a.id);
+  const combined = deduplicateFifaMatches(
+    [...page1.data, ...extras.flatMap((r) => r.data || [])].filter((m) => m.status === 'finished'),
+  );
+  combined.sort((a, b) => parseTs(b.endAt || b.beginAt) - parseTs(a.endAt || a.beginAt) || b.id - a.id);
   return {
     ...page1,
     message: `${combined.length} match(s) officiel(s) terminé(s) dédupliqué(s) (${1 + extras.filter((e) => e.data.length > 0).length} page(s) PandaScore).`,
