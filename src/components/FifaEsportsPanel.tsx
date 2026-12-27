@@ -60,8 +60,22 @@ interface FifaTeamPerformance {
   avgGoalsFor: number | null;
   avgGoalsAgainst: number | null;
   winRatePct: number | null;
+  drawRatePct?: number | null;
   bttsRatePct: number | null;
   form: string[];
+  formScorePct?: number | null;
+  eloRating?: number | null;
+  scoreUnit?: 'series_wins' | 'goals';
+}
+
+interface FifaDoubleChance {
+  available: boolean;
+  dc1XPct: number | null;
+  dcX2Pct: number | null;
+  dc12Pct: number | null;
+  bestChoice: '1X' | 'X2' | '12' | null;
+  bestPct: number | null;
+  note: string;
 }
 
 interface FifaMatchAnalysis {
@@ -71,9 +85,21 @@ interface FifaMatchAnalysis {
   lockReason?: string;
   reasonCode: string | null;
   reason: string | null;
+  scoreUnit?: 'series_wins' | 'goals';
+  goalsStatsAvailable?: boolean;
+  goalsUnavailableReason?: string | null;
+  modelMethod?: string;
+  zeroFutureLeakage?: boolean;
   reliabilityTier: 'HAUTE' | 'MODÉRÉE' | 'LIMITÉE' | 'INSUFFISANTE';
   reliabilityScore: number | null;
   reliabilityLabel: string;
+  riskLevel?: 'FAIBLE' | 'MODÉRÉ' | 'ÉLEVÉ' | 'TRÈS ÉLEVÉ';
+  riskFlags?: string[];
+  recommendation?: 'JOUABLE' | 'PRUDENT' | 'TRÈS PRUDENT' | 'PASSER';
+  recommendedPick?: string | null;
+  recommendedPickPct?: number | null;
+  justifications?: string[];
+  eloRatings?: { home: number; away: number; diff: number } | null;
   sampleSizes: {
     homeMatches: number;
     awayMatches: number;
@@ -92,6 +118,7 @@ interface FifaMatchAnalysis {
     awayWinPct: number;
     checkSumPct: number;
   } | null;
+  doubleChance?: FifaDoubleChance | null;
   overUnderLines: FifaOverUnderLine[];
   btts: {
     yesPct: number;
@@ -128,6 +155,7 @@ interface FifaMatch {
   beginAt: string | null;
   drawAllowed: boolean;
   matchFormat: string;
+  videogameTitle?: string | null;
   leagueName: string;
   serieName: string;
   tournamentName: string;
@@ -145,15 +173,97 @@ interface FifaCompetition {
   leagueName: string;
   serieName: string;
   game: string;
+  scoreUnit?: 'series_wins' | 'goals';
   totalMatches: number;
   upcomingCount: number;
   runningCount: number;
   finishedCount: number;
   matchesWithScores: number;
+  homeWins?: number;
+  draws?: number;
+  awayWins?: number;
+  homeWinRatePct?: number | null;
+  awayWinRatePct?: number | null;
   avgGoalsPerMatch: number | null;
   bttsRatePct: number | null;
   drawRatePct: number | null;
   latestMatchAt: string | null;
+}
+
+interface FifaBacktestReport {
+  available: boolean;
+  engineMethod: string;
+  scoreUnit: 'series_wins' | 'goals';
+  zeroFutureLeakage: boolean;
+  totalUniqueFinished: number;
+  evaluatedMatches: number;
+  skippedInsufficientHistory: number;
+  dateRange: { fromUtc: string | null; toUtc: string | null };
+  outcomeMarket: {
+    hits: number;
+    misses: number;
+    evaluated: number;
+    hitRatePct: number | null;
+    hitRateCI95Pct: { low: number; high: number } | null;
+    brierScore: number | null;
+    logLoss: number | null;
+    baselineCoinFlipPct: number;
+    baselineHomeBiasPct: number | null;
+    calibrationGapPct: number | null;
+  };
+  goalsMarkets: {
+    available: boolean;
+    note: string;
+    over25HitRatePct: number | null;
+    bttsHitRatePct: number | null;
+  };
+  byRecommendation: Array<{
+    tier: 'JOUABLE' | 'PRUDENT' | 'TRÈS PRUDENT' | 'PASSER';
+    count: number;
+    hits: number;
+    misses: number;
+    hitRatePct: number | null;
+    avgBrier: number | null;
+  }>;
+  byCompetition: Array<{
+    leagueName: string;
+    count: number;
+    hits: number;
+    misses: number;
+    hitRatePct: number | null;
+    avgBrier: number | null;
+  }>;
+  byVideogameTitle: Array<{
+    title: string;
+    count: number;
+    hits: number;
+    misses: number;
+    hitRatePct: number | null;
+  }>;
+  recentEvaluated: Array<{
+    id: number;
+    date: string | null;
+    competition: string;
+    matchName: string;
+    officialScore: string;
+    predictedPick: string;
+    predictedPct: number;
+    actualOutcome: string;
+    correct: boolean;
+    recommendation: string;
+    riskLevel: string;
+  }>;
+  note: string;
+}
+
+interface FifaUpcomingDiagnostics {
+  primaryEndpointChecked: boolean;
+  secondaryFilterChecked: boolean;
+  slugsChecked: string[];
+  primaryCount: number;
+  secondaryCount: number;
+  lastOfficialFinishedAt: string | null;
+  explanation: string;
 }
 
 interface FifaDiagnosticPayload {
@@ -169,6 +279,11 @@ interface FifaDiagnosticPayload {
   message?: string;
   note?: string;
   gameSlugUsed?: string | null;
+  scoreUnit?: 'series_wins' | 'goals';
+  goalsStatsAvailable?: boolean;
+  goalsNote?: string;
+  upcomingDiagnostics?: FifaUpcomingDiagnostics | null;
+  lastOfficialFinishedAt?: string | null;
   checkedAtUtc?: string;
   lastSuccessSyncAtUtc?: string | null;
   sampleCount?: number;
@@ -461,6 +576,9 @@ export function FifaEsportsPanel({
   const [historyPage, setHistoryPage] = useState(1);
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [performances, setPerformances] = useState<FifaTeamPerformance[]>([]);
+  const [backtest, setBacktest] = useState<FifaBacktestReport | null>(null);
+  const [scoreUnit, setScoreUnit] = useState<'series_wins' | 'goals'>('series_wins');
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [diagnostic, setDiagnostic] = useState<FifaDiagnosticPayload | null>(null);
 
   const normalizedBase = apiBase.replace(/\/+$/, '');
@@ -513,12 +631,14 @@ export function FifaEsportsPanel({
       let lastUpdated: string | null = null;
       let lastSlug: string | null = null;
       let lastError: string | null = null;
+      let lastScoreUnit: 'series_wins' | 'goals' = 'series_wins';
       let lastMsg = '';
       for (const r of results) {
         const d = r.data;
         if (d?.access) lastAccess = d.access;
         if (d?.updatedAtUtc || d?.fetchedAt) lastUpdated = d.updatedAtUtc || d.fetchedAt;
         if (d?.gameSlugUsed) lastSlug = d.gameSlugUsed;
+        if (d?.scoreUnit === 'goals' || d?.scoreUnit === 'series_wins') lastScoreUnit = d.scoreUnit;
         if (d?.reasonCode || d?.error) lastError = d.reasonCode || d.error;
         if (d?.message && !lastMsg) lastMsg = String(d.message);
         const list = Array.isArray(d?.matches) ? d.matches : [];
@@ -530,7 +650,7 @@ export function FifaEsportsPanel({
           }
         }
       }
-      return { anyOk, anyHasMore, merged, lastAccess, lastUpdated, lastSlug, lastError, lastMsg };
+      return { anyOk, anyHasMore, merged, lastAccess, lastUpdated, lastSlug, lastScoreUnit, lastError, lastMsg };
     },
     [fetchJson],
   );
@@ -546,6 +666,7 @@ export function FifaEsportsPanel({
         setAvailable(res.anyOk);
         setHasMoreMatches(res.anyHasMore);
         setGameSlugUsed(res.lastSlug);
+        setScoreUnit(res.lastScoreUnit);
         setUpdatedAtUtc(res.lastUpdated);
         if (res.lastAccess) setAccess(res.lastAccess);
         setMatches(res.merged);
@@ -634,6 +755,7 @@ export function FifaEsportsPanel({
           setStatusLabel(String(data?.statusLabel || 'DONNÉES INDISPONIBLES'));
           setStatusMessage(String(data?.message || ''));
           setReasonCode(data?.reasonCode ?? null);
+          if (data?.scoreUnit === 'goals' || data?.scoreUnit === 'series_wins') setScoreUnit(data.scoreUnit);
           if (data?.access) setAccess(data.access);
           setCompetitions(Array.isArray(data?.competitions) ? data.competitions : []);
           return;
@@ -670,6 +792,7 @@ export function FifaEsportsPanel({
           setStatusLabel(String(data?.statusLabel || 'DONNÉES INDISPONIBLES'));
           setStatusMessage(String(data?.message || ''));
           setReasonCode(data?.reasonCode ?? null);
+          if (data?.scoreUnit === 'goals' || data?.scoreUnit === 'series_wins') setScoreUnit(data.scoreUnit);
           if (data?.access) setAccess(data.access);
           const normResults = Array.isArray(data?.results)
             ? data.results.map(normalizeAnyFifaMatch).filter((m: FifaMatch | null): m is FifaMatch => m !== null)
@@ -677,6 +800,7 @@ export function FifaEsportsPanel({
           setHistoryResults(normResults);
           setHasMoreHistory(typeof data?.hasMore === 'boolean' ? data.hasMore : normResults.length >= 50);
           setPerformances(Array.isArray(data?.performances) ? data.performances : []);
+          setBacktest(data?.backtest || null);
           return;
         }
         const past = await loadMatchesByModes(['past'], refresh, historyPage, 50);
@@ -739,6 +863,18 @@ export function FifaEsportsPanel({
     else if (subTab === 'history') void loadHistory(false);
     else if (subTab === 'diagnostic') void runDiagnostic(false);
   }, [subTab, loadMatches, loadPlayers, loadCompetitions, loadHistory, runDiagnostic]);
+
+  useEffect(() => {
+    if (!autoRefresh) return undefined;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (subTab === 'matches') void loadMatches(false);
+      else if (subTab === 'competitions') void loadCompetitions(false);
+      else if (subTab === 'history') void loadHistory(false);
+      else if (subTab === 'diagnostic') void runDiagnostic(false);
+    }, 180_000);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh, subTab, loadMatches, loadCompetitions, loadHistory, runDiagnostic]);
 
   const filteredMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -811,6 +947,19 @@ export function FifaEsportsPanel({
                 Débloquer pronostics VIP
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setAutoRefresh((v) => !v)}
+              className={`flex items-center gap-1.5 text-[11px] font-bold px-3 py-2 rounded-xl border transition-all ${
+                autoRefresh
+                  ? 'bg-[#1f1a0d] text-[#f5d77f] border-[#d4af37]/50'
+                  : 'bg-[#14141b] text-gray-400 border-[#2d2719] hover:text-white'
+              }`}
+              title="Actualisation automatique toutes les 3 minutes (uniquement onglet visible)"
+            >
+              <span>{autoRefresh ? 'Auto 3 min : ON' : 'Auto 3 min : OFF'}</span>
+            </button>
 
             <button
               type="button"
@@ -1076,6 +1225,44 @@ export function FifaEsportsPanel({
                       </div>
                     ) : (
                       <>
+                        {/* En-tête Risque / Recommandation / Méthode */}
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                          <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-2.5">
+                            <div className="text-[10px] text-gray-400">Recommandation</div>
+                            <div className={`font-black mt-0.5 ${
+                              selectedMatch.analysis.recommendation === 'JOUABLE'
+                                ? 'text-emerald-300'
+                                : selectedMatch.analysis.recommendation === 'PASSER'
+                                  ? 'text-red-400'
+                                  : 'text-[#f5d77f]'
+                            }`}>
+                              {selectedMatch.analysis.recommendation || 'PRUDENT'}
+                            </div>
+                          </div>
+                          <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-2.5">
+                            <div className="text-[10px] text-gray-400">Niveau de risque</div>
+                            <div className="font-black text-white mt-0.5">{selectedMatch.analysis.riskLevel || 'MODÉRÉ'}</div>
+                          </div>
+                          <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-2.5">
+                            <div className="text-[10px] text-gray-400">Pronostic analysé</div>
+                            <div className="font-bold text-[#f5d77f] mt-0.5 truncate">
+                              {selectedMatch.analysis.recommendedPick
+                                ? `${selectedMatch.analysis.recommendedPick} (${selectedMatch.analysis.recommendedPickPct}%)`
+                                : 'Non concluant'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Elo Ratings */}
+                        {selectedMatch.analysis.eloRatings && (
+                          <div className="bg-[#14141b] border border-[#2d2719] rounded-xl px-3 py-2 flex items-center justify-between text-[11px] text-gray-200 flex-wrap gap-2">
+                            <span className="text-gray-400">Elo pré-match (matchs antérieurs uniquement)</span>
+                            <span className="font-mono font-bold text-[#f5d77f]">
+                              {selectedMatch.homeTeam.name} {selectedMatch.analysis.eloRatings.home} · {selectedMatch.awayTeam.name} {selectedMatch.analysis.eloRatings.away} ({selectedMatch.analysis.eloRatings.diff >= 0 ? '+' : ''}{selectedMatch.analysis.eloRatings.diff})
+                            </span>
+                          </div>
+                        )}
+
                         {/* 1/N/2 ou Victoire A/B selon format */}
                         {selectedMatch.analysis.probabilities1N2 && (
                           <div className="space-y-2">
@@ -1084,86 +1271,131 @@ export function FifaEsportsPanel({
                             </h4>
                             <div className={`grid gap-2 ${selectedMatch.analysis.drawApplicable ? 'grid-cols-3' : 'grid-cols-2'}`}>
                               <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
-                                <div className="text-[10px] text-gray-400">1 • {selectedMatch.homeTeam.name}</div>
+                                <div className="text-[10px] text-gray-400 truncate">1 · {selectedMatch.homeTeam.name}</div>
                                 <div className="text-lg font-black text-white">{selectedMatch.analysis.probabilities1N2.homeWinPct}%</div>
                               </div>
                               {selectedMatch.analysis.drawApplicable && (
                                 <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
-                                  <div className="text-[10px] text-gray-400">N • Match nul</div>
+                                  <div className="text-[10px] text-gray-400">N · Match nul</div>
                                   <div className="text-lg font-black text-[#f5d77f]">{selectedMatch.analysis.probabilities1N2.drawPct}%</div>
                                 </div>
                               )}
                               <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
-                                <div className="text-[10px] text-gray-400">2 • {selectedMatch.awayTeam.name}</div>
+                                <div className="text-[10px] text-gray-400 truncate">2 · {selectedMatch.awayTeam.name}</div>
                                 <div className="text-lg font-black text-white">{selectedMatch.analysis.probabilities1N2.awayWinPct}%</div>
                               </div>
                             </div>
                           </div>
                         )}
 
-                        {/* BTTS & Buts attendus */}
-                        {selectedMatch.analysis.btts && selectedMatch.analysis.expectedGoals && (
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                            <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
-                              <div className="text-[10px] text-gray-400">Buts attendus (Poisson)</div>
-                              <div className="text-base font-black text-[#f5d77f]">
-                                {selectedMatch.analysis.expectedGoals.total} ({selectedMatch.analysis.expectedGoals.home} / {selectedMatch.analysis.expectedGoals.away})
+                        {/* Double Chance si match nul autorisé */}
+                        {selectedMatch.analysis.doubleChance?.available && (
+                          <div className="space-y-1.5">
+                            <h4 className="text-xs font-black text-[#f5d77f] uppercase tracking-wide">Double Chance</h4>
+                            <div className="grid grid-cols-3 gap-2 text-center">
+                              <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-2.5">
+                                <div className="text-[10px] text-gray-400">1X</div>
+                                <div className="text-sm font-black text-white">{selectedMatch.analysis.doubleChance.dc1XPct}%</div>
+                              </div>
+                              <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-2.5">
+                                <div className="text-[10px] text-gray-400">X2</div>
+                                <div className="text-sm font-black text-white">{selectedMatch.analysis.doubleChance.dcX2Pct}%</div>
+                              </div>
+                              <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-2.5">
+                                <div className="text-[10px] text-gray-400">12</div>
+                                <div className="text-sm font-black text-white">{selectedMatch.analysis.doubleChance.dc12Pct}%</div>
                               </div>
                             </div>
-                            <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
-                              <div className="text-[10px] text-gray-400">BTTS • OUI</div>
-                              <div className="text-base font-black text-emerald-300">{selectedMatch.analysis.btts.yesPct}%</div>
-                            </div>
-                            <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
-                              <div className="text-[10px] text-gray-400">BTTS • NON</div>
-                              <div className="text-base font-black text-white">{selectedMatch.analysis.btts.noPct}%</div>
-                            </div>
                           </div>
                         )}
 
-                        {/* Plus / Moins de buts (0.5 -> 7.5) */}
-                        {selectedMatch.analysis.overUnderLines.length > 0 && (
-                          <div className="space-y-2">
-                            <h4 className="text-xs font-black text-[#f5d77f] uppercase tracking-wide">
-                              Plus / Moins de buts (0.5 → 7.5)
-                            </h4>
-                            <div className="overflow-x-auto border border-[#2d2719] rounded-xl">
-                              <table className="w-full text-xs">
-                                <thead className="bg-[#18150d] text-[#f5d77f]">
-                                  <tr>
-                                    <th className="py-2 px-3 text-left">Seuil</th>
-                                    <th className="py-2 px-3 text-right">Plus de</th>
-                                    <th className="py-2 px-3 text-right">Moins de</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-[#232018]">
-                                  {selectedMatch.analysis.overUnderLines.map((row) => (
-                                    <tr key={row.line} className="bg-[#121218]">
-                                      <td className="py-1.5 px-3 font-bold text-white">{row.line} buts</td>
-                                      <td className="py-1.5 px-3 text-right text-emerald-300 font-semibold">{row.overPct}%</td>
-                                      <td className="py-1.5 px-3 text-right text-gray-200 font-semibold">{row.underPct}%</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
+                        {/* Transparence honnête sur les buts en mode series_wins */}
+                        {selectedMatch.analysis.goalsStatsAvailable === false ? (
+                          <div className="bg-[#18140d] border border-[#3a2f18] rounded-xl p-3 text-[11px] text-gray-300 leading-relaxed">
+                            <strong className="text-[#f5d77f]">Scores de série uniquement :</strong>{' '}
+                            {selectedMatch.analysis.goalsUnavailableReason || 'PandaScore fournit uniquement le résultat officiel de la rencontre (1-0 = victoire, 0-0 = nul), sans le nombre de buts inscrits dans le match. Aucun Over/Under buts, BTTS ni score exact fictif n’est affiché.'}
                           </div>
-                        )}
-
-                        {/* Scores exacts estimés */}
-                        {selectedMatch.analysis.exactScoresEstimated.length > 0 && (
-                          <div className="space-y-2">
-                            <h4 className="text-xs font-black text-[#f5d77f] uppercase tracking-wide">
-                              Scores exacts estimés (Top 5)
-                            </h4>
-                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                              {selectedMatch.analysis.exactScoresEstimated.map((sc) => (
-                                <div key={sc.score} className="bg-[#16161d] border border-[#d4af37]/35 rounded-xl p-2.5 text-center">
-                                  <div className="text-sm font-black text-white font-mono">{sc.score}</div>
-                                  <div className="text-[11px] font-bold text-[#f5d77f]">{sc.probabilityPct}%</div>
+                        ) : (
+                          <>
+                            {/* BTTS & Buts attendus */}
+                            {selectedMatch.analysis.btts && selectedMatch.analysis.expectedGoals && (
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
+                                  <div className="text-[10px] text-gray-400">Buts attendus (Poisson)</div>
+                                  <div className="text-base font-black text-[#f5d77f]">
+                                    {selectedMatch.analysis.expectedGoals.total} ({selectedMatch.analysis.expectedGoals.home} / {selectedMatch.analysis.expectedGoals.away})
+                                  </div>
                                 </div>
-                              ))}
+                                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
+                                  <div className="text-[10px] text-gray-400">BTTS · OUI</div>
+                                  <div className="text-base font-black text-emerald-300">{selectedMatch.analysis.btts.yesPct}%</div>
+                                </div>
+                                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3 text-center">
+                                  <div className="text-[10px] text-gray-400">BTTS · NON</div>
+                                  <div className="text-base font-black text-white">{selectedMatch.analysis.btts.noPct}%</div>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Plus / Moins de buts (0.5 -> 7.5) */}
+                            {selectedMatch.analysis.overUnderLines.length > 0 && (
+                              <div className="space-y-2">
+                                <h4 className="text-xs font-black text-[#f5d77f] uppercase tracking-wide">
+                                  Plus / Moins de buts (0.5 → 7.5)
+                                </h4>
+                                <div className="overflow-x-auto border border-[#2d2719] rounded-xl">
+                                  <table className="w-full text-xs">
+                                    <thead className="bg-[#18150d] text-[#f5d77f]">
+                                      <tr>
+                                        <th className="py-2 px-3 text-left">Seuil</th>
+                                        <th className="py-2 px-3 text-right">Plus de</th>
+                                        <th className="py-2 px-3 text-right">Moins de</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[#232018]">
+                                      {selectedMatch.analysis.overUnderLines.map((row) => (
+                                        <tr key={row.line} className="bg-[#121218]">
+                                          <td className="py-1.5 px-3 font-bold text-white">{row.line} buts</td>
+                                          <td className="py-1.5 px-3 text-right text-emerald-300 font-semibold">{row.overPct}%</td>
+                                          <td className="py-1.5 px-3 text-right text-gray-200 font-semibold">{row.underPct}%</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Scores exacts estimés */}
+                            {selectedMatch.analysis.exactScoresEstimated.length > 0 && (
+                              <div className="space-y-2">
+                                <h4 className="text-xs font-black text-[#f5d77f] uppercase tracking-wide">
+                                  Scores exacts estimés (Top 5)
+                                </h4>
+                                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                                  {selectedMatch.analysis.exactScoresEstimated.map((sc) => (
+                                    <div key={sc.score} className="bg-[#16161d] border border-[#d4af37]/35 rounded-xl p-2.5 text-center">
+                                      <div className="text-sm font-black text-white font-mono">{sc.score}</div>
+                                      <div className="text-[11px] font-bold text-[#f5d77f]">{sc.probabilityPct}%</div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {/* Justifications statistiques du modèle */}
+                        {Array.isArray(selectedMatch.analysis.justifications) && selectedMatch.analysis.justifications.length > 0 && (
+                          <div className="bg-[#14141b] border border-[#2d2719] rounded-xl p-3.5 space-y-1.5">
+                            <div className="text-xs font-black text-[#f5d77f]">
+                              Justification statistique ({selectedMatch.analysis.modelMethod || 'Moteur FIFA'})
                             </div>
+                            <ul className="space-y-1 text-[11px] text-gray-300 list-disc pl-4">
+                              {selectedMatch.analysis.justifications.map((line, i) => (
+                                <li key={`just-${i}`}>{line}</li>
+                              ))}
+                            </ul>
                           </div>
                         )}
                       </>
@@ -1296,9 +1528,11 @@ export function FifaEsportsPanel({
                     <th className="py-2.5 px-3 text-right">Matchs</th>
                     <th className="py-2.5 px-3 text-right">À venir</th>
                     <th className="py-2.5 px-3 text-right">Terminés</th>
-                    <th className="py-2.5 px-3 text-right">Moy. buts</th>
-                    <th className="py-2.5 px-3 text-right">BTTS %</th>
-                    <th className="py-2.5 px-3 text-right">Nuls %</th>
+                    <th className="py-2.5 px-3 text-right">V1 / N / V2</th>
+                    <th className="py-2.5 px-3 text-right">
+                      {scoreUnit === 'goals' ? 'Moy. buts / BTTS' : 'Type de score'}
+                    </th>
+                    <th className="py-2.5 px-3 text-right">Dernier match</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#232018]">
@@ -1311,9 +1545,17 @@ export function FifaEsportsPanel({
                       <td className="py-2 px-3 text-right text-gray-200">{c.totalMatches}</td>
                       <td className="py-2 px-3 text-right text-[#f5d77f]">{c.upcomingCount}</td>
                       <td className="py-2 px-3 text-right text-emerald-300">{c.finishedCount}</td>
-                      <td className="py-2 px-3 text-right text-white font-mono">{c.avgGoalsPerMatch ?? 'N/D'}</td>
-                      <td className="py-2 px-3 text-right text-white font-mono">{c.bttsRatePct !== null ? `${c.bttsRatePct}%` : 'N/D'}</td>
-                      <td className="py-2 px-3 text-right text-gray-300 font-mono">{c.drawRatePct !== null ? `${c.drawRatePct}%` : 'N/D'}</td>
+                      <td className="py-2 px-3 text-right text-white font-mono">
+                        {c.homeWins ?? '—'} / {c.draws ?? '—'} / {c.awayWins ?? '—'}
+                      </td>
+                      <td className="py-2 px-3 text-right text-gray-300 font-mono text-[11px]">
+                        {c.scoreUnit === 'goals' && c.avgGoalsPerMatch !== null
+                          ? `${c.avgGoalsPerMatch} · ${c.bttsRatePct ?? 'N/D'}%`
+                          : 'Résultat série'}
+                      </td>
+                      <td className="py-2 px-3 text-right text-gray-400 font-mono text-[10px]">
+                        {c.latestMatchAt ? c.latestMatchAt.slice(0, 10) : '—'}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1325,100 +1567,192 @@ export function FifaEsportsPanel({
 
       {/* === 4. HISTORIQUE DES RÉSULTATS & PERFORMANCES === */}
       {subTab === 'history' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          <div className="bg-[#101015] border border-[#2d2719] rounded-2xl p-4 space-y-3">
-            <h3 className="text-sm font-black text-[#f5d77f] flex items-center gap-2">
-              <History className="w-4 h-4" /> Résultats réels ({historyResults.length})
-            </h3>
-            {loading ? (
-              <div className="text-xs text-gray-400 py-8 text-center">Chargement...</div>
-            ) : historyResults.length === 0 ? (
-              <div className="text-xs text-gray-400 bg-[#17140d] border border-[#3a2f18] rounded-xl p-4">
-                DONNÉES INDISPONIBLES — {statusMessage || 'Aucun résultat officiel terminé récupéré.'}
+        <div className="space-y-5">
+          {/* Performance réelle du moteur FIFA (backtest sans fuite future, échecs inclus) */}
+          {backtest && backtest.available && (
+            <div className="bg-[#101015] border border-[#d4af37]/40 rounded-2xl p-4 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-black text-[#f5d77f]">
+                    Performance réelle du moteur FIFA (Backtest sans fuite future)
+                  </h3>
+                  <p className="text-[11px] text-gray-400">
+                    {backtest.engineMethod} · {backtest.evaluatedMatches} match(s) évalué(s) sur {backtest.totalUniqueFinished} unique(s) (échecs inclus, zéro doublon).
+                  </p>
+                </div>
+                <span className="text-[10px] font-mono text-gray-300">
+                  {backtest.dateRange.fromUtc ? backtest.dateRange.fromUtc.slice(0, 10) : '—'} → {backtest.dateRange.toUtc ? backtest.dateRange.toUtc.slice(0, 10) : '—'}
+                </span>
               </div>
-            ) : (
-              <div className="space-y-2 max-h-[460px] overflow-y-auto">
-                {historyResults.map((m) => (
-                  <div key={m.id} className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3 space-y-1">
-                    <div className="flex items-center justify-between text-[10px] text-gray-400">
-                      <span className="text-[#f5d77f] font-bold truncate">{m.leagueName}</span>
-                      <span>{formatOuagaDateTime(m.beginAt)}</span>
-                    </div>
-                    <div className="flex items-center justify-between text-xs font-bold text-white">
-                      <span className="truncate">{m.homeTeam.name}</span>
-                      <span className="font-mono text-[#f5d77f] px-2">{m.homeScore} - {m.awayScore}</span>
-                      <span className="truncate text-right">{m.awayTeam.name}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-            {available && (historyPage > 1 || hasMoreHistory) && (
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#262115] text-[11px]">
-                <button
-                  type="button"
-                  disabled={loading || historyPage <= 1}
-                  onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
-                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
-                >
-                  ← Précédent
-                </button>
-                <span className="text-gray-400 font-mono">Page {historyPage}</span>
-                <button
-                  type="button"
-                  disabled={loading || !hasMoreHistory}
-                  onClick={() => setHistoryPage((p) => p + 1)}
-                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
-                >
-                  Suivant →
-                </button>
-              </div>
-            )}
-          </div>
 
-          <div className="bg-[#101015] border border-[#2d2719] rounded-2xl p-4 space-y-3">
-            <h3 className="text-sm font-black text-[#f5d77f] flex items-center gap-2">
-              <BarChart3 className="w-4 h-4" /> Historique des performances ({performances.length})
-            </h3>
-            {loading ? (
-              <div className="text-xs text-gray-400 py-8 text-center">Chargement...</div>
-            ) : performances.length === 0 ? (
-              <div className="text-xs text-gray-400 bg-[#17140d] border border-[#3a2f18] rounded-xl p-4">
-                DONNÉES INDISPONIBLES — Aucun bilan de performance calculable sans scores officiels.
-              </div>
-            ) : (
-              <div className="space-y-2 max-h-[460px] overflow-y-auto">
-                {performances.map((p) => (
-                  <div key={p.entityId} className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="text-xs font-bold text-white truncate">{p.name}</div>
-                      <div className="text-[10px] text-gray-400">
-                        {p.matchesCount} M • V:{p.wins} N:{p.draws} D:{p.losses} • Moy. {p.avgGoalsFor ?? '—'} / {p.avgGoalsAgainst ?? '—'}
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0 space-y-1">
-                      <div className="text-xs font-black text-[#f5d77f]">{p.winRatePct !== null ? `${p.winRatePct}%` : 'N/D'}</div>
-                      <div className="flex items-center gap-1 justify-end">
-                        {p.form.map((f, idx) => (
-                          <span
-                            key={`${p.entityId}-${idx}`}
-                            className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
-                              f === 'V'
-                                ? 'bg-emerald-950 text-emerald-300'
-                                : f === 'N'
-                                  ? 'bg-amber-950 text-amber-300'
-                                  : 'bg-red-950 text-red-300'
-                            }`}
-                          >
-                            {f}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs">
+                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3">
+                  <div className="text-[10px] text-gray-400">Taux de réussite</div>
+                  <div className="text-base font-black text-[#f5d77f] mt-0.5">
+                    {backtest.outcomeMarket.hitRatePct !== null ? `${backtest.outcomeMarket.hitRatePct}%` : 'N/D'}
                   </div>
-                ))}
+                  {backtest.outcomeMarket.hitRateCI95Pct && (
+                    <div className="text-[10px] text-gray-400 font-mono">
+                      IC 95% : {backtest.outcomeMarket.hitRateCI95Pct.low}–{backtest.outcomeMarket.hitRateCI95Pct.high}%
+                    </div>
+                  )}
+                </div>
+                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3">
+                  <div className="text-[10px] text-gray-400">Réussis / Échoués</div>
+                  <div className="text-base font-black text-white mt-0.5 font-mono">
+                    <span className="text-emerald-300">{backtest.outcomeMarket.hits}</span>
+                    {' / '}
+                    <span className="text-red-400">{backtest.outcomeMarket.misses}</span>
+                  </div>
+                </div>
+                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3">
+                  <div className="text-[10px] text-gray-400">Brier Score</div>
+                  <div className="text-base font-black text-white mt-0.5 font-mono">
+                    {backtest.outcomeMarket.brierScore ?? 'N/D'}
+                  </div>
+                </div>
+                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3">
+                  <div className="text-[10px] text-gray-400">LogLoss</div>
+                  <div className="text-base font-black text-white mt-0.5 font-mono">
+                    {backtest.outcomeMarket.logLoss ?? 'N/D'}
+                  </div>
+                </div>
+                <div className="bg-[#16161d] border border-[#2d2719] rounded-xl p-3">
+                  <div className="text-[10px] text-gray-400">Réf. (50% / biais J1)</div>
+                  <div className="text-base font-black text-gray-200 mt-0.5 font-mono">
+                    50% / {backtest.outcomeMarket.baselineHomeBiasPct ?? '—'}%
+                  </div>
+                </div>
               </div>
-            )}
+
+              {backtest.byCompetition.length > 0 && (
+                <div className="overflow-x-auto border border-[#2d2719] rounded-xl">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#18150d] text-[#f5d77f]">
+                      <tr>
+                        <th className="py-2 px-3 text-left">Compétition</th>
+                        <th className="py-2 px-3 text-right">Évalués</th>
+                        <th className="py-2 px-3 text-right">V / D</th>
+                        <th className="py-2 px-3 text-right">Réussite</th>
+                        <th className="py-2 px-3 text-right">Brier</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#232018]">
+                      {backtest.byCompetition.map((c) => (
+                        <tr key={c.leagueName} className="bg-[#121218]">
+                          <td className="py-1.5 px-3 font-bold text-white">{c.leagueName}</td>
+                          <td className="py-1.5 px-3 text-right text-gray-300">{c.count}</td>
+                          <td className="py-1.5 px-3 text-right font-mono">
+                            <span className="text-emerald-300">{c.hits}</span> / <span className="text-red-400">{c.misses}</span>
+                          </td>
+                          <td className="py-1.5 px-3 text-right font-bold text-[#f5d77f]">{c.hitRatePct !== null ? `${c.hitRatePct}%` : 'N/D'}</td>
+                          <td className="py-1.5 px-3 text-right text-gray-300 font-mono">{c.avgBrier ?? 'N/D'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="bg-[#101015] border border-[#2d2719] rounded-2xl p-4 space-y-3">
+              <h3 className="text-sm font-black text-[#f5d77f] flex items-center gap-2">
+                <History className="w-4 h-4" /> Résultats officiels ({historyResults.length})
+              </h3>
+              {loading ? (
+                <div className="text-xs text-gray-400 py-8 text-center">Chargement...</div>
+              ) : historyResults.length === 0 ? (
+                <div className="text-xs text-gray-400 bg-[#17140d] border border-[#3a2f18] rounded-xl p-4">
+                  DONNÉES INDISPONIBLES — {statusMessage || 'Aucun résultat officiel terminé récupéré.'}
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[460px] overflow-y-auto">
+                  {historyResults.map((m) => (
+                    <div key={m.id} className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3 space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-gray-400">
+                        <span className="text-[#f5d77f] font-bold truncate">{m.leagueName}</span>
+                        <span>{formatOuagaDateTime(m.beginAt)}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-xs font-bold text-white">
+                        <span className="truncate">{m.homeTeam.name}</span>
+                        <span className="font-mono text-[#f5d77f] px-2">{m.homeScore} - {m.awayScore}</span>
+                        <span className="truncate text-right">{m.awayTeam.name}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {available && (historyPage > 1 || hasMoreHistory) && (
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#262115] text-[11px]">
+                  <button
+                    type="button"
+                    disabled={loading || historyPage <= 1}
+                    onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                  >
+                    ← Précédent
+                  </button>
+                  <span className="text-gray-400 font-mono">Page {historyPage}</span>
+                  <button
+                    type="button"
+                    disabled={loading || !hasMoreHistory}
+                    onClick={() => setHistoryPage((p) => p + 1)}
+                    className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                  >
+                    Suivant →
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="bg-[#101015] border border-[#2d2719] rounded-2xl p-4 space-y-3">
+              <h3 className="text-sm font-black text-[#f5d77f] flex items-center gap-2">
+                <BarChart3 className="w-4 h-4" /> Classement Elo & Forme ({performances.length})
+              </h3>
+              {loading ? (
+                <div className="text-xs text-gray-400 py-8 text-center">Chargement...</div>
+              ) : performances.length === 0 ? (
+                <div className="text-xs text-gray-400 bg-[#17140d] border border-[#3a2f18] rounded-xl p-4">
+                  DONNÉES INDISPONIBLES — Aucun bilan de performance calculable sans scores officiels.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[460px] overflow-y-auto">
+                  {performances.map((p) => (
+                    <div key={p.entityId} className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3 flex items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-xs font-bold text-white truncate">{p.name}</div>
+                        <div className="text-[10px] text-gray-400">
+                          {p.matchesCount} M · V:{p.wins} N:{p.draws} D:{p.losses}
+                          {p.eloRating !== null && p.eloRating !== undefined ? ` · Elo ${p.eloRating}` : ''}
+                          {p.scoreUnit === 'goals' && p.avgGoalsFor !== null ? ` · Moy. ${p.avgGoalsFor}/${p.avgGoalsAgainst}` : ''}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0 space-y-1">
+                        <div className="text-xs font-black text-[#f5d77f]">{p.winRatePct !== null ? `${p.winRatePct}%` : 'N/D'}</div>
+                        <div className="flex items-center gap-1 justify-end">
+                          {p.form.map((f, idx) => (
+                            <span
+                              key={`${p.entityId}-${idx}`}
+                              className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
+                                f === 'V'
+                                  ? 'bg-emerald-950 text-emerald-300'
+                                  : f === 'N'
+                                    ? 'bg-amber-950 text-amber-300'
+                                    : 'bg-red-950 text-red-300'
+                              }`}
+                            >
+                              {f}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1503,6 +1837,23 @@ export function FifaEsportsPanel({
             <code className="text-white">/api/fifa/matches/running</code>
             <code className="text-white">/api/fifa/matches/past</code>
           </div>
+
+          {(diagnostic?.upcomingDiagnostics?.explanation || diagnostic?.goalsNote) && (
+            <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3.5 text-[11px] text-gray-300 space-y-1.5">
+              {diagnostic.upcomingDiagnostics?.explanation && (
+                <div>
+                  <strong className="text-[#f5d77f]">Diagnostic « À venir » :</strong>{' '}
+                  {diagnostic.upcomingDiagnostics.explanation}
+                </div>
+              )}
+              {diagnostic.goalsNote && (
+                <div>
+                  <strong className="text-[#f5d77f]">Type de score ({diagnostic.scoreUnit || 'series_wins'}) :</strong>{' '}
+                  {diagnostic.goalsNote}
+                </div>
+              )}
+            </div>
+          )}
 
           {(diagnostic?.message || diagnostic?.error) && (
             <div className="bg-[#16140e] border border-[#3a2f18] rounded-xl p-3 text-xs text-gray-200">

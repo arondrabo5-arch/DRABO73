@@ -2053,9 +2053,14 @@ function gateFifaAnalysisForAccess(
   return {
     ...analysis,
     locked: true,
-    lockReason: 'VIP REQUIS — Activez un pass VIP ou connectez-vous en ADMIN ARON73 pour débloquer 1/N/2, Plus/Moins complet, BTTS et scores exacts FIFA ESPORTS.',
+    lockReason: analysis.goalsStatsAvailable
+      ? 'VIP REQUIS — Activez un pass VIP ou connectez-vous en ADMIN ARON73 pour débloquer 1/N/2, Double Chance, Plus/Moins complet, BTTS, scores exacts et recommandations FIFA ESPORTS.'
+      : 'VIP REQUIS — Activez un pass VIP ou connectez-vous en ADMIN ARON73 pour débloquer les probabilités 1/N/2, Double Chance (si nul autorisé), Elo et recommandations FIFA ESPORTS.',
     probabilities1N2: null,
-    overUnderLines: analysis.overUnderLines.slice(0, 1),
+    doubleChance: null,
+    recommendedPick: null,
+    recommendedPickPct: null,
+    overUnderLines: analysis.goalsStatsAvailable ? analysis.overUnderLines.slice(0, 1) : [],
     btts: null,
     exactScoresEstimated: [],
   };
@@ -2139,10 +2144,13 @@ async function handleFifaMatchesRequest(
       });
     }
 
-    const historyRes = mode === 'past'
+    const historyRes = mode === 'past' && limit >= 60
       ? matchesRes
-      : await fifaEsportsService.getFifaMatches({ type: 'past', limit: 80, page: 1, bypassCache: false });
-    const historyPool = historyRes.available ? historyRes.data : [];
+      : await fifaEsportsService.getFifaHistoryPool({ perPage: 100, maxPages: 2, bypassCache: false });
+    const historyPool = fifaEsportsService.deduplicateFifaMatches(
+      historyRes.available ? [...historyRes.data, ...matchesRes.data] : matchesRes.data,
+    );
+    const scoreUnit = fifaEsportsService.detectFifaScoreUnit(historyPool);
 
     const enriched = matchesRes.data.map((m) => ({
       ...m,
@@ -2154,7 +2162,7 @@ async function handleFifaMatchesRequest(
 
     const emptyMessage = enriched.length === 0
       ? (mode === 'upcoming'
-          ? 'Aucun match EA SPORTS FC / FIFA programmé actuellement sur PandaScore. Consultez l’historique officiel (Terminés).'
+          ? (matchesRes.upcomingDiagnostics?.explanation || 'Aucun match EA SPORTS FC / FIFA programmé actuellement sur PandaScore. Consultez l’historique officiel (Terminés).')
           : mode === 'running'
             ? 'Aucun match EA SPORTS FC / FIFA en cours actuellement sur PandaScore. Consultez l’historique officiel (Terminés).'
             : 'Aucun match EA SPORTS FC / FIFA retourné par PandaScore pour ce filtre.')
@@ -2167,6 +2175,8 @@ async function handleFifaMatchesRequest(
       independentFromRealFootball: true,
       provider: 'PandaScore',
       game: 'EA SPORTS FC / FIFA',
+      scoreUnit,
+      goalsStatsAvailable: scoreUnit === 'goals',
       access,
       type: mode,
       mode,
@@ -2214,7 +2224,7 @@ app.get('/api/fifa/matches/:matchId', async (req, res) => {
   try {
     const [allRes, pastRes] = await Promise.all([
       fifaEsportsService.getFifaMatches({ type: 'all', limit: 80 }),
-      fifaEsportsService.getFifaMatches({ type: 'past', limit: 100 }),
+      fifaEsportsService.getFifaHistoryPool({ perPage: 100, maxPages: 2 }),
     ]);
     if (!allRes.available) {
       return res.json({
@@ -2309,31 +2319,40 @@ app.get('/api/fifa/competitions', async (req, res) => {
     const [upcomingRes, runningRes, pastRes] = await Promise.all([
       fifaEsportsService.getFifaMatches({ type: 'upcoming', limit: 50, page: 1, bypassCache }),
       fifaEsportsService.getFifaMatches({ type: 'running', limit: 50, page: 1, bypassCache }),
-      fifaEsportsService.getFifaMatches({ type: 'past', limit: 100, page: 1, bypassCache }),
+      fifaEsportsService.getFifaHistoryPool({ perPage: 100, maxPages: 2, bypassCache }),
     ]);
     const anyAvailable = upcomingRes.available || runningRes.available || pastRes.available;
-    const seen = new Set<number>();
-    const combined: fifaEsportsService.FifaMatchRecord[] = [];
-    for (const pool of [runningRes.data, upcomingRes.data, pastRes.data]) {
-      for (const m of pool) {
-        if (!seen.has(m.id)) {
-          seen.add(m.id);
-          combined.push(m);
-        }
-      }
-    }
+    const combined = fifaEsportsService.deduplicateFifaMatches([
+      ...runningRes.data,
+      ...upcomingRes.data,
+      ...pastRes.data,
+    ]);
+    const scoreUnit = fifaEsportsService.detectFifaScoreUnit(combined);
     const competitions = anyAvailable
       ? fifaEsportsService.summarizeFifaCompetitions(combined)
       : [];
     const baseRes = pastRes.available ? pastRes : (upcomingRes.available ? upcomingRes : runningRes);
     return res.json({
-      ...baseRes,
+      status: anyAvailable ? 'OK' : 'UNAVAILABLE',
+      success: anyAvailable,
       available: anyAvailable,
+      statusLabel: baseRes.statusLabel,
+      reasonCode: anyAvailable ? null : baseRes.reasonCode,
+      message: anyAvailable
+        ? `${competitions.length} compétition(s) officielle(s) analysée(s) sur ${combined.length} match(s) unique(s) PandaScore.`
+        : baseRes.message,
+      gameSlugUsed: baseRes.gameSlugUsed,
+      source: 'PandaScore REST API',
+      cached: baseRes.cached,
+      updatedAtUtc: baseRes.updatedAtUtc,
       section: 'FIFA_ESPORTS',
       independentFromRealFootball: true,
+      scoreUnit,
+      goalsStatsAvailable: scoreUnit === 'goals',
       access,
       count: competitions.length,
       competitions,
+      disclaimer: baseRes.disclaimer,
     });
   } catch (err: any) {
     return res.status(500).json({
@@ -2352,22 +2371,49 @@ app.get('/api/fifa/history', async (req, res) => {
     const limit = Math.min(100, Math.max(1, Number(req.query.per_page || req.query.limit) || 60));
     const page = Math.min(100, Math.max(1, Math.floor(Number(req.query.page) || 1)));
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
-    const pastRes = await fifaEsportsService.getFifaMatches({ type: 'past', limit, page, bypassCache });
-    const scored = pastRes.data.filter((m) => m.isOfficialScore);
+    const [pastRes, backtestPoolRes] = await Promise.all([
+      fifaEsportsService.getFifaMatches({ type: 'past', limit, page, bypassCache }),
+      page === 1 && limit >= 60
+        ? Promise.resolve(null)
+        : fifaEsportsService.getFifaHistoryPool({ perPage: 100, maxPages: 2, bypassCache: false }),
+    ]);
+    const scored = fifaEsportsService.deduplicateFifaMatches(
+      pastRes.data.filter((m) => m.isOfficialScore),
+    );
+    const backtestSource = backtestPoolRes && backtestPoolRes.available
+      ? fifaEsportsService.deduplicateFifaMatches([...backtestPoolRes.data, ...scored])
+      : scored;
+    const scoreUnit = fifaEsportsService.detectFifaScoreUnit(backtestSource);
+    const eloMap = fifaEsportsService.computeFifaEloRatings(backtestSource);
     const perfMap = new Map<number, { id: number; name: string }>();
-    for (const m of scored) {
+    for (const m of backtestSource) {
+      if (!m.isOfficialScore) continue;
       if (m.homeTeam.id > 0) perfMap.set(m.homeTeam.id, { id: m.homeTeam.id, name: m.homeTeam.name });
       if (m.awayTeam.id > 0) perfMap.set(m.awayTeam.id, { id: m.awayTeam.id, name: m.awayTeam.name });
     }
     const performances = Array.from(perfMap.values())
-      .map((e) => fifaEsportsService.computeTeamPerformance(e.id, e.name, scored))
-      .sort((a, b) => (b.winRatePct ?? -1) - (a.winRatePct ?? -1))
-      .slice(0, 30);
+      .map((e) => fifaEsportsService.computeTeamPerformance(e.id, e.name, backtestSource, eloMap))
+      .sort((a, b) => (b.eloRating ?? 1500) - (a.eloRating ?? 1500) || (b.winRatePct ?? -1) - (a.winRatePct ?? -1))
+      .slice(0, 40);
+    const backtest = fifaEsportsService.runFifaBacktest(backtestSource);
 
     return res.json({
-      ...pastRes,
+      status: pastRes.status,
+      success: pastRes.success,
+      available: pastRes.available,
+      statusLabel: pastRes.statusLabel,
+      reasonCode: pastRes.reasonCode,
+      message: pastRes.available
+        ? `${scored.length} résultat(s) officiel(s) (page ${page}) · Backtest sans fuite sur ${backtest.evaluatedMatches} match(s) unique(s).`
+        : pastRes.message,
+      gameSlugUsed: pastRes.gameSlugUsed,
+      source: 'PandaScore REST API',
+      cached: pastRes.cached,
+      updatedAtUtc: pastRes.updatedAtUtc,
       section: 'FIFA_ESPORTS',
       independentFromRealFootball: true,
+      scoreUnit,
+      goalsStatsAvailable: scoreUnit === 'goals',
       access,
       page,
       perPage: limit,
@@ -2375,6 +2421,8 @@ app.get('/api/fifa/history', async (req, res) => {
       resultsCount: scored.length,
       results: scored,
       performances,
+      backtest,
+      disclaimer: pastRes.disclaimer,
     });
   } catch (err: any) {
     return res.status(500).json({
@@ -2410,41 +2458,62 @@ app.get('/api/fifa/overview', async (req, res) => {
         disclaimer: 'Rubrique FIFA ESPORTS indépendante du football réel. Aucune donnée ni statistique inventée.',
       });
     }
-    const [allRes, pastRes] = await Promise.all([
-      fifaEsportsService.getFifaMatches({ type: 'all', limit: 60, bypassCache }),
-      fifaEsportsService.getFifaMatches({ type: 'past', limit: 80, bypassCache }),
+    const [runningRes, upcomingRes, pastPoolRes] = await Promise.all([
+      fifaEsportsService.getFifaMatches({ type: 'running', limit: 50, bypassCache }),
+      fifaEsportsService.getFifaMatches({ type: 'upcoming', limit: 50, bypassCache }),
+      fifaEsportsService.getFifaHistoryPool({ perPage: 100, maxPages: 2, bypassCache }),
     ]);
-    const allMatches = allRes.available ? allRes.data : [];
-    const pastMatches = pastRes.available ? pastRes.data : [];
+    const anyAvailable = runningRes.available || upcomingRes.available || pastPoolRes.available;
+    const allMatches = fifaEsportsService.deduplicateFifaMatches([
+      ...(runningRes.available ? runningRes.data : []),
+      ...(upcomingRes.available ? upcomingRes.data : []),
+      ...(pastPoolRes.available ? pastPoolRes.data : []),
+    ]);
+    const pastMatches = pastPoolRes.available ? pastPoolRes.data : [];
+    const scoreUnit = fifaEsportsService.detectFifaScoreUnit(allMatches);
     const competitions = fifaEsportsService.summarizeFifaCompetitions(allMatches);
-    const matches = allMatches.slice(0, 20).map((m) => ({
+    const matches = allMatches.slice(0, 25).map((m) => ({
       ...m,
       analysis: gateFifaAnalysisForAccess(
         fifaEsportsService.buildFifaMatchAnalysis(m, pastMatches),
         access.isVipUnlocked,
       ),
     }));
+    const backtest = fifaEsportsService.runFifaBacktest(pastMatches);
+    const baseRes = pastPoolRes.available ? pastPoolRes : (upcomingRes.available ? upcomingRes : runningRes);
     return res.json({
-      status: allRes.available ? 'OK' : 'UNAVAILABLE',
-      success: allRes.available,
-      available: allRes.available,
-      statusLabel: allRes.statusLabel,
-      reasonCode: allRes.reasonCode,
-      message: allRes.message,
+      status: anyAvailable ? 'OK' : 'UNAVAILABLE',
+      success: anyAvailable,
+      available: anyAvailable,
+      statusLabel: baseRes.statusLabel,
+      reasonCode: anyAvailable ? null : baseRes.reasonCode,
+      message: anyAvailable
+        ? `Données réelles PandaScore (/${baseRes.gameSlugUsed || fifaEsportsService.FIFA_FALLBACK_GAME_SLUG}) : ${runningRes.data.length} en cours, ${upcomingRes.data.length} à venir, ${pastMatches.filter((m) => m.isOfficialScore).length} terminé(s) dédupliqué(s).`
+        : baseRes.message,
       section: 'FIFA_ESPORTS',
       independentFromRealFootball: true,
+      scoreUnit,
+      goalsStatsAvailable: scoreUnit === 'goals',
       access,
       provider: status,
+      upcomingDiagnostics: upcomingRes.upcomingDiagnostics || null,
       counts: {
         upcoming: allMatches.filter((m) => m.status === 'not_started').length,
         running: allMatches.filter((m) => m.status === 'running').length,
-        finished: pastMatches.filter((m) => m.isOfficialScore).length,
+        finished: allMatches.filter((m) => m.status === 'finished' && m.isOfficialScore).length,
         competitions: competitions.length,
       },
       competitions,
       matches,
+      backtestSummary: {
+        evaluatedMatches: backtest.evaluatedMatches,
+        hits: backtest.outcomeMarket.hits,
+        misses: backtest.outcomeMarket.misses,
+        hitRatePct: backtest.outcomeMarket.hitRatePct,
+        brierScore: backtest.outcomeMarket.brierScore,
+      },
       source: 'PandaScore REST API',
-      updatedAtUtc: allRes.updatedAtUtc,
+      updatedAtUtc: baseRes.updatedAtUtc,
     });
   } catch (err: any) {
     return res.status(500).json({

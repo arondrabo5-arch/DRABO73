@@ -1,11 +1,17 @@
 /**
- * Service indépendant FIFA / EA SPORTS FC ESPORTS — DRABO73 VIP PRONOS
+ * Service indépendant FIFA / EA SPORTS FC ESPORTS — DRABO73 VIP PRONOS V4.0.4
  *
  * Règles strictes :
  * - Totalement séparé du moteur de football réel (football-data.org v4 / API-Football v3).
- * - Source réelle unique : PandaScore REST API (https://api.pandascore.co) — slugs `ea-sports-fc` / `fifa`.
- * - La clé serveur `PANDASCORE_TOKEN` (ou `PANDASCORE_API_KEY` / `FIFA_ESPORTS_API_KEY`) reste EXCLUSIVEMENT côté serveur.
+ * - Source réelle unique : PandaScore REST API (https://api.pandascore.co) — slugs `fifa` / `ea-sports-fc`.
+ * - La clé serveur `PANDASCORE_TOKEN` / `PANDASCORE_API_KEY` reste EXCLUSIVEMENT côté serveur.
  * - Zéro match fictif, zéro résultat inventé, zéro statistique simulée.
+ * - Détection honnête du type de score (`series_wins` vs `goals`) :
+ *   sur PandaScore `/fifa`, les scores officiels sont des résultats de série/rencontre
+ *   (ex. 1-0 = victoire, 0-0 = nul), PAS les buts inscrits dans le match.
+ *   Aucun marché Over/Under buts ni BTTS n'est donc fabriqué en mode `series_wins`.
+ * - Zéro fuite future / auto-fuite : toute analyse d'un match utilise uniquement
+ *   les rencontres officielles terminées STRICTEMENT antérieures au coup d'envoi.
  */
 
 export const PANDASCORE_BASE_URL = 'https://api.pandascore.co';
@@ -15,6 +21,9 @@ export const FIFA_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const FIFA_SUPPORTED_OVER_UNDER_LINES = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5] as const;
 
 export type FifaReliabilityTier = 'HAUTE' | 'MODÉRÉE' | 'LIMITÉE' | 'INSUFFISANTE';
+export type FifaScoreUnit = 'series_wins' | 'goals';
+export type FifaRiskLevel = 'FAIBLE' | 'MODÉRÉ' | 'ÉLEVÉ' | 'TRÈS ÉLEVÉ';
+export type FifaRecommendationTier = 'JOUABLE' | 'PRUDENT' | 'TRÈS PRUDENT' | 'PASSER';
 
 export interface FifaKeyInfo {
   key: string | null;
@@ -75,6 +84,16 @@ export interface FifaExactScore {
   probabilityPct: number;
 }
 
+export interface FifaDoubleChance {
+  available: boolean;
+  dc1XPct: number | null;
+  dcX2Pct: number | null;
+  dc12Pct: number | null;
+  bestChoice: '1X' | 'X2' | '12' | null;
+  bestPct: number | null;
+  note: string;
+}
+
 export interface FifaH2HSummary {
   totalMatches: number;
   homeWins: number;
@@ -103,8 +122,12 @@ export interface FifaTeamPerformance {
   avgGoalsFor: number | null;
   avgGoalsAgainst: number | null;
   winRatePct: number | null;
+  drawRatePct: number | null;
   bttsRatePct: number | null;
   form: string[];
+  formScorePct: number | null;
+  eloRating: number | null;
+  scoreUnit: FifaScoreUnit;
 }
 
 export interface FifaMatchAnalysis {
@@ -112,9 +135,25 @@ export interface FifaMatchAnalysis {
   insufficientData: boolean;
   reasonCode: string | null;
   reason: string | null;
+  scoreUnit: FifaScoreUnit;
+  goalsStatsAvailable: boolean;
+  goalsUnavailableReason: string | null;
+  modelMethod: string;
+  zeroFutureLeakage: boolean;
   reliabilityTier: FifaReliabilityTier;
   reliabilityScore: number | null;
   reliabilityLabel: string;
+  riskLevel: FifaRiskLevel;
+  riskFlags: string[];
+  recommendation: FifaRecommendationTier;
+  recommendedPick: string | null;
+  recommendedPickPct: number | null;
+  justifications: string[];
+  eloRatings: {
+    home: number;
+    away: number;
+    diff: number;
+  } | null;
   sampleSizes: {
     homeMatches: number;
     awayMatches: number;
@@ -133,6 +172,7 @@ export interface FifaMatchAnalysis {
     awayWinPct: number;
     checkSumPct: number;
   } | null;
+  doubleChance: FifaDoubleChance | null;
   overUnderLines: FifaOverUnderLine[];
   btts: {
     yesPct: number;
@@ -151,15 +191,90 @@ export interface FifaCompetitionSummary {
   leagueName: string;
   serieName: string;
   game: string;
+  scoreUnit: FifaScoreUnit;
   totalMatches: number;
   upcomingCount: number;
   runningCount: number;
   finishedCount: number;
   matchesWithScores: number;
+  homeWins: number;
+  draws: number;
+  awayWins: number;
+  homeWinRatePct: number | null;
+  awayWinRatePct: number | null;
   avgGoalsPerMatch: number | null;
   bttsRatePct: number | null;
   drawRatePct: number | null;
   latestMatchAt: string | null;
+}
+
+export interface FifaBacktestReport {
+  available: boolean;
+  engineMethod: string;
+  scoreUnit: FifaScoreUnit;
+  zeroFutureLeakage: true;
+  totalUniqueFinished: number;
+  evaluatedMatches: number;
+  skippedInsufficientHistory: number;
+  dateRange: {
+    fromUtc: string | null;
+    toUtc: string | null;
+  };
+  outcomeMarket: {
+    hits: number;
+    misses: number;
+    evaluated: number;
+    hitRatePct: number | null;
+    hitRateCI95Pct: { low: number; high: number } | null;
+    brierScore: number | null;
+    logLoss: number | null;
+    baselineCoinFlipPct: number;
+    baselineHomeBiasPct: number | null;
+    calibrationGapPct: number | null;
+  };
+  goalsMarkets: {
+    available: boolean;
+    note: string;
+    over25HitRatePct: number | null;
+    bttsHitRatePct: number | null;
+  };
+  byRecommendation: Array<{
+    tier: FifaRecommendationTier;
+    count: number;
+    hits: number;
+    misses: number;
+    hitRatePct: number | null;
+    avgBrier: number | null;
+  }>;
+  byCompetition: Array<{
+    leagueName: string;
+    count: number;
+    hits: number;
+    misses: number;
+    hitRatePct: number | null;
+    avgBrier: number | null;
+  }>;
+  byVideogameTitle: Array<{
+    title: string;
+    count: number;
+    hits: number;
+    misses: number;
+    hitRatePct: number | null;
+  }>;
+  recentEvaluated: Array<{
+    id: number;
+    date: string | null;
+    competition: string;
+    matchName: string;
+    officialScore: string;
+    predictedPick: string;
+    predictedPct: number;
+    actualOutcome: string;
+    correct: boolean;
+    recommendation: FifaRecommendationTier;
+    riskLevel: FifaRiskLevel;
+  }>;
+  note: string;
 }
 
 export interface FifaProviderStatus {
@@ -186,11 +301,23 @@ export interface FifaFetchResult<T> {
   cached: boolean;
   updatedAtUtc: string;
   data: T;
+  upcomingDiagnostics?: {
+    primaryEndpointChecked: boolean;
+    secondaryFilterChecked: boolean;
+    slugsChecked: string[];
+    primaryCount: number;
+    secondaryCount: number;
+    lastOfficialFinishedAt: string | null;
+    explanation: string;
+  };
   disclaimer: string;
 }
 
 const DEFAULT_DISCLAIMER =
-  'Rubrique FIFA ESPORTS indépendante du football réel. Estimations statistiques (loi de Poisson) uniquement sur données réelles PandaScore ; jamais de résultats ni statistiques inventés.';
+  'Rubrique FIFA ESPORTS indépendante du football réel. Estimations statistiques calculées uniquement sur données officielles PandaScore ; aucune probabilité ne garantit un résultat.';
+
+const GOALS_UNAVAILABLE_MSG =
+  'PandaScore fournit uniquement le résultat officiel de série/rencontre (ex. 1-0 = victoire, 0-0 = nul), sans le nombre de buts inscrits dans le match. Aucun marché Plus/Moins buts, BTTS ni score exact de buts n’est fabriqué.';
 
 const INVALID_PLACEHOLDERS = new Set([
   'my_api_key',
@@ -224,6 +351,7 @@ const fifaRuntimeStats = {
   lastPageHeader: null as number | null,
   lastPerPageHeader: null as number | null,
   requestsCount: 0,
+  lastOfficialFinishedAt: null as string | null,
 };
 
 function round1(val: number): number {
@@ -234,8 +362,31 @@ function round2(val: number): number {
   return Math.round(val * 100) / 100;
 }
 
+function round4(val: number): number {
+  return Math.round(val * 10000) / 10000;
+}
+
 function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
+}
+
+function parseTs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+function wilsonCI95Pct(hits: number, n: number): { low: number; high: number } | null {
+  if (n <= 0) return null;
+  const z = 1.96;
+  const phat = hits / n;
+  const denom = 1 + (z * z) / n;
+  const center = (phat + (z * z) / (2 * n)) / denom;
+  const half = (z * Math.sqrt((phat * (1 - phat) + (z * z) / (4 * n)) / n)) / denom;
+  return {
+    low: round1(clamp((center - half) * 100, 0, 100)),
+    high: round1(clamp((center + half) * 100, 0, 100)),
+  };
 }
 
 function sanitizeImageOrExternalUrl(raw: unknown): string | null {
@@ -264,7 +415,7 @@ export function sanitizePandaScoreKey(rawInput?: string | null): FifaKeyInfo {
   for (const [envName, raw] of candidates) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
     const original = raw;
-    let cleaned = raw
+    const cleaned = raw
       .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
       .trim()
       .replace(/^["'`]+|["'`]+$/g, '')
@@ -314,6 +465,38 @@ export function getFifaProviderStatus(): FifaProviderStatus {
 export function clearFifaCache(): void {
   apiCache.clear();
   rateLimitCooldownUntil = 0;
+}
+
+export function deduplicateFifaMatches(matches: FifaMatchRecord[]): FifaMatchRecord[] {
+  const seen = new Set<number>();
+  const out: FifaMatchRecord[] = [];
+  for (const m of matches || []) {
+    if (!m || !Number.isFinite(m.id) || m.id <= 0) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    out.push(m);
+  }
+  return out;
+}
+
+/**
+ * Détecte honnêtement si les scores officiels représentent des résultats de série/rencontre
+ * (ex: BO1 1-0 / 0-1 / 0-0, BO3 2-1 / 2-0) ou de véritables scores de buts (ex: 3-2, 4-1).
+ */
+export function detectFifaScoreUnit(matches: FifaMatchRecord[]): FifaScoreUnit {
+  const scored = matches.filter(
+    (m) => m.isOfficialScore && m.homeScore !== null && m.awayScore !== null,
+  );
+  if (scored.length === 0) return 'series_wins';
+  for (const m of scored) {
+    const hs = m.homeScore as number;
+    const as = m.awayScore as number;
+    const games = Math.max(1, m.numberOfGames || 1);
+    if (hs > games || as > games || hs + as > games) {
+      return 'goals';
+    }
+  }
+  return 'series_wins';
 }
 
 function mapStatusLabel(status: FifaMatchRecord['status']): string {
@@ -438,12 +621,42 @@ function poissonPmf(lambda: number, k: number): number {
   return (Math.exp(-lambda) * Math.pow(lambda, k)) / fact;
 }
 
+/**
+ * Calcule les cotes Elo chronologiques (base 1500, K=28) exclusivement sur les matchs
+ * officiels terminés antérieurs (zéro fuite future).
+ */
+export function computeFifaEloRatings(history: FifaMatchRecord[]): Map<number, number> {
+  const ratings = new Map<number, number>();
+  const sorted = deduplicateFifaMatches(history)
+    .filter((m) => m.isOfficialScore && m.homeScore !== null && m.awayScore !== null)
+    .sort((a, b) => parseTs(a.beginAt) - parseTs(b.beginAt) || a.id - b.id);
+
+  for (const m of sorted) {
+    const hId = m.homeTeam.id;
+    const aId = m.awayTeam.id;
+    if (hId <= 0 || aId <= 0) continue;
+    const rH = ratings.get(hId) ?? 1500;
+    const rA = ratings.get(aId) ?? 1500;
+    const expH = 1 / (1 + Math.pow(10, (rA - rH) / 400));
+    const hs = m.homeScore as number;
+    const as = m.awayScore as number;
+    const actH = hs > as ? 1 : hs === as ? 0.5 : 0;
+    const k = m.leagueName.toLowerCase().includes('world') ? 32 : 24;
+    ratings.set(hId, rH + k * (actH - expH));
+    ratings.set(aId, rA + k * ((1 - actH) - (1 - expH)));
+  }
+  return ratings;
+}
+
 export function computeTeamPerformance(
   entityId: number,
   name: string,
   history: FifaMatchRecord[],
+  eloMap?: Map<number, number>,
 ): FifaTeamPerformance {
-  const played = history
+  const cleanPool = deduplicateFifaMatches(history);
+  const unit = detectFifaScoreUnit(cleanPool);
+  const played = cleanPool
     .filter(
       (m) =>
         m.isOfficialScore &&
@@ -451,11 +664,9 @@ export function computeTeamPerformance(
         m.awayScore !== null &&
         (m.homeTeam.id === entityId || m.awayTeam.id === entityId),
     )
-    .sort((a, b) => {
-      const ta = a.beginAt ? Date.parse(a.beginAt) : 0;
-      const tb = b.beginAt ? Date.parse(b.beginAt) : 0;
-      return tb - ta;
-    });
+    .sort((a, b) => parseTs(b.beginAt) - parseTs(a.beginAt) || b.id - a.id);
+
+  const elo = eloMap ? round1(eloMap.get(entityId) ?? 1500) : null;
 
   if (played.length === 0) {
     return {
@@ -470,8 +681,12 @@ export function computeTeamPerformance(
       avgGoalsFor: null,
       avgGoalsAgainst: null,
       winRatePct: null,
+      drawRatePct: null,
       bttsRatePct: null,
       form: [],
+      formScorePct: null,
+      eloRating: elo,
+      scoreUnit: unit,
     };
   }
 
@@ -481,25 +696,36 @@ export function computeTeamPerformance(
   let goalsFor = 0;
   let goalsAgainst = 0;
   let bttsHits = 0;
+  let weightedPoints = 0;
+  let weightSum = 0;
   const form: string[] = [];
 
-  for (const m of played) {
+  for (let idx = 0; idx < played.length; idx += 1) {
+    const m = played[idx];
     const isHome = m.homeTeam.id === entityId;
     const gf = isHome ? (m.homeScore as number) : (m.awayScore as number);
     const ga = isHome ? (m.awayScore as number) : (m.homeScore as number);
     goalsFor += gf;
     goalsAgainst += ga;
     if (gf > 0 && ga > 0) bttsHits += 1;
+
+    const w = Math.exp(-0.22 * idx);
+    let pts = 0;
     if (gf > ga) {
       wins += 1;
+      pts = 1;
       if (form.length < 5) form.push('V');
     } else if (gf === ga) {
       draws += 1;
+      pts = 0.5;
       if (form.length < 5) form.push('N');
     } else {
       losses += 1;
+      pts = 0;
       if (form.length < 5) form.push('D');
     }
+    weightedPoints += w * pts;
+    weightSum += w;
   }
 
   const n = played.length;
@@ -510,37 +736,101 @@ export function computeTeamPerformance(
     wins,
     draws,
     losses,
-    goalsFor,
-    goalsAgainst,
-    avgGoalsFor: round2(goalsFor / n),
-    avgGoalsAgainst: round2(goalsAgainst / n),
+    goalsFor: unit === 'goals' ? goalsFor : 0,
+    goalsAgainst: unit === 'goals' ? goalsAgainst : 0,
+    avgGoalsFor: unit === 'goals' ? round2(goalsFor / n) : null,
+    avgGoalsAgainst: unit === 'goals' ? round2(goalsAgainst / n) : null,
     winRatePct: round1((wins / n) * 100),
-    bttsRatePct: round1((bttsHits / n) * 100),
+    drawRatePct: round1((draws / n) * 100),
+    bttsRatePct: unit === 'goals' ? round1((bttsHits / n) * 100) : null,
     form,
+    formScorePct: weightSum > 0 ? round1((weightedPoints / weightSum) * 100) : null,
+    eloRating: elo,
+    scoreUnit: unit,
+  };
+}
+
+function buildDoubleChance(
+  drawApplicable: boolean,
+  pHome: number,
+  pDraw: number | null,
+  pAway: number,
+): FifaDoubleChance {
+  if (!drawApplicable || pDraw === null) {
+    return {
+      available: false,
+      dc1XPct: null,
+      dcX2Pct: null,
+      dc12Pct: null,
+      bestChoice: null,
+      bestPct: null,
+      note: 'Double chance non applicable : ce format est à élimination / sans match nul.',
+    };
+  }
+  const dc1X = round1(clamp(pHome + pDraw, 0, 100));
+  const dcX2 = round1(clamp(pDraw + pAway, 0, 100));
+  const dc12 = round1(clamp(pHome + pAway, 0, 100));
+  const opts: Array<{ k: '1X' | 'X2' | '12'; v: number }> = [
+    { k: '1X' as const, v: dc1X },
+    { k: 'X2' as const, v: dcX2 },
+    { k: '12' as const, v: dc12 },
+  ].sort((a, b) => b.v - a.v);
+  return {
+    available: true,
+    dc1XPct: dc1X,
+    dcX2Pct: dcX2,
+    dc12Pct: dc12,
+    bestChoice: opts[0].k,
+    bestPct: opts[0].v,
+    note: `Double chance calculée à partir des probabilités 1/N/2 réelles (meilleure couverture : ${opts[0].k} à ${opts[0].v}%).`,
   };
 }
 
 /**
- * Moteur statistique indépendant FIFA / EA SPORTS FC (loi de Poisson)
- * Fonctionne exclusivement sur des matchs terminés réels avec scores officiels.
+ * Filtre strictement l'historique pour éliminer le match lui-même et tout match futur
+ * afin de garantir ZÉRO fuite temporelle sur les pronostics et le backtest.
+ */
+function filterStrictPriorHistory(target: FifaMatchRecord, rawHistory: FifaMatchRecord[]): FifaMatchRecord[] {
+  const deduped = deduplicateFifaMatches(rawHistory);
+  const targetTs = parseTs(target.beginAt || target.scheduledAt);
+  return deduped.filter((m) => {
+    if (!m.isOfficialScore || m.homeScore === null || m.awayScore === null) return false;
+    if (m.id === target.id) return false;
+    if (targetTs > 0) {
+      const mTs = parseTs(m.beginAt || m.scheduledAt);
+      if (mTs > 0 && mTs >= targetTs) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Moteur statistique indépendant FIFA / EA SPORTS FC (V2 renforcé) :
+ * - En mode `goals` (véritables scores de buts ex. 3-2, 4-1) : Loi de Poisson complète
+ *   (1/N/2, Double chance, Plus/Moins 0.5→7.5, BTTS, Top 5 scores exacts).
+ * - En mode `series_wins` (scores de série PandaScore ex. 1-0, 0-1, 0-0) : Moteur hybride
+ *   Elo + Taux de victoire lissé Beta + Forme récente pondérée + H2H strict antérieur
+ *   (sans inventer de buts, d'Over/Under ni de BTTS fictifs).
  */
 export function buildFifaMatchAnalysis(
   match: FifaMatchRecord,
   history: FifaMatchRecord[],
 ): FifaMatchAnalysis {
-  const homePerf = computeTeamPerformance(match.homeTeam.id, match.homeTeam.name, history);
-  const awayPerf = computeTeamPerformance(match.awayTeam.id, match.awayTeam.name, history);
+  const priorHistory = filterStrictPriorHistory(match, history);
+  const scoreUnit = detectFifaScoreUnit(priorHistory);
+  const goalsStatsAvailable = scoreUnit === 'goals';
+  const eloMap = computeFifaEloRatings(priorHistory);
 
-  const h2hMatches = history
+  const homePerf = computeTeamPerformance(match.homeTeam.id, match.homeTeam.name, priorHistory, eloMap);
+  const awayPerf = computeTeamPerformance(match.awayTeam.id, match.awayTeam.name, priorHistory, eloMap);
+
+  const h2hMatches = priorHistory
     .filter(
       (m) =>
-        m.isOfficialScore &&
-        m.homeScore !== null &&
-        m.awayScore !== null &&
-        ((m.homeTeam.id === match.homeTeam.id && m.awayTeam.id === match.awayTeam.id) ||
-          (m.homeTeam.id === match.awayTeam.id && m.awayTeam.id === match.homeTeam.id)),
+        (m.homeTeam.id === match.homeTeam.id && m.awayTeam.id === match.awayTeam.id) ||
+        (m.homeTeam.id === match.awayTeam.id && m.awayTeam.id === match.homeTeam.id),
     )
-    .sort((a, b) => (b.beginAt ? Date.parse(b.beginAt) : 0) - (a.beginAt ? Date.parse(a.beginAt) : 0));
+    .sort((a, b) => parseTs(b.beginAt) - parseTs(a.beginAt) || b.id - a.id);
 
   let h2hHomeWins = 0;
   let h2hDraws = 0;
@@ -567,7 +857,7 @@ export function buildFifaMatchAnalysis(
     homeWins: h2hHomeWins,
     draws: h2hDraws,
     awayWins: h2hAwayWins,
-    avgTotalGoals: h2hMatches.length > 0 ? round2(h2hGoals / h2hMatches.length) : null,
+    avgTotalGoals: goalsStatsAvailable && h2hMatches.length > 0 ? round2(h2hGoals / h2hMatches.length) : null,
     recentMatches: h2hMatches.slice(0, 5).map((m) => ({
       id: m.id,
       date: m.beginAt,
@@ -581,24 +871,33 @@ export function buildFifaMatchAnalysis(
   const minSample = Math.min(homePerf.matchesCount, awayPerf.matchesCount);
   const drawApplicable = match.drawAllowed;
   const formatNote = drawApplicable
-    ? 'Format autorisant le match nul : pronostic 1/N/2 disponible.'
-    : 'Format sans match nul (prolongations / tirs au but / série BO) : probabilité répartie sur Victoire Domicile / Victoire Extérieur.';
+    ? 'Format autorisant le match nul : pronostics 1/N/2 et Double Chance (1X / X2 / 12) disponibles.'
+    : 'Format sans match nul (élimination / prolongations / série BO) : probabilité répartie sur Victoire 1 / Victoire 2 (Double Chance non applicable).';
 
-  if (
-    minSample < 2 ||
-    homePerf.avgGoalsFor === null ||
-    homePerf.avgGoalsAgainst === null ||
-    awayPerf.avgGoalsFor === null ||
-    awayPerf.avgGoalsAgainst === null
-  ) {
+  if (minSample < 2) {
     return {
       available: false,
       insufficientData: true,
       reasonCode: 'INSUFFICIENT_HISTORY',
-      reason: `Historique officiel insuffisant (${homePerf.matchesCount} match(s) pour ${match.homeTeam.name}, ${awayPerf.matchesCount} pour ${match.awayTeam.name} ; minimum 2 par participant). Aucune statistique inventée.`,
+      reason: `Historique officiel antérieur insuffisant (${homePerf.matchesCount} match(s) pour ${match.homeTeam.name}, ${awayPerf.matchesCount} pour ${match.awayTeam.name} ; minimum 2 par participant). Aucune statistique inventée.`,
+      scoreUnit,
+      goalsStatsAvailable,
+      goalsUnavailableReason: goalsStatsAvailable ? null : GOALS_UNAVAILABLE_MSG,
+      modelMethod: 'INACTIF (données insuffisantes)',
+      zeroFutureLeakage: true,
       reliabilityTier: 'INSUFFISANTE',
       reliabilityScore: null,
       reliabilityLabel: 'INSUFFISANTE',
+      riskLevel: 'TRÈS ÉLEVÉ',
+      riskFlags: ['HISTORIQUE_INSUFFISANT'],
+      recommendation: 'PASSER',
+      recommendedPick: null,
+      recommendedPickPct: null,
+      justifications: [
+        `Échantillon insuffisant avant le coup d'envoi (${homePerf.matchesCount}M / ${awayPerf.matchesCount}M).`,
+        'Aucune estimation générée sans base officielle réelle.',
+      ],
+      eloRatings: null,
       sampleSizes: {
         homeMatches: homePerf.matchesCount,
         awayMatches: awayPerf.matchesCount,
@@ -608,6 +907,7 @@ export function buildFifaMatchAnalysis(
       formatNote,
       expectedGoals: null,
       probabilities1N2: null,
+      doubleChance: null,
       overUnderLines: [],
       btts: null,
       exactScoresEstimated: [],
@@ -618,110 +918,232 @@ export function buildFifaMatchAnalysis(
     };
   }
 
-  // Note : les scores multi-jeux BO (sans nul) sont modélisés avec une grille Poisson plus large (max 12 buts/équipe)
-  const rawLambdaHome = (homePerf.avgGoalsFor + awayPerf.avgGoalsAgainst) / 2;
-  const rawLambdaAway = (awayPerf.avgGoalsFor + homePerf.avgGoalsAgainst) / 2;
-  const lambdaHome = round2(clamp(rawLambdaHome, 0.1, 8.5));
-  const lambdaAway = round2(clamp(rawLambdaAway, 0.1, 8.5));
-  const expectedTotal = round2(lambdaHome + lambdaAway);
+  const eloH = eloMap.get(match.homeTeam.id) ?? 1500;
+  const eloA = eloMap.get(match.awayTeam.id) ?? 1500;
+  const eloProbH = 1 / (1 + Math.pow(10, (eloA - eloH) / 400));
 
-  const MAX_GOALS = 12;
-  let pHomeRaw = 0;
-  let pDrawRaw = 0;
-  let pAwayRaw = 0;
-  let bttsYesRaw = 0;
-  const totalProbByGoals = new Array<number>(MAX_GOALS * 2 + 1).fill(0);
-  const scoreGrid: Array<{ h: number; a: number; p: number }> = [];
-
-  for (let h = 0; h <= MAX_GOALS; h += 1) {
-    const ph = poissonPmf(lambdaHome, h);
-    for (let a = 0; a <= MAX_GOALS; a += 1) {
-      const pa = poissonPmf(lambdaAway, a);
-      const p = ph * pa;
-      if (h > a) pHomeRaw += p;
-      else if (h === a) pDrawRaw += p;
-      else pAwayRaw += p;
-      if (h > 0 && a > 0) bttsYesRaw += p;
-      totalProbByGoals[h + a] += p;
-      if (h <= 9 && a <= 9) scoreGrid.push({ h, a, p });
-    }
-  }
-
-  const mass = pHomeRaw + pDrawRaw + pAwayRaw || 1;
   let probabilities1N2: FifaMatchAnalysis['probabilities1N2'];
-  if (drawApplicable) {
-    const hPct = round1((pHomeRaw / mass) * 100);
-    const dPct = round1((pDrawRaw / mass) * 100);
-    const aPct = round1(100 - hPct - dPct);
-    probabilities1N2 = {
-      homeWinPct: hPct,
-      drawPct: dPct,
-      awayWinPct: aPct,
-      checkSumPct: round1(hPct + dPct + aPct),
+  let expectedGoals: FifaMatchAnalysis['expectedGoals'] = null;
+  let overUnderLines: FifaOverUnderLine[] = [];
+  let btts: FifaMatchAnalysis['btts'] = null;
+  let exactScoresEstimated: FifaExactScore[] = [];
+  let modelMethod = '';
+
+  if (goalsStatsAvailable && homePerf.avgGoalsFor !== null && homePerf.avgGoalsAgainst !== null && awayPerf.avgGoalsFor !== null && awayPerf.avgGoalsAgainst !== null) {
+    modelMethod = 'Poisson buts + Elo + H2H (données réelles buts)';
+    const rawLambdaHome = (homePerf.avgGoalsFor + awayPerf.avgGoalsAgainst) / 2;
+    const rawLambdaAway = (awayPerf.avgGoalsFor + homePerf.avgGoalsAgainst) / 2;
+    const lambdaHome = round2(clamp(rawLambdaHome, 0.1, 8.5));
+    const lambdaAway = round2(clamp(rawLambdaAway, 0.1, 8.5));
+    expectedGoals = {
+      home: lambdaHome,
+      away: lambdaAway,
+      total: round2(lambdaHome + lambdaAway),
     };
+
+    const MAX_GOALS = 12;
+    let pHomeRaw = 0;
+    let pDrawRaw = 0;
+    let pAwayRaw = 0;
+    let bttsYesRaw = 0;
+    const totalProbByGoals = new Array<number>(MAX_GOALS * 2 + 1).fill(0);
+    const scoreGrid: Array<{ h: number; a: number; p: number }> = [];
+
+    for (let h = 0; h <= MAX_GOALS; h += 1) {
+      const ph = poissonPmf(lambdaHome, h);
+      for (let a = 0; a <= MAX_GOALS; a += 1) {
+        const pa = poissonPmf(lambdaAway, a);
+        const p = ph * pa;
+        if (h > a) pHomeRaw += p;
+        else if (h === a) pDrawRaw += p;
+        else pAwayRaw += p;
+        if (h > 0 && a > 0) bttsYesRaw += p;
+        totalProbByGoals[h + a] += p;
+        if (h <= 9 && a <= 9) scoreGrid.push({ h, a, p });
+      }
+    }
+
+    const mass = pHomeRaw + pDrawRaw + pAwayRaw || 1;
+    if (drawApplicable) {
+      const hPct = round1((pHomeRaw / mass) * 100);
+      const dPct = round1((pDrawRaw / mass) * 100);
+      const aPct = round1(100 - hPct - dPct);
+      probabilities1N2 = { homeWinPct: hPct, drawPct: dPct, awayWinPct: aPct, checkSumPct: round1(hPct + dPct + aPct) };
+    } else {
+      const nonDraw = pHomeRaw + pAwayRaw || 1;
+      const hPct = round1((pHomeRaw / nonDraw) * 100);
+      const aPct = round1(100 - hPct);
+      probabilities1N2 = { homeWinPct: hPct, drawPct: null, awayWinPct: aPct, checkSumPct: round1(hPct + aPct) };
+    }
+
+    overUnderLines = FIFA_SUPPORTED_OVER_UNDER_LINES.map((line) => {
+      const threshold = Math.floor(line);
+      let underRaw = 0;
+      for (let g = 0; g <= threshold && g < totalProbByGoals.length; g += 1) {
+        underRaw += totalProbByGoals[g];
+      }
+      const underPct = round1(clamp((underRaw / mass) * 100, 0, 100));
+      const overPct = round1(100 - underPct);
+      return { line, overPct, underPct, checkSumPct: round1(overPct + underPct) };
+    });
+
+    const bttsYesPct = round1(clamp((bttsYesRaw / mass) * 100, 0, 100));
+    btts = { yesPct: bttsYesPct, noPct: round1(100 - bttsYesPct), checkSumPct: 100 };
+
+    exactScoresEstimated = scoreGrid
+      .sort((a, b) => b.p - a.p)
+      .slice(0, 5)
+      .map((cell) => ({
+        score: `${cell.h} - ${cell.a}`,
+        homeGoals: cell.h,
+        awayGoals: cell.a,
+        probabilityPct: round2((cell.p / mass) * 100),
+      }));
   } else {
-    const nonDraw = pHomeRaw + pAwayRaw || 1;
-    const hPct = round1((pHomeRaw / nonDraw) * 100);
-    const aPct = round1(100 - hPct);
-    probabilities1N2 = {
-      homeWinPct: hPct,
-      drawPct: null,
-      awayWinPct: aPct,
-      checkSumPct: round1(hPct + aPct),
-    };
+    // Mode HONNÊTE `series_wins` (données officielles PandaScore : 1-0 / 0-1 / 0-0)
+    // Modèle calibré : Elo + Taux de victoire lissé Beta(2,2) + Forme récente pondérée + H2H strict antérieur
+    modelMethod = 'Elo + Forme récente pondérée + Lissage Beta + H2H (résultats de série)';
+    const betaRateH = (homePerf.wins + 0.5 * homePerf.draws + 2) / (homePerf.matchesCount + 4);
+    const betaRateA = (awayPerf.wins + 0.5 * awayPerf.draws + 2) / (awayPerf.matchesCount + 4);
+    const winRatio = betaRateH / (betaRateH + betaRateA);
+
+    const formH = (homePerf.formScorePct ?? 50) / 100;
+    const formA = (awayPerf.formScorePct ?? 50) / 100;
+    const formRatio = (formH + 0.15) / (formH + formA + 0.30);
+
+    const h2hRatio = h2hMatches.length > 0
+      ? (h2hHomeWins + 0.5 * h2hDraws + 1) / (h2hMatches.length + 2)
+      : 0.5;
+    const h2hWeight = Math.min(0.16, h2hMatches.length * 0.05);
+
+    const baseWeightSum = 1 - h2hWeight;
+    const pHomeDecisive = clamp(
+      baseWeightSum * (0.45 * eloProbH + 0.30 * winRatio + 0.25 * formRatio) + h2hWeight * h2hRatio,
+      0.12,
+      0.88,
+    );
+
+    if (drawApplicable) {
+      // Taux de nul empirique observé sur les matchs drawAllowed réels (lissé Beta)
+      const drawMatches = priorHistory.filter((m) => m.drawAllowed);
+      const drawHits = drawMatches.filter((m) => m.homeScore === m.awayScore).length;
+      const empDrawRate = drawMatches.length >= 5
+        ? clamp((drawHits + 1.5) / (drawMatches.length + 10), 0.08, 0.32)
+        : 0.18;
+      // Nul légèrement plus probable lorsque les deux joueurs sont proches
+      const balanceFactor = 1 - Math.abs(pHomeDecisive - 0.5) * 0.9;
+      const pDrawRaw = clamp(empDrawRate * (0.7 + 0.6 * balanceFactor), 0.08, 0.34);
+      const rem = 1 - pDrawRaw;
+      const hPct = round1(pHomeDecisive * rem * 100);
+      const dPct = round1(pDrawRaw * 100);
+      const aPct = round1(100 - hPct - dPct);
+      probabilities1N2 = { homeWinPct: hPct, drawPct: dPct, awayWinPct: aPct, checkSumPct: round1(hPct + dPct + aPct) };
+    } else {
+      const hPct = round1(pHomeDecisive * 100);
+      const aPct = round1(100 - hPct);
+      probabilities1N2 = { homeWinPct: hPct, drawPct: null, awayWinPct: aPct, checkSumPct: round1(hPct + aPct) };
+    }
   }
 
-  const overUnderLines: FifaOverUnderLine[] = FIFA_SUPPORTED_OVER_UNDER_LINES.map((line) => {
-    const threshold = Math.floor(line);
-    let underRaw = 0;
-    for (let g = 0; g <= threshold && g < totalProbByGoals.length; g += 1) {
-      underRaw += totalProbByGoals[g];
-    }
-    const underPct = round1(clamp((underRaw / mass) * 100, 0, 100));
-    const overPct = round1(100 - underPct);
-    return {
-      line,
-      overPct,
-      underPct,
-      checkSumPct: round1(overPct + underPct),
-    };
-  });
+  const doubleChance = buildDoubleChance(
+    drawApplicable,
+    probabilities1N2.homeWinPct,
+    probabilities1N2.drawPct,
+    probabilities1N2.awayWinPct,
+  );
 
-  const bttsYesPct = round1(clamp((bttsYesRaw / mass) * 100, 0, 100));
-  const bttsNoPct = round1(100 - bttsYesPct);
+  // Détection des risques & niveau de confiance honnête
+  const riskFlags: string[] = [];
+  if (minSample < 3) riskFlags.push('FAIBLE_ECHANTILLON');
+  else if (minSample < 5) riskFlags.push('ECHANTILLON_MODERE');
+  if (h2hMatches.length === 0) riskFlags.push('AUCUN_H2H_RECENT');
 
-  const exactScoresEstimated: FifaExactScore[] = scoreGrid
-    .sort((a, b) => b.p - a.p)
-    .slice(0, 5)
-    .map((cell) => ({
-      score: `${cell.h} - ${cell.a}`,
-      homeGoals: cell.h,
-      awayGoals: cell.a,
-      probabilityPct: round2((cell.p / mass) * 100),
-    }));
+  const probEdge = Math.abs(probabilities1N2.homeWinPct - probabilities1N2.awayWinPct);
+  if (probEdge < 10) riskFlags.push('DUEL_TRES_SERRE');
+  else if (probEdge < 18) riskFlags.push('ECART_FAIBLE');
+
+  if (!goalsStatsAvailable) riskFlags.push('BUTS_NON_FOURNIS_PAR_SOURCE');
+
+  const targetTs = parseTs(match.beginAt || match.scheduledAt);
+  const newestHomeTs = parseTs(homePerf.matchesCount > 0 ? priorHistory.find((m) => m.homeTeam.id === match.homeTeam.id || m.awayTeam.id === match.homeTeam.id)?.beginAt : null);
+  const refTs = targetTs > 0 ? targetTs : Date.now();
+  const ageDays = newestHomeTs > 0 ? Math.max(0, (refTs - newestHomeTs) / 86400000) : null;
+  if (ageDays !== null && ageDays > 45) riskFlags.push('HISTORIQUE_ANCIEN');
 
   const reliabilityScore = clamp(
     Math.round(
-      Math.min(homePerf.matchesCount, 5) * 7 +
-        Math.min(awayPerf.matchesCount, 5) * 7 +
-        Math.min(h2hMatches.length, 3) * 8 +
-        (drawApplicable ? 6 : 2),
+      Math.min(homePerf.matchesCount, 8) * 5 +
+        Math.min(awayPerf.matchesCount, 8) * 5 +
+        Math.min(h2hMatches.length, 3) * 6 +
+        (goalsStatsAvailable ? 8 : 0) +
+        (ageDays !== null && ageDays <= 30 ? 6 : 0) -
+        (probEdge < 8 ? 10 : 0),
     ),
-    20,
-    95,
+    15,
+    92,
   );
+
   let reliabilityTier: FifaReliabilityTier = 'LIMITÉE';
-  if (minSample >= 5 && h2hMatches.length >= 1) reliabilityTier = 'HAUTE';
-  else if (minSample >= 3) reliabilityTier = 'MODÉRÉE';
+  if (minSample >= 5 && h2hMatches.length >= 1 && reliabilityScore >= 65) reliabilityTier = 'HAUTE';
+  else if (minSample >= 3 && reliabilityScore >= 45) reliabilityTier = 'MODÉRÉE';
+
+  // Sélection du pronostic principal et niveau de risque
+  const top1N2 = probabilities1N2.homeWinPct >= probabilities1N2.awayWinPct
+    ? { label: `Victoire ${match.homeTeam.name}`, pct: probabilities1N2.homeWinPct }
+    : { label: `Victoire ${match.awayTeam.name}`, pct: probabilities1N2.awayWinPct };
+
+  const useDC = drawApplicable && doubleChance.available && doubleChance.bestPct !== null && doubleChance.bestPct >= 72 && top1N2.pct < 55;
+  const recommendedPick = useDC ? `Double Chance ${doubleChance.bestChoice}` : top1N2.label;
+  const recommendedPickPct = useDC ? doubleChance.bestPct! : top1N2.pct;
+
+  let riskLevel: FifaRiskLevel = 'MODÉRÉ';
+  if (minSample < 3 || probEdge < 8 || reliabilityScore < 40) riskLevel = 'TRÈS ÉLEVÉ';
+  else if (probEdge < 16 || reliabilityScore < 55) riskLevel = 'ÉLEVÉ';
+  else if (recommendedPickPct >= 66 && minSample >= 5) riskLevel = 'FAIBLE';
+
+  let recommendation: FifaRecommendationTier = 'PRUDENT';
+  if (riskLevel === 'TRÈS ÉLEVÉ' || recommendedPickPct < 54) recommendation = 'PASSER';
+  else if (riskLevel === 'ÉLEVÉ' || recommendedPickPct < 60) recommendation = 'TRÈS PRUDENT';
+  else if (riskLevel === 'FAIBLE' && reliabilityScore >= 68 && recommendedPickPct >= 66) recommendation = 'JOUABLE';
+
+  const justifications: string[] = [
+    `Elo estimé (matchs antérieurs) : ${match.homeTeam.name} ${round1(eloH)} vs ${match.awayTeam.name} ${round1(eloA)} (écart ${round1(eloH - eloA) >= 0 ? '+' : ''}${round1(eloH - eloA)}).`,
+    `Forme récente : ${match.homeTeam.name} ${homePerf.wins}V/${homePerf.draws}N/${homePerf.losses}D (${homePerf.matchesCount}M, ${homePerf.winRatePct ?? 'N/D'}% vic.) vs ${match.awayTeam.name} ${awayPerf.wins}V/${awayPerf.draws}N/${awayPerf.losses}D (${awayPerf.matchesCount}M, ${awayPerf.winRatePct ?? 'N/D'}% vic.).`,
+    h2hMatches.length > 0
+      ? `H2H officiel antérieur : ${h2hMatches.length} match(s) (${h2hHomeWins}V ${match.homeTeam.name} / ${h2hDraws}N / ${h2hAwayWins}V ${match.awayTeam.name}).`
+      : 'Aucune confrontation directe antérieure dans l’historique récupéré.',
+    goalsStatsAvailable && expectedGoals
+      ? `Poisson buts : λ=${expectedGoals.home} / ${expectedGoals.away} (total attendu ${expectedGoals.total} buts).`
+      : 'Mode résultat de série (PandaScore ne fournit pas les buts détaillés) : pas d’Over/Under ni BTTS fictif.',
+  ];
+  if (riskFlags.length > 0) {
+    justifications.push(`Points de vigilance : ${riskFlags.join(', ')}.`);
+  }
 
   return {
     available: true,
     insufficientData: false,
     reasonCode: null,
     reason: null,
+    scoreUnit,
+    goalsStatsAvailable,
+    goalsUnavailableReason: goalsStatsAvailable ? null : GOALS_UNAVAILABLE_MSG,
+    modelMethod,
+    zeroFutureLeakage: true,
     reliabilityTier,
     reliabilityScore,
     reliabilityLabel: `${reliabilityTier} (${reliabilityScore}/100)`,
+    riskLevel,
+    riskFlags,
+    recommendation,
+    recommendedPick,
+    recommendedPickPct,
+    justifications,
+    eloRatings: {
+      home: round1(eloH),
+      away: round1(eloA),
+      diff: round1(eloH - eloA),
+    },
     sampleSizes: {
       homeMatches: homePerf.matchesCount,
       awayMatches: awayPerf.matchesCount,
@@ -729,18 +1151,11 @@ export function buildFifaMatchAnalysis(
     },
     drawApplicable,
     formatNote,
-    expectedGoals: {
-      home: lambdaHome,
-      away: lambdaAway,
-      total: expectedTotal,
-    },
+    expectedGoals,
     probabilities1N2,
+    doubleChance,
     overUnderLines,
-    btts: {
-      yesPct: bttsYesPct,
-      noPct: bttsNoPct,
-      checkSumPct: round1(bttsYesPct + bttsNoPct),
-    },
+    btts,
     exactScoresEstimated,
     h2h,
     homePerformance: homePerf,
@@ -750,8 +1165,9 @@ export function buildFifaMatchAnalysis(
 }
 
 export function summarizeFifaCompetitions(matches: FifaMatchRecord[]): FifaCompetitionSummary[] {
+  const deduped = deduplicateFifaMatches(matches);
   const byKey = new Map<string, FifaMatchRecord[]>();
-  for (const m of matches) {
+  for (const m of deduped) {
     const key = `${m.game}::${m.leagueName}::${m.serieName}`;
     const list = byKey.get(key) || [];
     list.push(m);
@@ -762,9 +1178,12 @@ export function summarizeFifaCompetitions(matches: FifaMatchRecord[]): FifaCompe
   for (const [key, list] of byKey.entries()) {
     const sample = list[0];
     const scored = list.filter((m) => m.isOfficialScore && m.homeScore !== null && m.awayScore !== null);
+    const unit = detectFifaScoreUnit(scored);
     const totalGoals = scored.reduce((acc, m) => acc + (m.homeScore as number) + (m.awayScore as number), 0);
     const bttsHits = scored.filter((m) => (m.homeScore as number) > 0 && (m.awayScore as number) > 0).length;
+    const homeWins = scored.filter((m) => (m.homeScore as number) > (m.awayScore as number)).length;
     const drawHits = scored.filter((m) => (m.homeScore as number) === (m.awayScore as number)).length;
+    const awayWins = scored.filter((m) => (m.homeScore as number) < (m.awayScore as number)).length;
     const dates = list.map((m) => m.beginAt).filter((d): d is string => Boolean(d)).sort();
 
     summaries.push({
@@ -772,19 +1191,240 @@ export function summarizeFifaCompetitions(matches: FifaMatchRecord[]): FifaCompe
       leagueName: sample.leagueName,
       serieName: sample.serieName,
       game: sample.game,
+      scoreUnit: unit,
       totalMatches: list.length,
       upcomingCount: list.filter((m) => m.status === 'not_started').length,
       runningCount: list.filter((m) => m.status === 'running').length,
       finishedCount: list.filter((m) => m.status === 'finished').length,
       matchesWithScores: scored.length,
-      avgGoalsPerMatch: scored.length > 0 ? round2(totalGoals / scored.length) : null,
-      bttsRatePct: scored.length > 0 ? round1((bttsHits / scored.length) * 100) : null,
+      homeWins,
+      draws: drawHits,
+      awayWins,
+      homeWinRatePct: scored.length > 0 ? round1((homeWins / scored.length) * 100) : null,
+      awayWinRatePct: scored.length > 0 ? round1((awayWins / scored.length) * 100) : null,
+      avgGoalsPerMatch: unit === 'goals' && scored.length > 0 ? round2(totalGoals / scored.length) : null,
+      bttsRatePct: unit === 'goals' && scored.length > 0 ? round1((bttsHits / scored.length) * 100) : null,
       drawRatePct: scored.length > 0 ? round1((drawHits / scored.length) * 100) : null,
       latestMatchAt: dates.length > 0 ? dates[dates.length - 1] : null,
     });
   }
 
   return summaries.sort((a, b) => b.totalMatches - a.totalMatches);
+}
+
+/**
+ * Backtest chronologique FIFA ESPORTS strictement sans fuite future.
+ * Compare chaque prédiction pré-match au résultat officiel sans jamais masquer les échecs.
+ */
+export function runFifaBacktest(rawMatches: FifaMatchRecord[]): FifaBacktestReport {
+  const finished = deduplicateFifaMatches(rawMatches)
+    .filter((m) => m.isOfficialScore && m.homeScore !== null && m.awayScore !== null)
+    .sort((a, b) => parseTs(a.beginAt) - parseTs(b.beginAt) || a.id - b.id);
+
+  const unit = detectFifaScoreUnit(finished);
+  if (finished.length === 0) {
+    return {
+      available: false,
+      engineMethod: 'INACTIF',
+      scoreUnit: unit,
+      zeroFutureLeakage: true,
+      totalUniqueFinished: 0,
+      evaluatedMatches: 0,
+      skippedInsufficientHistory: 0,
+      dateRange: { fromUtc: null, toUtc: null },
+      outcomeMarket: {
+        hits: 0,
+        misses: 0,
+        evaluated: 0,
+        hitRatePct: null,
+        hitRateCI95Pct: null,
+        brierScore: null,
+        logLoss: null,
+        baselineCoinFlipPct: 50,
+        baselineHomeBiasPct: null,
+        calibrationGapPct: null,
+      },
+      goalsMarkets: {
+        available: false,
+        note: GOALS_UNAVAILABLE_MSG,
+        over25HitRatePct: null,
+        bttsHitRatePct: null,
+      },
+      byRecommendation: [],
+      byCompetition: [],
+      byVideogameTitle: [],
+      recentEvaluated: [],
+      note: 'Aucun match officiel terminé disponible pour évaluer le moteur.',
+    };
+  }
+
+  let hits = 0;
+  let misses = 0;
+  let skipped = 0;
+  let homeActualWins = 0;
+  let brierSum = 0;
+  let llSum = 0;
+  let predProbSum = 0;
+  let o25Hits = 0;
+  let bttsHits = 0;
+  let goalsCount = 0;
+
+  const byTier = new Map<FifaRecommendationTier, { count: number; hits: number; brier: number }>();
+  const byComp = new Map<string, { count: number; hits: number; brier: number }>();
+  const byTitle = new Map<string, { count: number; hits: number }>();
+  const evaluatedLog: FifaBacktestReport['recentEvaluated'] = [];
+
+  for (let i = 0; i < finished.length; i += 1) {
+    const target = finished[i];
+    const prior = finished.slice(0, i);
+    const analysis = buildFifaMatchAnalysis(target, prior);
+    if (!analysis.available || analysis.insufficientData || !analysis.probabilities1N2) {
+      skipped += 1;
+      continue;
+    }
+
+    const hs = target.homeScore as number;
+    const as = target.awayScore as number;
+    const actualKey = hs > as ? 'HOME' : hs === as ? 'DRAW' : 'AWAY';
+    if (actualKey === 'HOME') homeActualWins += 1;
+
+    const pH = analysis.probabilities1N2.homeWinPct / 100;
+    const pD = analysis.probabilities1N2.drawPct !== null ? analysis.probabilities1N2.drawPct / 100 : 0;
+    const pA = analysis.probabilities1N2.awayWinPct / 100;
+
+    let predKey: 'HOME' | 'DRAW' | 'AWAY' = pH >= pA ? 'HOME' : 'AWAY';
+    let predPct = Math.max(analysis.probabilities1N2.homeWinPct, analysis.probabilities1N2.awayWinPct);
+    if (target.drawAllowed && analysis.probabilities1N2.drawPct !== null && analysis.probabilities1N2.drawPct > predPct) {
+      predKey = 'DRAW';
+      predPct = analysis.probabilities1N2.drawPct;
+    }
+
+    const correct = predKey === actualKey;
+    if (correct) hits += 1;
+    else misses += 1;
+
+    const brier = target.drawAllowed
+      ? (pH - (actualKey === 'HOME' ? 1 : 0)) ** 2 + (pD - (actualKey === 'DRAW' ? 1 : 0)) ** 2 + (pA - (actualKey === 'AWAY' ? 1 : 0)) ** 2
+      : (pH - (actualKey === 'HOME' ? 1 : 0)) ** 2;
+    const pActual = clamp(
+      actualKey === 'HOME' ? pH : actualKey === 'DRAW' ? Math.max(pD, 1e-4) : pA,
+      1e-4,
+      1 - 1e-4,
+    );
+    brierSum += brier;
+    llSum += -Math.log(pActual);
+    predProbSum += predPct / 100;
+
+    if (unit === 'goals') {
+      const o25 = analysis.overUnderLines.find((l) => l.line === 2.5);
+      if (o25) {
+        goalsCount += 1;
+        if ((o25.overPct >= 50) === (hs + as >= 3)) o25Hits += 1;
+      }
+      if (analysis.btts) {
+        if ((analysis.btts.yesPct >= 50) === (hs > 0 && as > 0)) bttsHits += 1;
+      }
+    }
+
+    const tr = byTier.get(analysis.recommendation) || { count: 0, hits: 0, brier: 0 };
+    tr.count += 1; if (correct) tr.hits += 1; tr.brier += brier;
+    byTier.set(analysis.recommendation, tr);
+
+    const cp = byComp.get(target.leagueName) || { count: 0, hits: 0, brier: 0 };
+    cp.count += 1; if (correct) cp.hits += 1; cp.brier += brier;
+    byComp.set(target.leagueName, cp);
+
+    const vt = target.videogameTitle || 'Non précisé';
+    const tt = byTitle.get(vt) || { count: 0, hits: 0 };
+    tt.count += 1; if (correct) tt.hits += 1;
+    byTitle.set(vt, tt);
+
+    evaluatedLog.push({
+      id: target.id,
+      date: target.beginAt,
+      competition: target.leagueName,
+      matchName: `${target.homeTeam.name} vs ${target.awayTeam.name}`,
+      officialScore: `${hs} - ${as}`,
+      predictedPick: predKey === 'HOME' ? target.homeTeam.name : predKey === 'DRAW' ? 'Nul' : target.awayTeam.name,
+      predictedPct: predPct,
+      actualOutcome: actualKey === 'HOME' ? target.homeTeam.name : actualKey === 'DRAW' ? 'Nul' : target.awayTeam.name,
+      correct,
+      recommendation: analysis.recommendation,
+      riskLevel: analysis.riskLevel,
+    });
+  }
+
+  const evaluated = hits + misses;
+  const hitRatePct = evaluated > 0 ? round1((hits / evaluated) * 100) : null;
+  const avgPredPct = evaluated > 0 ? (predProbSum / evaluated) * 100 : null;
+
+  return {
+    available: evaluated > 0,
+    engineMethod: unit === 'goals'
+      ? 'Poisson buts + Elo (backtest chronologique)'
+      : 'Elo + Forme récente pondérée + Lissage Beta + H2H (backtest chronologique)',
+    scoreUnit: unit,
+    zeroFutureLeakage: true,
+    totalUniqueFinished: finished.length,
+    evaluatedMatches: evaluated,
+    skippedInsufficientHistory: skipped,
+    dateRange: {
+      fromUtc: finished[0]?.beginAt ?? null,
+      toUtc: finished[finished.length - 1]?.beginAt ?? null,
+    },
+    outcomeMarket: {
+      hits,
+      misses,
+      evaluated,
+      hitRatePct,
+      hitRateCI95Pct: wilsonCI95Pct(hits, evaluated),
+      brierScore: evaluated > 0 ? round4(brierSum / evaluated) : null,
+      logLoss: evaluated > 0 ? round4(llSum / evaluated) : null,
+      baselineCoinFlipPct: 50,
+      baselineHomeBiasPct: evaluated > 0 ? round1((homeActualWins / evaluated) * 100) : null,
+      calibrationGapPct: hitRatePct !== null && avgPredPct !== null ? round1(Math.abs(avgPredPct - hitRatePct)) : null,
+    },
+    goalsMarkets: {
+      available: unit === 'goals' && goalsCount > 0,
+      note: unit === 'goals'
+        ? `Évalué sur ${goalsCount} match(s) avec véritables scores de buts.`
+        : GOALS_UNAVAILABLE_MSG,
+      over25HitRatePct: unit === 'goals' && goalsCount > 0 ? round1((o25Hits / goalsCount) * 100) : null,
+      bttsHitRatePct: unit === 'goals' && goalsCount > 0 ? round1((bttsHits / goalsCount) * 100) : null,
+    },
+    byRecommendation: (['JOUABLE', 'PRUDENT', 'TRÈS PRUDENT', 'PASSER'] as FifaRecommendationTier[]).map((tier) => {
+      const s = byTier.get(tier) || { count: 0, hits: 0, brier: 0 };
+      return {
+        tier,
+        count: s.count,
+        hits: s.hits,
+        misses: s.count - s.hits,
+        hitRatePct: s.count > 0 ? round1((s.hits / s.count) * 100) : null,
+        avgBrier: s.count > 0 ? round4(s.brier / s.count) : null,
+      };
+    }),
+    byCompetition: Array.from(byComp.entries())
+      .map(([leagueName, s]) => ({
+        leagueName,
+        count: s.count,
+        hits: s.hits,
+        misses: s.count - s.hits,
+        hitRatePct: s.count > 0 ? round1((s.hits / s.count) * 100) : null,
+        avgBrier: s.count > 0 ? round4(s.brier / s.count) : null,
+      }))
+      .sort((a, b) => b.count - a.count),
+    byVideogameTitle: Array.from(byTitle.entries())
+      .map(([title, s]) => ({
+        title,
+        count: s.count,
+        hits: s.hits,
+        misses: s.count - s.hits,
+        hitRatePct: s.count > 0 ? round1((s.hits / s.count) * 100) : null,
+      }))
+      .sort((a, b) => b.count - a.count),
+    recentEvaluated: evaluatedLog.slice(-25).reverse(),
+    note: 'Évaluation chronologique stricte sur résultats officiels PandaScore (échecs inclus, zéro doublon, zéro fuite future).',
+  };
 }
 
 async function fetchPandaScoreJson(
@@ -862,39 +1502,21 @@ async function fetchPandaScoreJson(
       const msg = parsed?.error || 'Clé PandaScore invalide ou non autorisée pour cet endpoint.';
       fifaRuntimeStats.lastErrorCode = 'INVALID_API_KEY';
       fifaRuntimeStats.lastErrorMessage = msg;
-      return {
-        ok: false,
-        status: resp.status,
-        data: parsed,
-        errorCode: 'INVALID_API_KEY',
-        message: msg,
-      };
+      return { ok: false, status: resp.status, data: parsed, errorCode: 'INVALID_API_KEY', message: msg };
     }
 
     if (resp.status === 404) {
       const msg = `Endpoint PandaScore introuvable (${apiPath}).`;
       fifaRuntimeStats.lastErrorCode = 'ENDPOINT_NOT_FOUND';
       fifaRuntimeStats.lastErrorMessage = msg;
-      return {
-        ok: false,
-        status: 404,
-        data: parsed,
-        errorCode: 'ENDPOINT_NOT_FOUND',
-        message: msg,
-      };
+      return { ok: false, status: 404, data: parsed, errorCode: 'ENDPOINT_NOT_FOUND', message: msg };
     }
 
     if (!resp.ok) {
       const msg = parsed?.error || `Erreur PandaScore HTTP ${resp.status}.`;
       fifaRuntimeStats.lastErrorCode = `HTTP_${resp.status}`;
       fifaRuntimeStats.lastErrorMessage = msg;
-      return {
-        ok: false,
-        status: resp.status,
-        data: parsed,
-        errorCode: `HTTP_${resp.status}`,
-        message: msg,
-      };
+      return { ok: false, status: resp.status, data: parsed, errorCode: `HTTP_${resp.status}`, message: msg };
     }
 
     fifaRuntimeStats.lastSuccessSyncAtUtc = new Date().toISOString();
@@ -909,13 +1531,7 @@ async function fetchPandaScoreJson(
       : 'Impossible de joindre PandaScore API actuellement.';
     fifaRuntimeStats.lastErrorCode = errCode;
     fifaRuntimeStats.lastErrorMessage = msg;
-    return {
-      ok: false,
-      status: isAbort ? 504 : 502,
-      data: null,
-      errorCode: errCode,
-      message: msg,
-    };
+    return { ok: false, status: isAbort ? 504 : 502, data: null, errorCode: errCode, message: msg };
   } finally {
     clearTimeout(timeout);
   }
@@ -979,7 +1595,6 @@ async function fetchWithGameFallback<T>(
     const res = await fetchPandaScoreJson(`/${slug}${subPath}`, keyInfo.key);
     if (res.ok) {
       const value = transform(res.data, slug);
-      // Si un slug renvoie un tableau vide, tester aussi l'autre slug avant de conclure à 0 match
       if (Array.isArray(value) && value.length === 0) {
         if (!emptyFallback) emptyFallback = { value, slug };
         continue;
@@ -1069,16 +1684,7 @@ export async function getFifaMatches(options: {
     ]);
     const anyAvailable = runningRes.available || upcomingRes.available || pastRes.available;
     const baseRes = pastRes.available ? pastRes : (upcomingRes.available ? upcomingRes : runningRes);
-    const seen = new Set<number>();
-    const merged: FifaMatchRecord[] = [];
-    for (const pool of [runningRes.data, upcomingRes.data, pastRes.data]) {
-      for (const m of pool) {
-        if (!seen.has(m.id)) {
-          seen.add(m.id);
-          merged.push(m);
-        }
-      }
-    }
+    const merged = deduplicateFifaMatches([...runningRes.data, ...upcomingRes.data, ...pastRes.data]);
     const statusOrder: Record<FifaMatchRecord['status'], number> = {
       running: 0,
       not_started: 1,
@@ -1091,9 +1697,8 @@ export async function getFifaMatches(options: {
       const oa = statusOrder[a.status] ?? 5;
       const ob = statusOrder[b.status] ?? 5;
       if (oa !== ob) return oa - ob;
-      const ta = a.beginAt ? Date.parse(a.beginAt) : 0;
-      const tb = b.beginAt ? Date.parse(b.beginAt) : 0;
-      // À venir: plus proche d'abord; En cours/Terminés: plus récent d'abord
+      const ta = parseTs(a.beginAt);
+      const tb = parseTs(b.beginAt);
       return a.status === 'not_started' ? ta - tb : tb - ta;
     });
     return {
@@ -1108,16 +1713,17 @@ export async function getFifaMatches(options: {
       message: anyAvailable
         ? `Données réelles fusionnées PandaScore (/${baseRes.gameSlugUsed || FIFA_FALLBACK_GAME_SLUG}) : ${runningRes.data.length} en cours, ${upcomingRes.data.length} à venir, ${pastRes.data.length} terminé(s) (page ${page}).`
         : (pastRes.message || upcomingRes.message),
+      upcomingDiagnostics: upcomingRes.upcomingDiagnostics,
       data: merged,
     };
   }
 
   const subPath =
     type === 'upcoming'
-      ? `/matches/upcoming?page[number]=${page}&page[size]=${limit}`
+      ? `/matches/upcoming?sort=begin_at&page[number]=${page}&page[size]=${limit}`
       : type === 'running'
         ? `/matches/running?page[number]=${page}&page[size]=${limit}`
-        : `/matches/past?page[number]=${page}&page[size]=${limit}`;
+        : `/matches/past?sort=-begin_at&page[number]=${page}&page[size]=${limit}`;
 
   const result = await fetchWithGameFallback<FifaMatchRecord[]>(
     `matches:${type}:${limit}:${page}`,
@@ -1125,15 +1731,112 @@ export async function getFifaMatches(options: {
     Boolean(options.bypassCache),
     (raw, slug) => {
       if (!Array.isArray(raw)) return [];
-      return raw
-        .map((item) => normalizePandaScoreMatch(item, slug))
-        .filter((m): m is FifaMatchRecord => m !== null);
+      return deduplicateFifaMatches(
+        raw
+          .map((item) => normalizePandaScoreMatch(item, slug))
+          .filter((m): m is FifaMatchRecord => m !== null),
+      );
     },
   );
 
+  const list = result.data || [];
+
+  // Mémorise la date du dernier match officiel terminé pour le diagnostic « À venir »
+  if (type === 'past' && list.length > 0) {
+    const newest = list
+      .map((m) => m.beginAt)
+      .filter((d): d is string => Boolean(d))
+      .sort()
+      .pop();
+    if (newest && (!fifaRuntimeStats.lastOfficialFinishedAt || newest > fifaRuntimeStats.lastOfficialFinishedAt)) {
+      fifaRuntimeStats.lastOfficialFinishedAt = newest;
+    }
+  }
+
+  // Si /matches/upcoming renvoie 0 match, sonder aussi /matches?filter[status]=not_started&sort=begin_at
+  if (type === 'upcoming' && result.available && list.length === 0) {
+    const secondary = await fetchWithGameFallback<FifaMatchRecord[]>(
+      `matches:upcoming_filter:${limit}:${page}`,
+      `/matches?filter[status]=not_started&sort=begin_at&page[number]=${page}&page[size]=${limit}`,
+      Boolean(options.bypassCache),
+      (raw, slug) => {
+        if (!Array.isArray(raw)) return [];
+        return deduplicateFifaMatches(
+          raw
+            .map((item) => normalizePandaScoreMatch(item, slug))
+            .filter((m): m is FifaMatchRecord => m !== null),
+        );
+      },
+    );
+    const secList = secondary.data || [];
+    const explanation = secList.length > 0
+      ? `${secList.length} match(s) à venir récupéré(s) via le filtre secondaire PandaScore (filter[status]=not_started).`
+      : `Aucun match EA SPORTS FC / FIFA programmé sur PandaScore actuellement (intersaison ou pause calendrier)${fifaRuntimeStats.lastOfficialFinishedAt ? ` — dernier match officiel terminé le ${fifaRuntimeStats.lastOfficialFinishedAt.slice(0, 10)}` : ''}.`;
+
+    return {
+      ...(secList.length > 0 ? secondary : result),
+      data: secList.length > 0 ? secList : list,
+      message: explanation,
+      upcomingDiagnostics: {
+        primaryEndpointChecked: true,
+        secondaryFilterChecked: true,
+        slugsChecked: [FIFA_FALLBACK_GAME_SLUG, FIFA_PRIMARY_GAME_SLUG],
+        primaryCount: 0,
+        secondaryCount: secList.length,
+        lastOfficialFinishedAt: fifaRuntimeStats.lastOfficialFinishedAt,
+        explanation,
+      },
+    };
+  }
+
+  if (type === 'upcoming' && result.available) {
+    return {
+      ...result,
+      data: list,
+      upcomingDiagnostics: {
+        primaryEndpointChecked: true,
+        secondaryFilterChecked: false,
+        slugsChecked: [result.gameSlugUsed || FIFA_FALLBACK_GAME_SLUG],
+        primaryCount: list.length,
+        secondaryCount: 0,
+        lastOfficialFinishedAt: fifaRuntimeStats.lastOfficialFinishedAt,
+        explanation: `${list.length} match(s) officiel(s) programmé(s) récupéré(s) via PandaScore (/${result.gameSlugUsed || FIFA_FALLBACK_GAME_SLUG}).`,
+      },
+    };
+  }
+
   return {
     ...result,
-    data: result.data || [],
+    data: list,
+  };
+}
+
+/**
+ * Charge jusqu'à `maxPages` (défaut 2, soit 200 matchs max) de l'historique officiel terminé,
+ * dédupliqué et mis en cache 15 minutes pour alimenter les analyses et le backtest FIFA.
+ */
+export async function getFifaHistoryPool(options: {
+  perPage?: number;
+  maxPages?: number;
+  bypassCache?: boolean;
+} = {}): Promise<FifaFetchResult<FifaMatchRecord[]>> {
+  const perPage = clamp(Math.floor(Number(options.perPage) || 100), 10, 100);
+  const maxPages = clamp(Math.floor(Number(options.maxPages) || 2), 1, 3);
+  const page1 = await getFifaMatches({ type: 'past', limit: perPage, page: 1, bypassCache: options.bypassCache });
+  if (!page1.available || page1.data.length < perPage || maxPages < 2) {
+    return page1;
+  }
+  const extraPromises: Array<Promise<FifaFetchResult<FifaMatchRecord[]>>> = [];
+  for (let p = 2; p <= maxPages; p += 1) {
+    extraPromises.push(getFifaMatches({ type: 'past', limit: perPage, page: p, bypassCache: options.bypassCache }));
+  }
+  const extras = await Promise.all(extraPromises);
+  const combined = deduplicateFifaMatches([...page1.data, ...extras.flatMap((r) => r.data || [])]);
+  combined.sort((a, b) => parseTs(b.beginAt) - parseTs(a.beginAt) || b.id - a.id);
+  return {
+    ...page1,
+    message: `${combined.length} match(s) officiel(s) terminé(s) dédupliqué(s) (${1 + extras.filter((e) => e.data.length > 0).length} page(s) PandaScore).`,
+    data: combined,
   };
 }
 
@@ -1165,10 +1868,7 @@ export async function getFifaPlayers(options: {
     },
   );
 
-  return {
-    ...result,
-    data: result.data || [],
-  };
+  return { ...result, data: result.data || [] };
 }
 
 export async function getFifaTeams(options: {
@@ -1199,10 +1899,7 @@ export async function getFifaTeams(options: {
     },
   );
 
-  return {
-    ...result,
-    data: result.data || [],
-  };
+  return { ...result, data: result.data || [] };
 }
 
 export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = {}) {
@@ -1237,7 +1934,10 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
       statusLabel: 'DONNÉES INDISPONIBLES',
       message: status.note,
       gameSlugUsed: null,
+      scoreUnit: 'series_wins' as FifaScoreUnit,
+      goalsStatsAvailable: false,
       lastSuccessSyncAtUtc: fifaRuntimeStats.lastSuccessSyncAtUtc,
+      lastOfficialFinishedAt: fifaRuntimeStats.lastOfficialFinishedAt,
       rateLimit: {
         limit: fifaRuntimeStats.rateLimitLimit,
         remaining: fifaRuntimeStats.rateLimitRemaining,
@@ -1257,10 +1957,10 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
     };
   }
 
-  const [upcomingProbe, runningProbe, pastProbe] = await Promise.all([
-    getFifaMatches({ type: 'upcoming', limit: 25, bypassCache: options.bypassCache }),
-    getFifaMatches({ type: 'running', limit: 25, bypassCache: options.bypassCache }),
+  const [pastProbe, runningProbe, upcomingProbe] = await Promise.all([
     getFifaMatches({ type: 'past', limit: 50, bypassCache: options.bypassCache }),
+    getFifaMatches({ type: 'running', limit: 25, bypassCache: options.bypassCache }),
+    getFifaMatches({ type: 'upcoming', limit: 25, bypassCache: options.bypassCache }),
   ]);
 
   const anyAvailable = upcomingProbe.available || runningProbe.available || pastProbe.available;
@@ -1269,6 +1969,7 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
     : null;
   const slugUsed = pastProbe.gameSlugUsed || upcomingProbe.gameSlugUsed || runningProbe.gameSlugUsed;
   const totalSample = upcomingProbe.data.length + runningProbe.data.length + pastProbe.data.length;
+  const scoreUnit = detectFifaScoreUnit(pastProbe.data);
 
   return {
     status: anyAvailable ? 'OK' : 'ERROR',
@@ -1288,13 +1989,18 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
       ? `Connexion PandaScore réussie (/${slugUsed}) — ${upcomingProbe.data.length} à venir, ${runningProbe.data.length} en cours, ${pastProbe.data.length} terminé(s) lu(s).`
       : (pastProbe.message || upcomingProbe.message),
     gameSlugUsed: slugUsed,
+    scoreUnit,
+    goalsStatsAvailable: scoreUnit === 'goals',
+    goalsNote: scoreUnit === 'goals' ? 'Scores de buts détaillés disponibles.' : GOALS_UNAVAILABLE_MSG,
     sampleCount: totalSample,
     counts: {
       upcoming: upcomingProbe.data.length,
       running: runningProbe.data.length,
       past: pastProbe.data.length,
     },
+    upcomingDiagnostics: upcomingProbe.upcomingDiagnostics || null,
     lastSuccessSyncAtUtc: fifaRuntimeStats.lastSuccessSyncAtUtc,
+    lastOfficialFinishedAt: fifaRuntimeStats.lastOfficialFinishedAt,
     rateLimit: {
       limit: fifaRuntimeStats.rateLimitLimit,
       remaining: fifaRuntimeStats.rateLimitRemaining,
