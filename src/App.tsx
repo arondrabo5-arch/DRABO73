@@ -6957,7 +6957,7 @@ export default function App() {
                             hasVipAccess ? 'bg-gradient-to-r from-[#d4af37] to-[#aa820a] text-black' : 'bg-[#221c0e] text-[#f5d77f] border border-[#d4af37]/40'
                           }`}>
                             {isOwnerAdmin
-                              ? '👑 ADMIN • VIP ILLIMITÉ (ACTIF À VIE) — DRABO ARON / ARON73 • Aucun paiement ni code VIP requis'
+                              ? 'DRABO ARON • ADMINISTRATEUR PROPRIÉTAIRE • VIP À VIE ACTIVÉ 👑 (ARON73 • Aucun paiement ni code VIP requis)'
                               : isVip
                               ? '✓ Statut : Membre VIP Actif • « LA CONFIANCE RESTE »'
                               : 'Statut : Non Membre VIP'}

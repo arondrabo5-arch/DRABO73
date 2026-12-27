@@ -61,8 +61,12 @@ const OWNER_ALIAS = 'ARON73';
 const OWNER_WALLET_PHONE = String(process.env.OWNER_WALLET_PHONE || '22667194768')
   .replace(/[^0-9]/g, '') || '22667194768';
 
+function stripInvisibleChars(value?: string | null): string {
+  return String(value || '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
+}
+
 function normalizeIdentityText(value?: string | null): string {
-  return String(value || '')
+  return stripInvisibleChars(value)
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .trim()
@@ -76,12 +80,18 @@ function compactIdentityText(value?: string | null): string {
 
 const OWNER_IDENTIFIERS = new Set([
   OWNER_EMAIL,
+  'draboaron56',
   'drabo aron',
   'aron drabo',
   'aron73',
   'aron 73',
   'drabo73',
   'drabo 73',
+  'admin aron73',
+  'admin drabo aron',
+  'proprietaire aron73',
+  'owner aron73',
+  'aron73 admin',
   'drabo aron / aron73',
   OWNER_WALLET_PHONE,
   '22667194768',
@@ -111,6 +121,13 @@ function isOwnerIdentity(value?: string | null): boolean {
     compact === 'arondrabo' ||
     compact === 'aron73' ||
     compact === 'drabo73' ||
+    compact === 'draboaron73' ||
+    compact === 'draboaron56' ||
+    compact === 'adminaron73' ||
+    compact === 'admindraboaron' ||
+    compact === 'proprietairearon73' ||
+    compact === 'owneraron73' ||
+    compact === 'aron73admin' ||
     compact === compactIdentityText(OWNER_WALLET_PHONE) ||
     compact === '22667194768' ||
     compact === '67194768' ||
@@ -1399,17 +1416,63 @@ function handleOwnerStatusRequest(req: express.Request, res: express.Response) {
 app.get('/api/vip/owner-status', handleOwnerStatusRequest);
 app.post('/api/vip/owner-status', handleOwnerStatusRequest);
 
+const OWNER_LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const OWNER_LOGIN_MAX_FAILURES = 10;
+const ownerLoginFailuresByIp = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIpKey(req: express.Request): string {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xff || String(req.ip || req.socket?.remoteAddress || 'unknown');
+}
+
+function checkOwnerLoginRateLimit(ipKey: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const entry = ownerLoginFailuresByIp.get(ipKey);
+  if (!entry || entry.resetAt <= now) {
+    ownerLoginFailuresByIp.delete(ipKey);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (entry.count >= OWNER_LOGIN_MAX_FAILURES) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordOwnerLoginFailure(ipKey: string): void {
+  const now = Date.now();
+  const entry = ownerLoginFailuresByIp.get(ipKey);
+  if (!entry || entry.resetAt <= now) {
+    ownerLoginFailuresByIp.set(ipKey, { count: 1, resetAt: now + OWNER_LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+  // Empêche toute croissance mémoire illimitée
+  if (ownerLoginFailuresByIp.size > 5000) {
+    for (const [k, v] of ownerLoginFailuresByIp.entries()) {
+      if (v.resetAt <= now) ownerLoginFailuresByIp.delete(k);
+    }
+  }
+}
+
 function handleOwnerVerifyRequest(req: express.Request, res: express.Response) {
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
   const {
     identifier,
     identifiant,
+    identifiantProprietaire,
     email,
+    emailOrAlias,
     ownerEmail,
     name,
     ownerName,
     alias,
     ownerAlias,
     username,
+    login,
+    user,
+    userId,
+    ownerId,
+    account,
     phone,
     wallet,
     passcode,
@@ -1421,11 +1484,31 @@ function handleOwnerVerifyRequest(req: express.Request, res: express.Response) {
     adminCode,
     ownerPasscode,
     ownerAccessCode
-  } = req.body || {};
-  const idCandidates = [identifier, identifiant, email, ownerEmail, name, ownerName, alias, ownerAlias, username, phone, wallet];
-  const hasAnyIdProvided = idCandidates.some((c) => String(c || '').trim().length > 0);
+  } = body;
+  const idCandidates = [
+    identifier,
+    identifiant,
+    identifiantProprietaire,
+    email,
+    emailOrAlias,
+    ownerEmail,
+    name,
+    ownerName,
+    alias,
+    ownerAlias,
+    username,
+    login,
+    user,
+    userId,
+    ownerId,
+    account,
+    phone,
+    wallet
+  ];
+  const hasAnyIdProvided = idCandidates.some((c) => stripInvisibleChars(c as string).trim().length > 0);
   const hasOwnerId = idCandidates.some((c) => isOwnerIdentity(c as string));
   const authMeta = getOwnerAuthMeta();
+  const ipKey = getClientIpKey(req);
 
   const publicRejectionFields = {
     status: 'ERROR',
@@ -1453,16 +1536,50 @@ function handleOwnerVerifyRequest(req: express.Request, res: express.Response) {
     });
   }
 
+  const rl = checkOwnerLoginRateLimit(ipKey);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({
+      ...publicRejectionFields,
+      error: 'OWNER_LOGIN_RATE_LIMITED',
+      retryAfterSeconds: rl.retryAfterSec,
+      ...authMeta,
+      message: `Trop de tentatives échouées. Patientez ${rl.retryAfterSec}s avant de réessayer.`
+    });
+  }
+
+  const secretCandidate = passcode ?? code ?? secret ?? password ?? accessCode ?? ownerAccessCode ?? ownerCode ?? adminCode ?? ownerPasscode;
+  const hasSecretText = secretCandidate !== undefined && secretCandidate !== null && stripInvisibleChars(String(secretCandidate)).trim() !== '';
+
   if (hasAnyIdProvided && !hasOwnerId) {
+    // Détecte le cas courant où le code secret a été collé par erreur dans le champ Identifiant (ne le valide jamais, ne l'écho jamais)
+    const configuredSecret = getConfiguredOwnerPasscode();
+    const swappedSecretInId = Boolean(
+      configuredSecret &&
+      !hasSecretText &&
+      idCandidates.some((c) => {
+        const cleaned = stripInvisibleChars(c as string).trim();
+        return cleaned.length > 0 && safeEqual(cleaned, configuredSecret);
+      })
+    );
+    recordOwnerLoginFailure(ipKey);
+    if (swappedSecretInId) {
+      return res.status(400).json({
+        ...publicRejectionFields,
+        error: 'OWNER_IDENTIFIER_PASSWORD_SWAPPED',
+        ...authMeta,
+        message: 'Saisissez ARON73 ou DRABO ARON dans le champ Identifiant, et votre code secret uniquement dans le champ Mot de passe.'
+      });
+    }
     return res.status(403).json({
       ...publicRejectionFields,
+      error: 'INVALID_OWNER_IDENTIFIER',
       ...authMeta,
       message: 'Identifiant Propriétaire invalide. Utilisez ARON73 ou DRABO ARON.'
     });
   }
 
-  const secretCandidate = passcode ?? code ?? secret ?? password ?? accessCode ?? ownerAccessCode ?? ownerCode ?? adminCode ?? ownerPasscode;
-  if ((secretCandidate === undefined || secretCandidate === null || String(secretCandidate).trim() === '') && !hasAnyIdProvided) {
+  if (!hasSecretText && !hasAnyIdProvided) {
     const existingSession = verifyOwnerBearerToken(req);
     if (existingSession) {
       return res.json({
@@ -1474,6 +1591,7 @@ function handleOwnerVerifyRequest(req: express.Request, res: express.Response) {
 
   const authCheck = verifyOwnerPasscode(secretCandidate);
   if (!authCheck.ok) {
+    recordOwnerLoginFailure(ipKey);
     return res.status(authCheck.httpStatus || 401).json({
       ...publicRejectionFields,
       error: authCheck.errorCode,
@@ -1482,6 +1600,7 @@ function handleOwnerVerifyRequest(req: express.Request, res: express.Response) {
     });
   }
 
+  ownerLoginFailuresByIp.delete(ipKey);
   const token = createOwnerToken();
   return res.json({
     ...buildOwnerLifetimePayload(token),
