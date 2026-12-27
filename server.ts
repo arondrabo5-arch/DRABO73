@@ -809,6 +809,7 @@ app.get('/api/health', (_req, res) => {
       '/api/backtest',
       '/api/backtest/v3',
       '/api/backtest/v4',
+      '/api/backtest/v5',
       '/api/vip/payment-methods',
       '/api/vip/subscribe',
       '/api/vip/activate-code',
@@ -1188,6 +1189,40 @@ app.get('/api/backtest/v4', async (req, res) => {
       success: false,
       error: 'SERVER_ERROR',
       message: err?.message || 'Erreur lors de l’exécution du backtest V4.'
+    });
+  }
+});
+
+/**
+ * Alias direct du rapport V5 Expert (multi-fenêtres W1/W2/W3 + V2/V3/V4/V5 + routage marché) (/api/backtest/v5)
+ */
+app.get('/api/backtest/v5', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const rawComps = typeof req.query.competitions === 'string' ? req.query.competitions : '';
+    const competitions = rawComps
+      ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean)
+      : undefined;
+    const result: any = await footballService.getModelBacktestReport({ bypassCache, competitions });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, result.httpStatus || 503, result);
+    }
+    return res.json({
+      status: 'OK',
+      success: true,
+      source: result.source,
+      competitionsRequested: result.competitionsRequested,
+      cacheHit: result.cacheHit,
+      ...(result.engineV5Backtest || {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de l’exécution du backtest V5.'
     });
   }
 });
