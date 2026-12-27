@@ -807,6 +807,7 @@ app.get('/api/health', (_req, res) => {
       '/api/vip/coupons',
       '/api/vip/ranking',
       '/api/backtest',
+      '/api/backtest/v3',
       '/api/vip/payment-methods',
       '/api/vip/subscribe',
       '/api/vip/activate-code',
@@ -1096,7 +1097,7 @@ app.get('/api/vip/ranking', async (req, res) => {
 
 /**
  * Backtest chronologique walk-forward sans fuite future (/api/backtest)
- * Compare l'ancien moteur V1 (5M brut) au moteur V2 (10M pondéré + Dom/Ext + H2H + Shrinkage + Dixon-Coles).
+ * Compare Baseline, V1 (5M brut), V2 (10M pondéré Dixon-Coles) et V3 (Ensemble appris + Calibration Train/Val/Test).
  */
 app.get('/api/backtest', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -1118,6 +1119,40 @@ app.get('/api/backtest', async (req, res) => {
       success: false,
       error: 'SERVER_ERROR',
       message: err?.message || 'Erreur lors de l’exécution du backtest.'
+    });
+  }
+});
+
+/**
+ * Alias direct du rapport V3 Train / Validation / Test (/api/backtest/v3)
+ */
+app.get('/api/backtest/v3', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const rawComps = typeof req.query.competitions === 'string' ? req.query.competitions : '';
+    const competitions = rawComps
+      ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean)
+      : undefined;
+    const result: any = await footballService.getModelBacktestReport({ bypassCache, competitions });
+    if (result.status === 'ERROR') {
+      return sendApiError(res, result.httpStatus || 503, result);
+    }
+    return res.json({
+      status: 'OK',
+      success: true,
+      source: result.source,
+      competitionsRequested: result.competitionsRequested,
+      cacheHit: result.cacheHit,
+      ...(result.engineV3Backtest || {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de l’exécution du backtest V3.'
     });
   }
 });

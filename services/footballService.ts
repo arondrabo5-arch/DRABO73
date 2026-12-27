@@ -15,6 +15,15 @@ import {
   runHistoricalBacktest,
   type VipMarketPick
 } from './poissonEngineV2.ts';
+import {
+  ENGINE_V3_VERSION,
+  FALLBACK_V3_PARAMS,
+  computeV3MatchPrediction,
+  runChronologicalV3Backtest,
+  type LearnedEnsembleParams
+} from './poissonEngineV3.ts';
+
+let latestLearnedV3Params: LearnedEnsembleParams | null = null;
 
 if (typeof dns.setDefaultResultOrder === 'function') {
   dns.setDefaultResultOrder('ipv4first');
@@ -4861,6 +4870,49 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
         disclaimer: 'Données insuffisantes pour cette analyse : aucun pronostic ni indice généré.'
       },
       engineVersion: ENGINE_V2_VERSION,
+      engineV3Version: ENGINE_V3_VERSION,
+      secondHalfPrediction: {
+        available: false,
+        half: '2H',
+        label: 'Deuxième Mi-Temps (2H)',
+        prediction: 'Données insuffisantes',
+        expectedGoalsTotal: null,
+        teamAverages: null,
+        doubleChance: null,
+        goalInHalf: null,
+        probabilities: null,
+        exactScores: [],
+        recentStats: null,
+        sourceNote: 'Données insuffisantes : les scores officiels de mi-temps (score.halfTime) sont indisponibles. Aucune statistique de 2ème MT inventée.'
+      },
+      smartFilter: {
+        action: 'PASSER',
+        shouldPass: true,
+        reliabilityGateScore: 0,
+        reasons: [`Données insuffisantes (${homeStats.matchesCount}M Dom / ${awayStats.matchesCount}M Ext).`],
+        signals: {
+          insufficientData: true,
+          modelDisagreement: false,
+          highVolatility: true,
+          lowSampleStability: true,
+          staleData: false
+        },
+        metrics: {
+          maxModelGapPct: 0,
+          disagreementJs: 0,
+          entropyNormalized: 1,
+          minTeamMatches15: Math.min(homeStats.matchesCount, awayStats.matchesCount),
+          minEffectiveSampleSize: 0,
+          newestMatchAgeDays: null
+        },
+        disclaimer: 'Le filtre PASSER signale un risque statistique élevé ou des données insuffisantes. Une étiquette JOUABLE ne garantit jamais un gain.'
+      },
+      bonusStats: {
+        available: false,
+        home: { matchesCount: 0, avgShotsFor: null, avgShotsOnTargetFor: null, avgYellowCards: null },
+        away: { matchesCount: 0, avgShotsFor: null, avgShotsOnTargetFor: null, avgYellowCards: null },
+        note: 'Données insuffisantes : aucune statistique bonus simulée.'
+      },
       simulationAudit: {
         monteCarloExecuted: false,
         method: 'Non exécuté (données insuffisantes)',
@@ -5094,6 +5146,9 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
     : `Historique partiel : ${homeStats.matchesCount}/5 matchs terminés (${homeShort}) et ${awayStats.matchesCount}/5 matchs terminés (${awayShort}). Aucun match inventé.`;
 
   const v2Engine = computeV2MatchParameters(match, finishedHistory);
+  const engineV3 = computeV3MatchPrediction(match, finishedHistory, {
+    learnedParams: latestLearnedV3Params ?? FALLBACK_V3_PARAMS
+  });
   const exactScoresTop5 = v2Engine.dixonColes.top5Scores.map((s, idx) => ({
     score: `${s.home} - ${s.away}`,
     probability: `${(s.prob * 100).toFixed(2)}%`,
@@ -5109,9 +5164,14 @@ export function generateStatisticalAnalysis(match: any, finishedHistory: any[] =
     source: 'football-data.org V4',
     updatedAtUtc,
     engineVersion: ENGINE_V2_VERSION,
+    engineV3Version: ENGINE_V3_VERSION,
     simulationAudit: v2Engine.simulationAudit,
     exactScoresTop5,
     v2Engine,
+    engineV3,
+    secondHalfPrediction: engineV3.secondHalfPrediction,
+    smartFilter: engineV3.smartFilter,
+    bonusStats: engineV3.bonusStats,
     model: hasComplete5History
       ? 'Modèle Statistique Poisson (5/5 derniers matchs terminés validés)'
       : `Modèle Statistique Poisson (${homeStats.matchesCount}/5 + ${awayStats.matchesCount}/5 matchs terminés)`,
@@ -6631,7 +6691,7 @@ export async function getModelBacktestReport(options: { bypassCache?: boolean; c
   const compList = Array.isArray(options.competitions) && options.competitions.length > 0
     ? options.competitions.map((c) => String(c).trim().toUpperCase()).filter((c) => ALLOWED_STANDINGS_CODES.has(c)).slice(0, 4)
     : ['ELC', 'PL', 'PD', 'SA'];
-  const cacheKey = `backtest_v2_${compList.join('_')}`;
+  const cacheKey = `backtest_v3_${compList.join('_')}`;
   if (!bypassCache) {
     const cached = getCached(cacheKey, 30 * 60 * 1000);
     if (cached) return { ...cached, cacheHit: true };
@@ -6676,8 +6736,14 @@ export async function getModelBacktestReport(options: { bypassCache?: boolean; c
   }
 
   const report = runHistoricalBacktest(combined);
+  const v3Backtest = runChronologicalV3Backtest(combined);
+  if (v3Backtest.learnedParams.learnedFromData) {
+    latestLearnedV3Params = v3Backtest.learnedParams;
+  }
   const payload = {
     ...report,
+    engineV3Version: ENGINE_V3_VERSION,
+    engineV3Backtest: v3Backtest,
     success: true,
     source: 'football-data.org V4 (matchs officiels terminés)',
     competitionsRequested: compList,
