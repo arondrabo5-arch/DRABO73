@@ -1742,7 +1742,23 @@ export default function App() {
   const [ownerAuthMeta, setOwnerAuthMeta] = useState<{ ownerPasscodeConfigured: boolean; ownerSetupRequired: boolean; ownerAuthMode?: string } | null>(null);
   const ownerPasscodeInputRef = useRef<HTMLInputElement | null>(null);
   const ownerAuthBaseRef = useRef<string | null>(null);
-  const [serverCoupons, setServerCoupons] = useState<{ securite: any[]; duo: any[]; trio: any[]; corners?: any[]; cornersVip?: any; paymentBypassed?: boolean } | null>(null);
+  const [serverCoupons, setServerCoupons] = useState<{
+    securite: any[];
+    duo: any[];
+    trio: any[];
+    corners?: any[];
+    cornersVip?: any;
+    paymentBypassed?: boolean;
+    couponEngineVersion?: string;
+    maxMatchesPerAutoCoupon?: number;
+    couponMeta?: any;
+    marketReliability?: Record<string, any>;
+    rejectedSummary?: any;
+    backtestSource?: any;
+    performanceSummary?: any;
+  } | null>(null);
+  const [isSettlingCoupons, setIsSettlingCoupons] = useState<boolean>(false);
+  const [settleCouponsNotice, setSettleCouponsNotice] = useState<string | null>(null);
   const [isVip, setIsVip] = useState<boolean>(() => {
     try {
       return localStorage.getItem('drabo73_is_vip') === 'true';
@@ -1814,7 +1830,7 @@ export default function App() {
   } | null>(null);
   const [matchStatusFilter, setMatchStatusFilter] = useState<'ALL' | 'LIVE' | 'UPCOMING' | 'FINISHED'>(initialSettings.defaultMatchFilter);
   const [showPhoneMenu, setShowPhoneMenu] = useState<boolean>(false);
-  const [selectedDateFilter, setSelectedDateFilter] = useState<string>(() => getTodayOuagaDateKey());
+  const [selectedDateFilter, setSelectedDateFilter] = useState<string>('ALL');
   const [serverTodayOuagaKey, setServerTodayOuagaKey] = useState<string>(() => getTodayOuagaDateKey());
   const hasManualDateFilterRef = useRef<boolean>(false);
   const selectDateTab = (val: string) => {
@@ -2138,11 +2154,59 @@ export default function App() {
           trio: Array.isArray(json.coupons.trio) ? json.coupons.trio : [],
           corners: Array.isArray(json.coupons.corners) ? json.coupons.corners : [],
           cornersVip: json.cornersVip || null,
-          paymentBypassed: Boolean(json.paymentBypassed)
+          paymentBypassed: Boolean(json.paymentBypassed),
+          couponEngineVersion: json.couponEngineVersion || undefined,
+          maxMatchesPerAutoCoupon: Number(json.maxMatchesPerAutoCoupon || 3),
+          couponMeta: json.couponMeta || null,
+          marketReliability: json.marketReliability || null,
+          rejectedSummary: json.rejectedSummary || null,
+          backtestSource: json.backtestSource || null,
+          performanceSummary: json.performanceSummary || null,
         });
       }
     } catch {
       // Silencieux si route absente sur un déploiement antérieur
+    }
+  };
+
+  const settleCouponsFromOfficialResults = async () => {
+    const token = ownerToken;
+    const vipCodeToUse = activeVipCode;
+    if (!token && !vipCodeToUse) {
+      setSettleCouponsNotice('Accès VIP ou Propriétaire ARON73 requis pour régler les résultats officiels.');
+      return;
+    }
+    const base = token
+      ? getSynchronizedAuthBase()
+      : (IS_HOSTED_ON_RENDER ? '' : (apiTargetRef.current === 'render' ? activeRenderUrlRef.current : ''));
+    setIsSettlingCoupons(true);
+    setSettleCouponsNotice(null);
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+        headers['X-Owner-Token'] = token;
+      } else if (vipCodeToUse) {
+        headers['X-VIP-Code'] = vipCodeToUse;
+      }
+      const res = await fetchWithTimeout(`${base}/api/vip/coupons/settle`, { method: 'POST', headers }, 25000);
+      const parsed = await safeParseApiJsonResponse(res, '/api/vip/coupons/settle');
+      if (res.ok && parsed.ok) {
+        const msg = String(parsed.data?.message || 'Vérification des résultats officiels terminée.');
+        setSettleCouponsNotice(msg);
+        if (parsed.data?.performance) {
+          setServerCoupons((prev) => prev ? { ...prev, performanceSummary: parsed.data.performance } : prev);
+        }
+      } else {
+        const errMsg = parsed.ok
+          ? String(parsed.data?.message || `Échec vérification (HTTP ${res.status}).`)
+          : String(parsed.errorMessage || `Échec vérification (HTTP ${res.status}).`);
+        setSettleCouponsNotice(errMsg);
+      }
+    } catch (err: any) {
+      setSettleCouponsNotice(err?.message || 'Erreur réseau lors de la vérification des résultats officiels.');
+    } finally {
+      setIsSettlingCoupons(false);
     }
   };
 
@@ -2425,9 +2489,6 @@ export default function App() {
                 : (typeof json?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(json.date) ? json.date : null);
             if (srvDateKey) {
               setServerTodayOuagaKey(srvDateKey);
-              if (!hasManualDateFilterRef.current) {
-                setSelectedDateFilter(srvDateKey);
-              }
             }
             const footballConnected =
               json?.footballData?.connected !== false && json?.footballTokenConfigured !== false;
@@ -2576,7 +2637,7 @@ export default function App() {
 
         const [upSettled, todaySettled] = await Promise.allSettled([
           fetchWithRetry(
-            `${base}/api/matches/upcoming?days=20${forceRefresh ? '&refresh=1' : ''}`,
+            `${base}/api/matches/upcoming${refreshQuery}`,
             { headers: { Accept: 'application/json' } },
             35000,
             800
@@ -2733,34 +2794,8 @@ export default function App() {
         }
 
         if (!hasManualDateFilterRef.current) {
-          // Une journée n'est considérée comme disponible que si elle contient au moins
-          // un match réellement à venir ou en cours. Les journées composées uniquement
-          // de matchs terminés/annulés ne doivent pas rester sélectionnées par défaut.
-          const isRelevantMatchDayStatus = (status: string) =>
-            !['FINISHED', 'CANCELLED', 'POSTPONED', 'AWARDED'].includes(String(status || '').toUpperCase());
-          const todayHasRelevantMatches = mergedUpcoming.some(
-            (m) => getMatchOuagaDateKey(m) === resolvedTodayOuaga && isRelevantMatchDayStatus(m.status)
-          );
-          const nextRealMatch = mergedUpcoming
-            .filter((m) =>
-              getMatchOuagaDateKey(m) >= resolvedTodayOuaga &&
-              isRelevantMatchDayStatus(m.status)
-            )
-            .sort((a, b) =>
-              getMatchOuagaDateKey(a).localeCompare(getMatchOuagaDateKey(b)) ||
-              new Date(a.utcDate).getTime() - new Date(b.utcDate).getTime()
-            )[0];
-          // Si aujourd'hui est vide ou entièrement terminé, ouvrir la prochaine journée
-          // comportant un match réel non terminé. Aucun match n'est fabriqué.
-          const defaultDate = todayHasRelevantMatches
-            ? resolvedTodayOuaga
-            : nextRealMatch
-              ? getMatchOuagaDateKey(nextRealMatch)
-              : resolvedTodayOuaga;
-          setSelectedDateFilter(defaultDate);
-          if (!todayHasRelevantMatches && nextRealMatch && matchStatusFilter !== 'ALL') {
-            setMatchStatusFilter('ALL');
-          }
+          // Afficher par défaut TOUS les matchs réellement disponibles (aujourd'hui + prochains jours)
+          setSelectedDateFilter('ALL');
         }
 
         const combinedError = upcomingErrorMessage || (mergedUpcoming.length === 0 ? todayErrorMessage : null);
@@ -6462,155 +6497,289 @@ export default function App() {
                           }
                           const safeList = qualified.filter((a) => (a.confidence.percentage || 0) < 70).slice(0, 5);
                           const goldList = qualified.filter((a) => (a.confidence.percentage || 0) >= 70).slice(0, 5);
-                          const hasUnlockedServerDuo = Boolean(serverCoupons?.duo?.length && !serverCoupons.duo.some((d: any) => d?.locked || d?.pick === 'VIP REQUIS'));
-                          const hasUnlockedServerTrio = Boolean(serverCoupons?.trio?.length && !serverCoupons.trio.some((t: any) => t?.locked || t?.pick === 'VIP REQUIS'));
-                          const securiteItems = serverCoupons?.securite?.length
-                            ? serverCoupons.securite
-                            : qualified.slice(0, 2).map((a) => ({
-                                matchId: a.matchId,
-                                matchName: a.matchName,
-                                competition: a.competition,
-                                pick: a.doubleChance!.choice1X.label,
-                                confidence: a.confidence?.percentage || 0
-                              }));
-                          const duoItems = (hasVipAccess && !hasUnlockedServerDuo && qualified.length > 0)
-                            ? qualified.slice(0, 2).map((a) => ({
-                                matchId: a.matchId,
-                                matchName: a.matchName,
-                                competition: a.competition,
-                                pick: a.exactScoresEstimated?.[0]?.score || a.doubleChance!.choice1X.label,
-                                confidence: a.confidence?.percentage || 0
-                              }))
-                            : serverCoupons?.duo?.length
-                            ? serverCoupons.duo
-                            : qualified.slice(0, 2).map((a) => ({
-                                matchId: a.matchId,
-                                matchName: a.matchName,
-                                competition: a.competition,
-                                pick: hasVipAccess ? (a.exactScoresEstimated?.[0]?.score || a.doubleChance!.choice1X.label) : 'VIP REQUIS',
-                                confidence: a.confidence?.percentage || 0
-                              }));
-                          const trioItems = (hasVipAccess && !hasUnlockedServerTrio && qualified.length > 0)
-                            ? qualified.slice(0, 3).map((a) => ({
-                                matchId: a.matchId,
-                                matchName: a.matchName,
-                                competition: a.competition,
-                                pick: a.doubleChance!.choice1X.label,
-                                confidence: a.confidence?.percentage || 0
-                              }))
-                            : serverCoupons?.trio?.length
-                            ? serverCoupons.trio
-                            : qualified.slice(0, 3).map((a) => ({
-                                matchId: a.matchId,
-                                matchName: a.matchName,
-                                competition: a.competition,
-                                pick: hasVipAccess ? a.doubleChance!.choice1X.label : 'VIP REQUIS',
-                                confidence: a.confidence?.percentage || 0
-                              }));
+                          const usingServerCoupons = Boolean(serverCoupons);
+                          const securiteItems = (usingServerCoupons ? (serverCoupons?.securite || []) : []).slice(0, 3);
+                          const duoItems = (usingServerCoupons ? (serverCoupons?.duo || []) : []).slice(0, 2);
+                          const trioItems = (usingServerCoupons ? (serverCoupons?.trio || []) : []).slice(0, 3);
+                          const cornersItems = (usingServerCoupons && Array.isArray(serverCoupons?.corners) ? serverCoupons!.corners! : []).slice(0, 3);
+                          const couponMeta = serverCoupons?.couponMeta || null;
+                          const marketRelEntries = serverCoupons?.marketReliability ? Object.values(serverCoupons.marketReliability) as any[] : [];
+                          const perf = serverCoupons?.performanceSummary || null;
+                          const btSrc = serverCoupons?.backtestSource || null;
+                          const rej = serverCoupons?.rejectedSummary || null;
+
+                          const renderCouponPickCard = (c: any, keyPrefix: string) => {
+                            const probText = c.probabilityPct !== null && c.probabilityPct !== undefined
+                              ? `${Number(c.probabilityPct).toFixed(1)}%`
+                              : (c.confidence ? `${c.confidence}%` : '—');
+                            const relStatus = c.marketReliability?.status || '';
+                            const relBadgeClass = relStatus === 'VERIFIED_HIGH'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : relStatus === 'VERIFIED_MODERATE'
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                : 'bg-gray-500/15 text-gray-300 border-gray-500/30';
+                            const relBadgeText = relStatus === 'VERIFIED_HIGH'
+                              ? 'VÉRIFIÉ +'
+                              : relStatus === 'VERIFIED_MODERATE'
+                                ? 'MODÉRÉ'
+                                : relStatus === 'UNBACKTESTED'
+                                  ? 'NON BACKTESTÉ'
+                                  : '';
+                            return (
+                              <div key={`${keyPrefix}_${c.matchId}_${c.marketKey || c.market || 'm'}`} className="bg-[#0d0d12] border border-[#252015] rounded-lg p-2 space-y-1">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="text-[9px] text-gray-400 truncate">{c.competition}</div>
+                                    <div className="text-[10.5px] font-bold text-gray-100 truncate">{c.matchName}</div>
+                                  </div>
+                                  <span className="text-[10px] font-black text-[#f5d77f] shrink-0 text-right">
+                                    {c.pick}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1 text-[8.5px]">
+                                  <span className="px-1.5 py-0.5 rounded bg-[#261f0e] text-[#f5d77f] font-bold border border-[#d4af37]/30">
+                                    Prob. calibrée {probText}
+                                  </span>
+                                  {c.dataQualityScore !== undefined && (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#181822] text-gray-300 border border-[#2e2e3a]">
+                                      Qualité {c.dataQualityScore}/100
+                                    </span>
+                                  )}
+                                  {c.confidenceTier && (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#181822] text-gray-300 border border-[#2e2e3a]">
+                                      {c.confidenceTier}
+                                    </span>
+                                  )}
+                                  {relBadgeText && (
+                                    <span className={`px-1.5 py-0.5 rounded font-bold border ${relBadgeClass}`}>
+                                      {relBadgeText}
+                                    </span>
+                                  )}
+                                </div>
+                                {c.last10Summary && (
+                                  <div className="text-[8.5px] text-gray-400 leading-snug">
+                                    10M : {c.last10Summary.homeMatches10}/10 dom. ({c.last10Summary.homeAvgFor10 ?? '—'} BP / {c.last10Summary.homeAvgAgainst10 ?? '—'} BC) • {c.last10Summary.awayMatches10}/10 ext. ({c.last10Summary.awayAvgFor10 ?? '—'} BP / {c.last10Summary.awayAvgAgainst10 ?? '—'} BC)
+                                  </div>
+                                )}
+                                {Array.isArray(c.reasons) && c.reasons.length > 0 && !c.locked && (
+                                  <div className="text-[8.5px] text-emerald-300/90 leading-snug">
+                                    ✓ {c.reasons[0]}
+                                  </div>
+                                )}
+                                {Array.isArray(c.risks) && c.risks.length > 0 && (
+                                  <div className="text-[8.5px] text-amber-300/90 leading-snug">
+                                    ⚠ {c.risks[0]}
+                                  </div>
+                                )}
+                                {Array.isArray(c.dataLimits) && c.dataLimits.length > 0 && !c.locked && (
+                                  <div className="text-[8px] text-gray-400 leading-snug">
+                                    ℹ Limite : {c.dataLimits[0]}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          };
 
                           return (
                             <div className="space-y-3">
-                              {/* Coupons Officiels Sécurité, Duo & Trio (Matchs réels) */}
-                              {(securiteItems.length > 0 || duoItems.length > 0 || trioItems.length > 0) && (
-                                <div className="bg-[#14141b] border border-[#d4af37]/30 rounded-xl p-3 space-y-2.5">
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-xs font-black text-[#f5d77f]">Coupons Sécurité • Duo • Trio</span>
-                                    <span className="text-[9px] px-2 py-0.5 rounded bg-[#261f0e] text-[#f5d77f] font-bold">
-                                      {isOwnerAdmin ? 'ADMIN • VIP ILLIMITÉ' : hasVipAccess ? 'VIP DÉBLOQUÉ' : 'VIP REQUIS (DUO/TRIO)'}
-                                    </span>
+                              {/* Coupons Officiels Renforcés (MAX 3 matchs / coupon auto, zéro score exact, calibration réelle) */}
+                              <div className="bg-[#14141b] border border-[#d4af37]/35 rounded-xl p-3 space-y-2.5">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <div className="text-xs font-black text-[#f5d77f]">Coupons VIP Renforcés • Max 3 Matchs</div>
+                                    <div className="text-[9px] text-gray-400">
+                                      10 derniers matchs réels • Marchés calibrés • Zéro score exact • Zéro garantie
+                                    </div>
                                   </div>
+                                  <span className="text-[9px] px-2 py-0.5 rounded bg-[#261f0e] text-[#f5d77f] font-bold shrink-0">
+                                    {isOwnerAdmin ? 'ADMIN • VIP ILLIMITÉ' : hasVipAccess ? 'VIP DÉBLOQUÉ' : 'VIP REQUIS'}
+                                  </span>
+                                </div>
 
-                                  {securiteItems.length > 0 && (
-                                    <div className="bg-[#101015] border border-[#252015] rounded-lg p-2 space-y-1">
-                                      <div className="text-[10px] font-bold text-[#10b981]">🛡️ Coupon Sécurité ({securiteItems.length} matchs réels)</div>
-                                      {securiteItems.map((c: any) => (
-                                        <div key={`sec_${c.matchId}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
+                                {btSrc && (
+                                  <div className="text-[9px] px-2 py-1 rounded bg-[#101015] border border-[#252015] text-gray-300">
+                                    {btSrc.available
+                                      ? `Calibration active : backtest chronologique sur ${btSrc.evaluatedMatches} matchs réels (ECE ${btSrc.calibrationEcePct ?? '—'}%, sans fuite future).`
+                                      : 'Calibration chronologique en cours de réchauffement côté serveur : règles structurelles prudentes appliquées.'}
+                                  </div>
+                                )}
+
+                                {/* Sécurité (max 3) */}
+                                <div className="bg-[#101015] border border-[#252015] rounded-lg p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] font-bold text-[#10b981]">
+                                      🛡️ Coupon Sécurité ({securiteItems.length}/{couponMeta?.securite?.targetCount || 3} • max 3)
+                                    </span>
+                                    {couponMeta?.securite?.combinedProbabilityPct != null && (
+                                      <span className="text-[9px] text-emerald-300 font-bold">
+                                        Combinée ~{couponMeta.securite.combinedProbabilityPct}%
+                                      </span>
+                                    )}
+                                  </div>
+                                  {securiteItems.length > 0 ? (
+                                    securiteItems.map((c: any) => renderCouponPickCard(c, 'sec'))
+                                  ) : (
+                                    <div className="text-[9.5px] text-amber-300/90 leading-snug bg-[#17130a] border border-amber-500/20 rounded p-2">
+                                      {couponMeta?.securite?.refusalReason || (usingServerCoupons
+                                        ? 'Aucune sélection ne satisfait les critères Sécurité stricts aujourd’hui. Coupon volontairement vide.'
+                                        : 'Chargement des sélections calibrées depuis le serveur...')}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Duo (max 2) */}
+                                <div className="bg-[#101015] border border-[#2f2716] rounded-lg p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] font-bold text-[#f5d77f] flex items-center gap-1">
+                                      ⭐ Coupon Duo ({duoItems.length}/2)
+                                      {!hasVipAccess && <Lock className="w-3 h-3 text-[#f5d77f]" />}
+                                    </span>
+                                    {hasVipAccess && couponMeta?.duo?.combinedProbabilityPct != null && (
+                                      <span className="text-[9px] text-[#f5d77f] font-bold">
+                                        Combinée ~{couponMeta.duo.combinedProbabilityPct}%
+                                      </span>
+                                    )}
+                                  </div>
+                                  {duoItems.length > 0 ? (
+                                    hasVipAccess ? (
+                                      duoItems.map((c: any) => renderCouponPickCard(c, 'duo'))
+                                    ) : (
+                                      <div className="text-[10px] text-gray-400">
+                                        {duoItems.length} sélection(s) calibrée(s) prête(s) — Réservé VIP &amp; Propriétaire ARON73
+                                      </div>
+                                    )
+                                  ) : (
+                                    <div className="text-[9.5px] text-amber-300/90 leading-snug bg-[#17130a] border border-amber-500/20 rounded p-2">
+                                      {couponMeta?.duo?.refusalReason || 'Coupon Duo volontairement refusé : moins de 2 sélections fiables et calibrées disponibles.'}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Trio (max 3) */}
+                                <div className="bg-[#101015] border border-[#2f2716] rounded-lg p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] font-bold text-[#f5d77f] flex items-center gap-1">
+                                      👑 Coupon Trio ({trioItems.length}/3 • max 3)
+                                      {!hasVipAccess && <Lock className="w-3 h-3 text-[#f5d77f]" />}
+                                    </span>
+                                    {hasVipAccess && couponMeta?.trio?.combinedProbabilityPct != null && (
+                                      <span className="text-[9px] text-[#f5d77f] font-bold">
+                                        Combinée ~{couponMeta.trio.combinedProbabilityPct}%
+                                      </span>
+                                    )}
+                                  </div>
+                                  {trioItems.length > 0 ? (
+                                    hasVipAccess ? (
+                                      trioItems.map((c: any) => renderCouponPickCard(c, 'trio'))
+                                    ) : (
+                                      <div className="text-[10px] text-gray-400">
+                                        {trioItems.length} sélection(s) calibrée(s) prête(s) — Réservé VIP &amp; Propriétaire ARON73
+                                      </div>
+                                    )
+                                  ) : (
+                                    <div className="text-[9.5px] text-amber-300/90 leading-snug bg-[#17130a] border border-amber-500/20 rounded p-2">
+                                      {couponMeta?.trio?.refusalReason || 'Coupon Trio volontairement refusé : moins de 3 sélections calibrées disponibles.'}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Corners VIP (max 3, API-Football v3 réel uniquement) */}
+                                <div className="bg-[#101015] border border-[#d4af37]/40 rounded-lg p-2 space-y-1">
+                                  <div className="text-[10px] font-bold text-[#f5d77f] flex items-center justify-between">
+                                    <span>🚩 CORNERS VIP ({cornersItems.length}/3 • 6.5 → 11.5)</span>
+                                    {!hasVipAccess ? (
+                                      <Lock className="w-3 h-3 text-[#f5d77f]" />
+                                    ) : (
+                                      <span className="text-[8px] font-bold text-gray-300">
+                                        {serverCoupons?.cornersVip?.available ? 'API-Football v3' : 'DONNÉES INDISPONIBLES'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {cornersItems.length > 0 ? (
+                                    hasVipAccess ? (
+                                      cornersItems.map((c: any) => (
+                                        <div key={`cv_${c.matchId}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
                                           <span className="truncate">{c.matchName}</span>
-                                          <span className="text-[#f5d77f] font-semibold shrink-0">{c.pick}</span>
+                                          <span className="text-[#f5d77f] font-semibold shrink-0">{c.pick} • {c.reliability}</span>
+                                        </div>
+                                      ))
+                                    ) : (
+                                      <div className="text-[10px] text-gray-400">
+                                        {cornersItems.length} sélection(s) corners vérifiée(s) — Réservé VIP &amp; ARON73
+                                      </div>
+                                    )
+                                  ) : (
+                                    <div className="text-[9px] text-amber-300/90 leading-snug">
+                                      {serverCoupons?.cornersVip?.reason || 'DONNÉES INDISPONIBLES : aucune statistique réelle API-Football v3 disponible pour les matchs actuels. Zéro pick corners inventé.'}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Fiabilité historique des marchés (backtest réel) */}
+                                {marketRelEntries.length > 0 && (
+                                  <div className="bg-[#101015] border border-[#252015] rounded-lg p-2 space-y-1">
+                                    <div className="text-[9.5px] font-bold text-[#f5d77f]">📊 Fiabilité réelle par marché (backtest)</div>
+                                    <div className="grid grid-cols-1 gap-1">
+                                      {marketRelEntries.map((m: any) => (
+                                        <div key={`mr_${m.marketKey}`} className="flex items-center justify-between gap-2 text-[8.5px] border-b border-[#1c1c24] pb-0.5 last:border-b-0">
+                                          <span className="text-gray-300 truncate">{m.label}</span>
+                                          <span className={`shrink-0 font-bold ${
+                                            m.status === 'VERIFIED_HIGH' ? 'text-emerald-300' :
+                                            m.status === 'VERIFIED_MODERATE' ? 'text-amber-300' :
+                                            m.status === 'REJECTED_POOR_CALIBRATION' || m.status === 'WEAK_OR_UNCALIBRATED' ? 'text-red-300' :
+                                            'text-gray-400'
+                                          }`}>
+                                            {m.hitRatePct !== null ? `${m.hitRatePct}% (Brier ${m.brierScore})` : m.status === 'DATA_UNAVAILABLE' ? 'Indispo.' : 'Non testé'}
+                                          </span>
                                         </div>
                                       ))}
                                     </div>
-                                  )}
+                                  </div>
+                                )}
 
-                                  {duoItems.length > 0 && (
-                                    <div className="bg-[#101015] border border-[#2f2716] rounded-lg p-2 space-y-1 relative overflow-hidden">
-                                      <div className="text-[10px] font-bold text-[#f5d77f] flex items-center justify-between">
-                                        <span>⭐ Coupon Duo ({duoItems.length} matchs réels)</span>
-                                        {!hasVipAccess && <Lock className="w-3 h-3 text-[#f5d77f]" />}
-                                      </div>
-                                      {hasVipAccess ? (
-                                        duoItems.map((c: any) => (
-                                          <div key={`duo_${c.matchId}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
-                                            <span className="truncate">{c.matchName}</span>
-                                            <span className="text-[#f5d77f] font-semibold shrink-0">{c.pick} ({c.confidence}%)</span>
-                                          </div>
-                                        ))
-                                      ) : (
-                                        <div className="text-[10px] text-gray-400">Réservé VIP &amp; Propriétaire ARON73</div>
-                                      )}
-                                    </div>
-                                  )}
+                                {/* Sélections écartées par transparence */}
+                                {rej?.counts && (
+                                  <div className="text-[8.5px] text-gray-400 bg-[#101015] border border-[#20202a] rounded-lg p-2 leading-snug">
+                                    Filtres appliqués sur {rej.totalEvaluated} match(s) : {rej.counts.insufficientData} données insuffisantes • {rej.counts.passerTier} PASSER • {rej.counts.insufficientLast10} &lt;5/10M • {rej.counts.lowDataQuality} qualité &lt;60 • {rej.counts.exactScoresExcluded} scores exacts exclus • {rej.counts.poorMarketCalibration} marchés mal calibrés refusés.
+                                  </div>
+                                )}
 
-                                  {trioItems.length > 0 && (
-                                    <div className="bg-[#101015] border border-[#2f2716] rounded-lg p-2 space-y-1 relative overflow-hidden">
-                                      <div className="text-[10px] font-bold text-[#f5d77f] flex items-center justify-between">
-                                        <span>👑 Coupon Trio ({trioItems.length} matchs réels)</span>
-                                        {!hasVipAccess && <Lock className="w-3 h-3 text-[#f5d77f]" />}
-                                      </div>
-                                      {hasVipAccess ? (
-                                        trioItems.map((c: any) => (
-                                          <div key={`trio_${c.matchId}_${c.market || 'dc'}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
-                                            <span className="truncate">{c.matchName}</span>
-                                            <span className="text-[#f5d77f] font-semibold shrink-0">{c.pick} ({c.confidence}%)</span>
-                                          </div>
-                                        ))
-                                      ) : (
-                                        <div className="text-[10px] text-gray-400">Réservé VIP &amp; Propriétaire ARON73</div>
-                                      )}
-                                    </div>
-                                  )}
-
-                                  {/* Section CORNERS VIP intégrée aux combinés (API-Football v3 réel uniquement) */}
-                                  <div className="bg-[#101015] border border-[#d4af37]/40 rounded-lg p-2 space-y-1">
-                                    <div className="text-[10px] font-bold text-[#f5d77f] flex items-center justify-between">
-                                      <span>🚩 CORNERS VIP (6.5 → 11.5)</span>
-                                      {!hasVipAccess ? (
-                                        <Lock className="w-3 h-3 text-[#f5d77f]" />
-                                      ) : (
-                                        <span className="text-[8px] font-bold text-gray-300">
-                                          {serverCoupons?.cornersVip?.available ? 'API-Football v3' : 'DONNÉES INDISPONIBLES'}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {Array.isArray(serverCoupons?.corners) && serverCoupons.corners.length > 0 ? (
-                                      hasVipAccess ? (
-                                        serverCoupons.corners.map((c: any) => (
-                                          <div key={`cv_${c.matchId}`} className="text-[10px] text-gray-200 flex items-center justify-between gap-2">
-                                            <span className="truncate">{c.matchName}</span>
-                                            <span className="text-[#f5d77f] font-semibold shrink-0">{c.pick} • {c.reliability}</span>
-                                          </div>
-                                        ))
-                                      ) : (
-                                        <div className="text-[10px] text-gray-400">
-                                          {serverCoupons.corners.length} sélection(s) corners vérifiée(s) — Réservé VIP &amp; ARON73
-                                        </div>
-                                      )
-                                    ) : (
-                                      <div className="text-[9px] text-amber-300/90 leading-snug">
-                                        {serverCoupons?.cornersVip?.reason || 'DONNÉES INDISPONIBLES : aucune statistique réelle API-Football v3 disponible pour les matchs actuels. Zéro pick corners inventé.'}
-                                      </div>
+                                {/* Suivi de performance réel (zéro historique inventé) */}
+                                <div className="bg-[#101015] border border-[#252015] rounded-lg p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[9.5px] font-bold text-[#f5d77f]">✅ Suivi réel des coupons</span>
+                                    {hasVipAccess && (
+                                      <button
+                                        type="button"
+                                        onClick={settleCouponsFromOfficialResults}
+                                        disabled={isSettlingCoupons}
+                                        className="px-2 py-0.5 rounded bg-[#261f0e] border border-[#d4af37]/40 text-[#f5d77f] text-[8.5px] font-bold disabled:opacity-50"
+                                      >
+                                        {isSettlingCoupons ? 'Vérif...' : 'Vérifier résultats'}
+                                      </button>
                                     )}
                                   </div>
+                                  <div className="text-[8.5px] text-gray-300 leading-snug">
+                                    {perf && perf.settledCoupons > 0
+                                      ? `Réglés : ${perf.wonCoupons}G / ${perf.lostCoupons}P (${perf.couponHitRatePct ?? '—'}%, IC95% ${perf.couponHitRateCI95Pct ? `${perf.couponHitRateCI95Pct.low}–${perf.couponHitRateCI95Pct.high}%` : '—'}) • Sélections : ${perf.wonPicks}/${perf.settledPicks} (Brier ${perf.pickBrierScore ?? '—'}) • En attente : ${perf.pendingCoupons}.`
+                                      : `Coupons suivis : ${perf?.totalTrackedCoupons ?? 0} (${perf?.pendingCoupons ?? 0} en attente). Aucun coupon terminé encore — zéro bilan inventé.`}
+                                  </div>
+                                  {settleCouponsNotice && (
+                                    <div className="text-[8.5px] text-[#f5d77f]">{settleCouponsNotice}</div>
+                                  )}
+                                </div>
 
+                                {(securiteItems.length > 0 || duoItems.length > 0 || trioItems.length > 0) && (
                                   <a
                                     href={`https://wa.me/?text=${encodeURIComponent(
                                       [
                                         '👑 DRABO73 VIP PRONOS V4.0.4 — « LA CONFIANCE RESTE »',
-                                        securiteItems.length > 0 ? `\n🛡️ Coupon Sécurité:\n${securiteItems.map((c: any) => `• ${c.matchName} -> ${c.pick}`).join('\n')}` : '',
-                                        hasVipAccess && duoItems.length > 0 ? `\n⭐ Coupon Duo:\n${duoItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.confidence}%)`).join('\n')}` : '',
-                                        hasVipAccess && trioItems.length > 0 ? `\n👑 Coupon Trio:\n${trioItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.confidence}%)`).join('\n')}` : '',
-                                        hasVipAccess && Array.isArray(serverCoupons?.corners) && serverCoupons.corners.length > 0
-                                          ? `\n🚩 CORNERS VIP:\n${serverCoupons.corners.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.reliability})`).join('\n')}`
+                                        '⚠ Probabilités statistiques calibrées (jamais garanties) • Max 3 matchs / coupon.',
+                                        securiteItems.length > 0 ? `\n🛡️ Coupon Sécurité:\n${securiteItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (prob. ${c.probabilityPct ?? c.confidence}%)`).join('\n')}` : '',
+                                        hasVipAccess && duoItems.length > 0 ? `\n⭐ Coupon Duo:\n${duoItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (prob. ${c.probabilityPct ?? c.confidence}%)`).join('\n')}` : '',
+                                        hasVipAccess && trioItems.length > 0 ? `\n👑 Coupon Trio:\n${trioItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (prob. ${c.probabilityPct ?? c.confidence}%)`).join('\n')}` : '',
+                                        hasVipAccess && cornersItems.length > 0
+                                          ? `\n🚩 CORNERS VIP:\n${cornersItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (${c.reliability})`).join('\n')}`
                                           : '',
                                       ].filter(Boolean).join('\n')
                                     )}`}
@@ -6620,8 +6789,8 @@ export default function App() {
                                   >
                                     <span>💬 Partager les Coupons sur WhatsApp</span>
                                   </a>
-                                </div>
-                              )}
+                                )}
+                              </div>
 
                               {safeList.length > 0 && (
                                 <div className="bg-[#17171e] border border-[#2f2716] rounded-xl p-3">

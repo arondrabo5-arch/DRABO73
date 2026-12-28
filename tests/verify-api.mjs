@@ -995,8 +995,27 @@ async function runTests() {
             ? [
                 mkFinished(76001, 2, 516, 'Olympique de Marseille', 511, 'Toulouse FC', 2, 1),
                 mkFinished(76002, 5, 522, 'OGC Nice', 516, 'Olympique de Marseille', 1, 2),
+                mkFinished(76005, 8, 516, 'Olympique de Marseille', 512, 'Stade Brestois 29', 3, 0),
+                mkFinished(76006, 11, 518, 'Montpellier HSC', 516, 'Olympique de Marseille', 0, 2),
+                mkFinished(76007, 14, 516, 'Olympique de Marseille', 529, 'Stade Rennais FC', 2, 0),
+                mkFinished(76008, 17, 546, 'RC Lens', 516, 'Olympique de Marseille', 1, 2),
                 mkFinished(76003, 4, 524, 'Paris Saint-Germain FC', 521, 'Lille OSC', 3, 1),
                 mkFinished(76004, 7, 548, 'AS Monaco FC', 524, 'Paris Saint-Germain FC', 1, 1),
+                mkFinished(76009, 10, 524, 'Paris Saint-Germain FC', 512, 'Stade Brestois 29', 2, 0),
+                mkFinished(76010, 13, 546, 'RC Lens', 524, 'Paris Saint-Germain FC', 0, 2),
+                mkFinished(76011, 16, 524, 'Paris Saint-Germain FC', 511, 'Toulouse FC', 3, 0),
+                mkFinished(76012, 19, 522, 'OGC Nice', 524, 'Paris Saint-Germain FC', 1, 3),
+                mkFinished(76013, 3, 548, 'AS Monaco FC', 511, 'Toulouse FC', 2, 0),
+                mkFinished(76014, 9, 518, 'Montpellier HSC', 548, 'AS Monaco FC', 1, 2),
+                mkFinished(76015, 12, 548, 'AS Monaco FC', 529, 'Stade Rennais FC', 2, 1),
+                mkFinished(76016, 15, 521, 'Lille OSC', 548, 'AS Monaco FC', 0, 1),
+                mkFinished(76017, 18, 548, 'AS Monaco FC', 512, 'Stade Brestois 29', 3, 1),
+                mkFinished(76018, 4, 523, 'Olympique Lyonnais', 518, 'Montpellier HSC', 2, 0),
+                mkFinished(76019, 8, 529, 'Stade Rennais FC', 523, 'Olympique Lyonnais', 1, 2),
+                mkFinished(76020, 12, 523, 'Olympique Lyonnais', 546, 'RC Lens', 1, 0),
+                mkFinished(76021, 16, 511, 'Toulouse FC', 523, 'Olympique Lyonnais', 0, 2),
+                mkFinished(76022, 20, 523, 'Olympique Lyonnais', 522, 'OGC Nice', 2, 1),
+                mkFinished(76023, 24, 521, 'Lille OSC', 523, 'Olympique Lyonnais', 1, 1),
               ]
             : [upcomingMatch, upcomingMatch, duplicateFixtureDiffId, tomorrowMatch, dayPlus3Match],
         }));
@@ -1158,7 +1177,7 @@ async function runTests() {
       assert.equal(hist200Res.status, 200);
       const hist200 = await hist200Res.json();
       assert.equal(hist200.status, 'OK');
-      assert.equal(hist200.matches.length, 4);
+      assert.ok(hist200.matches.length >= 12, `Historique attendu >= 12 matchs finis, reçu ${hist200.matches.length}`);
 
       const analysis200Res = await fetch(`${TOKEN_URL}/api/analyses/77001?refresh=1`);
       assert.equal(analysis200Res.status, 200);
@@ -1215,7 +1234,16 @@ async function runTests() {
       const publicCoupons = assertNoOwnerPrivateContactLeak(publicCouponsRaw, 'GET /api/vip/coupons (public)');
       assert.equal(publicCoupons.couponsUnlocked, false);
       assert.equal(publicCoupons.isOwner, false);
-      assert.equal(publicCoupons.coupons.duo[0]?.locked, true);
+      assert.equal(publicCoupons.maxMatchesPerAutoCoupon, 3);
+      assert.ok(publicCoupons.coupons.securite.length <= 3);
+      assert.ok(publicCoupons.coupons.duo.length <= 2);
+      assert.ok(publicCoupons.coupons.trio.length <= 3);
+      if (publicCoupons.coupons.duo.length > 0) {
+        assert.equal(publicCoupons.coupons.duo[0]?.locked, true);
+      } else {
+        assert.equal(publicCoupons.couponMeta?.duo?.status, 'NO_RELIABLE_SELECTION');
+        assert.ok(publicCoupons.couponMeta?.duo?.refusalReason);
+      }
 
       // Coupons Propriétaire -> débloqués gratuitement à vie sans paiement
       const tokOwnerLogin = await (await fetch(`${COUPONS_URL}/api/owner/verify`, {
@@ -1234,8 +1262,18 @@ async function runTests() {
       assert.equal(ownerCoupons.unlimitedAnalyses, true);
       assert.equal(ownerCoupons.unlimitedCoupons, true);
       assert.equal(ownerCoupons.adsDisabled, true);
-      assert.equal(ownerCoupons.coupons.securite[0]?.locked, false);
-      assert.equal(ownerCoupons.coupons.duo[0]?.locked, false);
+      assert.equal(ownerCoupons.maxMatchesPerAutoCoupon, 3);
+      assert.ok(ownerCoupons.coupons.securite.length <= 3);
+      assert.ok(ownerCoupons.coupons.duo.length <= 2);
+      assert.ok(ownerCoupons.coupons.trio.length <= 3);
+      if (ownerCoupons.coupons.securite.length > 0) {
+        assert.equal(ownerCoupons.coupons.securite[0]?.locked, false);
+      }
+      if (ownerCoupons.coupons.duo.length > 0) {
+        assert.equal(ownerCoupons.coupons.duo[0]?.locked, false);
+      } else {
+        assert.equal(ownerCoupons.couponMeta?.duo?.status, 'NO_RELIABLE_SELECTION');
+      }
 
       // Analyses Propriétaire illimitées (/api/analyses?limit=120 & /api/analyses/77001 avec Bearer)
       const ownerBulkAn = await (await fetch(`${COUPONS_URL}/api/analyses?limit=120`, {
@@ -1273,8 +1311,13 @@ async function runTests() {
       assert.equal(memberCoupons.couponsUnlocked, true);
       assert.equal(memberCoupons.isOwner, false);
       assert.equal(memberCoupons.role, 'USER');
-      assert.equal(memberCoupons.coupons.duo[0]?.locked, false);
-      console.log('PASS 11c: /api/vip/coupons vérifié (Public verrouillé sans fuite, Propriétaire ADMIN_LIFETIME débloqué, Membre X-VIP-Code USER débloqué)');
+      assert.equal(memberCoupons.maxMatchesPerAutoCoupon, 3);
+      if (memberCoupons.coupons.duo.length > 0) {
+        assert.equal(memberCoupons.coupons.duo[0]?.locked, false);
+      } else {
+        assert.equal(memberCoupons.couponMeta?.duo?.status, 'NO_RELIABLE_SELECTION');
+      }
+      console.log('PASS 11c: /api/vip/coupons vérifié (Public verrouillé sans fuite, Propriétaire ADMIN_LIFETIME débloqué, Membre X-VIP-Code USER débloqué, max 3 & refus honnête)');
     } finally {
       couponsProc.kill('SIGKILL');
       couponsProc.stdout?.destroy();

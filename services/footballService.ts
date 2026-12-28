@@ -46,6 +46,29 @@ import {
 let latestLearnedV3Params: LearnedEnsembleParams | null = null;
 let latestLearnedV4Params: LearnedV4MarketParams | null = null;
 let latestLearnedV5Params: LearnedV5Params | null = null;
+let latestV5BacktestSnapshot: {
+  available: boolean;
+  generatedAtUtc: string | null;
+  evaluatedMatches: number;
+  primaryEngineSelected: string | null;
+  calibrationEcePct: number | null;
+  zeroFutureLeakageGuaranteed: boolean;
+  selectedEngineByMarket: Record<string, string> | null;
+  markets: {
+    outcome1N2?: any;
+    doubleChanceBest?: any;
+    overUnder1_5?: any;
+    overUnder2_5?: any;
+    overUnder3_5?: any;
+    btts?: any;
+    firstHalfOver0_5?: any;
+    secondHalfOver0_5?: any;
+  } | null;
+} | null = null;
+
+export function getLatestBacktestCalibrationSnapshot() {
+  return latestV5BacktestSnapshot;
+}
 
 if (typeof dns.setDefaultResultOrder === 'function') {
   dns.setDefaultResultOrder('ipv4first');
@@ -4898,6 +4921,7 @@ export function generateStatisticalAnalysis(
       matchId: match.id,
       matchName: `${homeName} vs ${awayName}`,
       competition: match.competition?.name || 'Compétition Officielle',
+      competitionCode: String(match.competition?.code || '').trim().toUpperCase() || null,
       utcDate: match.utcDate,
       source: 'football-data.org V4',
       updatedAtUtc,
@@ -5268,6 +5292,7 @@ export function generateStatisticalAnalysis(
     matchId: match.id,
     matchName: `${homeName} vs ${awayName}`,
     competition: match.competition?.name || 'Compétition Officielle',
+    competitionCode: String(match.competition?.code || '').trim().toUpperCase() || null,
     utcDate: match.utcDate,
     source: 'football-data.org V4',
     updatedAtUtc,
@@ -6982,6 +7007,35 @@ export async function getModelBacktestReport(options: { bypassCache?: boolean; c
     const v5Backtest = runMultiWindowV5Backtest(combined);
     if (v5Backtest.learnedParams.learnedFromData) {
       latestLearnedV5Params = v5Backtest.learnedParams;
+    }
+    const v5Rep = v5Backtest.comparison?.V5;
+    const primaryId = v5Backtest.comparison?.primaryEngineSelected || 'V3';
+    const refRep = (v5Backtest.comparison as any)?.[primaryId] ?? v5Rep;
+    if (v5Rep && Number(v5Backtest.evaluatedMultiWindowTestMatches || 0) >= 30) {
+      const sel = v5Backtest.comparison?.selectedEngineByMarket;
+      const pickRep = (key: string) => {
+        const eng = sel ? (sel as any)[key] : null;
+        return (eng && (v5Backtest.comparison as any)?.[eng]) || v5Rep;
+      };
+      latestV5BacktestSnapshot = {
+        available: true,
+        generatedAtUtc: v5Backtest.generatedAtUtc,
+        evaluatedMatches: Number(v5Backtest.evaluatedMultiWindowTestMatches || 0),
+        primaryEngineSelected: primaryId,
+        calibrationEcePct: v5Rep.calibrationEcePct ?? refRep?.calibrationEcePct ?? null,
+        zeroFutureLeakageGuaranteed: Boolean(v5Backtest.zeroFutureLeakageGuaranteed),
+        selectedEngineByMarket: sel ? { ...sel } : null,
+        markets: {
+          outcome1N2: pickRep('outcome1N2').outcome1N2,
+          doubleChanceBest: pickRep('doubleChance').doubleChanceBest,
+          overUnder1_5: pickRep('overUnder1_5').overUnder1_5,
+          overUnder2_5: pickRep('overUnder2_5').overUnder2_5,
+          overUnder3_5: pickRep('overUnder3_5').overUnder3_5,
+          btts: pickRep('btts').btts,
+          firstHalfOver0_5: pickRep('firstHalfOver0_5').firstHalfOver0_5,
+          secondHalfOver0_5: pickRep('secondHalfOver0_5').secondHalfOver0_5,
+        },
+      };
     }
     const payload = {
       ...report,

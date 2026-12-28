@@ -11,6 +11,15 @@ import * as footballService from './services/footballService.ts';
 import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import * as burkinaFasoService from './services/burkinaFasoService.ts';
 import {
+  VIP_COUPON_ENGINE_VERSION,
+  MAX_AUTO_COUPON_MATCHES,
+  buildStrengthenedVipCoupons,
+  buildTrackedCouponRecord,
+  computeCouponPerformanceStats,
+  settleTrackedCoupons,
+  type TrackedCouponRecord,
+} from './services/vipCouponEngine.ts';
+import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
   consumeOAuthState,
@@ -604,6 +613,7 @@ function loadVipStore(): {
   subscriptions: SubscriptionRequest[];
   vipUsers: VipUserRecord[];
   publishedCoupons: PublishedVipCoupon[];
+  trackedCoupons: TrackedCouponRecord[];
 } {
   try {
     if (fs.existsSync(VIP_STORE_FILE)) {
@@ -612,12 +622,13 @@ function loadVipStore(): {
         subscriptions: Array.isArray(parsed?.subscriptions) ? parsed.subscriptions : [],
         vipUsers: Array.isArray(parsed?.vipUsers) ? parsed.vipUsers : [],
         publishedCoupons: Array.isArray(parsed?.publishedCoupons) ? parsed.publishedCoupons : [],
+        trackedCoupons: Array.isArray(parsed?.trackedCoupons) ? parsed.trackedCoupons : [],
       };
     }
   } catch {
     // Ignorer fichier corrompu
   }
-  return { subscriptions: [], vipUsers: [], publishedCoupons: [] };
+  return { subscriptions: [], vipUsers: [], publishedCoupons: [], trackedCoupons: [] };
 }
 
 function saveVipStore() {
@@ -629,7 +640,7 @@ function saveVipStore() {
     const tmpTarget = `${VIP_STORE_FILE}.tmp.${process.pid}`;
     fs.writeFileSync(
       tmpTarget,
-      JSON.stringify({ subscriptions, vipUsers, publishedCoupons }, null, 2),
+      JSON.stringify({ subscriptions, vipUsers, publishedCoupons, trackedCoupons }, null, 2),
       { encoding: 'utf8', mode: 0o600 }
     );
     fs.renameSync(tmpTarget, VIP_STORE_FILE);
@@ -666,6 +677,52 @@ const initialVipStore = loadVipStore();
 const subscriptions: SubscriptionRequest[] = initialVipStore.subscriptions;
 const vipUsers: VipUserRecord[] = initialVipStore.vipUsers;
 const publishedCoupons: PublishedVipCoupon[] = initialVipStore.publishedCoupons;
+const trackedCoupons: TrackedCouponRecord[] = initialVipStore.trackedCoupons;
+
+let backtestWarmInFlight = false;
+function maybeWarmBacktestCalibrationInBackground() {
+  if (process.env.NODE_ENV === 'test' || backtestWarmInFlight) return;
+  const current = footballService.getLatestBacktestCalibrationSnapshot();
+  if (current?.available) return;
+  backtestWarmInFlight = true;
+  footballService.getModelBacktestReport({ bypassCache: false })
+    .catch(() => {})
+    .finally(() => {
+      backtestWarmInFlight = false;
+    });
+}
+
+function persistCouponSnapshots(
+  dateKey: string,
+  internalSnapshots: { securite: any[]; duo: any[]; trio: any[] },
+  backtestAvailable: boolean,
+) {
+  let changed = false;
+  const entries: Array<{ category: TrackedCouponRecord['category']; title: string; picks: any[] }> = [
+    { category: 'SECURITE', title: `Coupon Sécurité ${dateKey}`, picks: internalSnapshots.securite || [] },
+    { category: 'DUO', title: `Coupon Duo ${dateKey}`, picks: internalSnapshots.duo || [] },
+    { category: 'TRIO', title: `Coupon Trio ${dateKey}`, picks: internalSnapshots.trio || [] },
+  ];
+  for (const e of entries) {
+    const rec = buildTrackedCouponRecord({
+      category: e.category,
+      title: e.title,
+      dateKey,
+      picks: e.picks,
+      backtestAvailable,
+    });
+    if (!rec) continue;
+    if (!trackedCoupons.some((existing) => existing.signature === rec.signature)) {
+      trackedCoupons.unshift(rec);
+      changed = true;
+    }
+  }
+  if (trackedCoupons.length > 300) {
+    trackedCoupons.splice(300);
+    changed = true;
+  }
+  if (changed) saveVipStore();
+}
 
 // ================= API ROUTES =================
 
@@ -938,6 +995,27 @@ app.get('/api/matches', async (req, res) => {
       success: false,
       error: 'SERVER_ERROR',
       message: err?.message || 'Erreur lors de la récupération des matchs',
+      matches: []
+    });
+  }
+});
+
+/**
+ * Alias explicite pour les matchs réels du jour (/api/matches/today)
+ * Placé AVANT /api/matches/:id pour éviter HTTP 400 INVALID_MATCH_ID sur "today".
+ */
+app.get('/api/matches/today', async (req, res) => {
+  try {
+    const result = await footballService.getRealMatches({ ...req.query, date: undefined });
+    return sendMatchesJson(res, result, '/api/matches/today');
+  } catch (err: any) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/json; charset=utf-8');
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de la récupération des matchs du jour',
       matches: []
     });
   }
@@ -1710,42 +1788,9 @@ app.get('/api/vip/coupons', async (req, res) => {
       return sendApiError(res, bulk.httpStatus || 503, bulk);
     }
 
-    const pickBestDoubleChance = (a: any): string => {
-      const p1x = parseInt(String(a.doubleChance?.choice1X?.estimatedProbability || '0'), 10) || 0;
-      const px2 = parseInt(String(a.doubleChance?.choiceX2?.estimatedProbability || '0'), 10) || 0;
-      return px2 > p1x ? a.doubleChance.choiceX2.label : a.doubleChance.choice1X.label;
-    };
-
-    const qualified = (bulk.analyses || [])
-      .filter((a: any) => !a.insufficientData && a.doubleChance)
-      .sort((a: any, b: any) => Number(b.confidence?.percentage || 0) - Number(a.confidence?.percentage || 0));
-
-    const securite = qualified.slice(0, isOwner ? 3 : 2).map((a: any) => ({
-      matchId: a.matchId,
-      matchName: a.matchName,
-      competition: a.competition,
-      pick: pickBestDoubleChance(a),
-      confidence: a.confidence?.percentage || 0,
-      locked: false
-    }));
-
-    const duo = qualified.slice(0, 2).map((a: any) => ({
-      matchId: a.matchId,
-      matchName: a.matchName,
-      competition: a.competition,
-      pick: isUnlocked ? (a.exactScoresEstimated?.[0]?.score || pickBestDoubleChance(a)) : 'VIP REQUIS',
-      confidence: a.confidence?.percentage || 0,
-      locked: !isUnlocked
-    }));
-
-    const trio = qualified.slice(0, 3).map((a: any) => ({
-      matchId: a.matchId,
-      matchName: a.matchName,
-      competition: a.competition,
-      pick: isUnlocked ? pickBestDoubleChance(a) : 'VIP REQUIS',
-      confidence: a.confidence?.percentage || 0,
-      locked: !isUnlocked
-    }));
+    // Lancer le réchauffement du backtest chronologique en arrière-plan s'il n'est pas encore prêt
+    maybeWarmBacktestCalibrationInBackground();
+    const backtestSnapshot = footballService.getLatestBacktestCalibrationSnapshot();
 
     // CORNERS VIP : strictement basé sur les matchs réels avec cornersData.available === true (API-Football v3)
     const cornersReliabilityRank = (rel: string): number => {
@@ -1765,24 +1810,12 @@ app.get('/api/vip/coupons', async (req, res) => {
         if (!supported.includes(lineVal)) continue;
         const overPct = Number(l?.overPct ?? 0);
         const underPct = Number(l?.underPct ?? 0);
-        if (!best || overPct > best.probabilityPct) {
-          if (overPct >= 55 && overPct >= underPct && lineVal <= 9.5) {
-            best = { pick: `Plus de ${lineVal} corners`, line: lineVal, side: 'OVER', probabilityPct: overPct };
-          }
+        if ((!best || overPct > best.probabilityPct) && overPct >= 58 && overPct >= underPct && lineVal <= 9.5) {
+          best = { pick: `Plus de ${lineVal} corners`, line: lineVal, side: 'OVER', probabilityPct: overPct };
         }
-        if (!best || underPct > best.probabilityPct) {
-          if (underPct >= 55 && underPct > overPct && lineVal >= 8.5) {
-            best = { pick: `Moins de ${lineVal} corners`, line: lineVal, side: 'UNDER', probabilityPct: underPct };
-          }
+        if ((!best || underPct > best.probabilityPct) && underPct >= 58 && underPct > overPct && lineVal >= 8.5) {
+          best = { pick: `Moins de ${lineVal} corners`, line: lineVal, side: 'UNDER', probabilityPct: underPct };
         }
-      }
-      if (!best) {
-        const mid = lines.find((x: any) => Number(x?.line) === 8.5) || lines[0];
-        const ov = Number(mid?.overPct ?? 0);
-        const un = Number(mid?.underPct ?? 0);
-        best = ov >= un
-          ? { pick: `Plus de ${mid.line} corners`, line: Number(mid.line), side: 'OVER', probabilityPct: ov }
-          : { pick: `Moins de ${mid.line} corners`, line: Number(mid.line), side: 'UNDER', probabilityPct: un };
       }
       return best;
     };
@@ -1793,45 +1826,26 @@ app.get('/api/vip/coupons', async (req, res) => {
         const bestCorner = pickBestCornerMarket(a.cornersData);
         return { a, bestCorner, rRank: cornersReliabilityRank(a.cornersData.reliability) };
       })
-      .filter((x: any) => x.bestCorner !== null)
+      .filter((x: any): x is { a: any; bestCorner: { pick: string; line: number; side: 'OVER' | 'UNDER'; probabilityPct: number }; rRank: number } => x.bestCorner !== null)
       .sort((x: any, y: any) => {
         if (x.rRank !== y.rRank) return x.rRank - y.rRank;
         return Number(y.bestCorner.probabilityPct) - Number(x.bestCorner.probabilityPct);
       });
 
-    const cornersCoupons = cornersEligible.slice(0, 3).map(({ a, bestCorner }: any) => ({
-      matchId: a.matchId,
-      matchName: a.matchName,
-      competition: a.competition,
-      market: 'CORNERS',
-      line: bestCorner.line,
-      side: bestCorner.side,
-      expectedTotal: a.cornersData.expectedCorners?.total ?? null,
-      expectedHome: a.cornersData.expectedCorners?.home ?? null,
-      expectedAway: a.cornersData.expectedCorners?.away ?? null,
-      probabilityPct: isUnlocked ? bestCorner.probabilityPct : null,
-      reliability: a.cornersData.reliability || 'Modérée',
-      firstHalfStatus: a.cornersData.firstHalfCorners?.statusLabel || 'Données insuffisantes',
-      pick: isUnlocked ? `${bestCorner.pick} (${bestCorner.probabilityPct.toFixed(1)}%)` : 'VIP REQUIS',
-      confidence: Math.round(bestCorner.probabilityPct),
-      locked: !isUnlocked
-    }));
+    const built = buildStrengthenedVipCoupons({
+      analyses: bulk.analyses || [],
+      cornersEligible,
+      backtestSnapshot,
+      isOwner,
+      isUnlocked,
+    });
 
-    // Intégration prudente d'une sélection corners vérifiée dans le combiné Trio si fiabilité élevée/modérée
-    const verifiedCornerForCombo = cornersEligible.find((x: any) => x.rRank <= 2 && Number(x.bestCorner.probabilityPct) >= 60);
-    if (verifiedCornerForCombo && !trio.some((t: any) => t.matchId === verifiedCornerForCombo.a.matchId)) {
-      const vc = verifiedCornerForCombo;
-      trio.push({
-        matchId: vc.a.matchId,
-        matchName: vc.a.matchName,
-        competition: vc.a.competition,
-        market: 'CORNERS',
-        pick: isUnlocked ? `${vc.bestCorner.pick} (${vc.bestCorner.probabilityPct.toFixed(1)}%)` : 'VIP REQUIS',
-        confidence: Math.round(vc.bestCorner.probabilityPct),
-        locked: !isUnlocked
-      } as any);
+    const todayKey = getOuagaDateKeyNow();
+    if (isUnlocked) {
+      persistCouponSnapshots(todayKey, built._internalSnapshots, Boolean(backtestSnapshot?.available));
     }
 
+    const cornersCoupons = built.coupons.corners;
     const cornersProviderMeta = footballService.getCornersProviderStatus();
     const cornersReasonCode = cornersCoupons.length > 0
       ? null
@@ -1851,13 +1865,13 @@ app.get('/api/vip/coupons', async (req, res) => {
       provider: cornersProviderMeta.configured ? 'API-Football v3' : null,
       providerConfigured: cornersProviderMeta.configured,
       supportedLines: [6.5, 7.5, 8.5, 9.5, 10.5, 11.5],
+      maxMatches: MAX_AUTO_COUPON_MATCHES,
       reasonCode: cornersReasonCode,
       reason: cornersReason,
       locked: !isUnlocked,
       picks: cornersCoupons
     };
 
-    const todayKey = getOuagaDateKeyNow();
     const mappedPublished = publishedCoupons.map((c) => {
       const locked = !isUnlocked && c.category !== 'SECURITE';
       return {
@@ -1874,9 +1888,13 @@ app.get('/api/vip/coupons', async (req, res) => {
       };
     });
 
+    const performanceSummary = computeCouponPerformanceStats(trackedCoupons);
+
     return res.json({
       status: 'OK',
       success: true,
+      couponEngineVersion: VIP_COUPON_ENGINE_VERSION,
+      maxMatchesPerAutoCoupon: MAX_AUTO_COUPON_MATCHES,
       role: isOwner ? 'ADMIN' : 'USER',
       badgeLabel: isOwner ? 'ADMIN' : activeVipMember ? 'VIP' : 'FREE',
       vipLabel: isOwner ? 'VIP ILLIMITÉ' : activeVipMember ? 'PASS VIP ACTIF' : 'PUBLIC',
@@ -1897,11 +1915,16 @@ app.get('/api/vip/coupons', async (req, res) => {
       noAds: isOwner,
       ...(isOwner ? { ownerWalletPhone: OWNER_WALLET_PHONE, autoPaymentTriggered: false } : {}),
       coupons: {
-        securite,
-        duo,
-        trio,
+        securite: built.coupons.securite,
+        duo: built.coupons.duo,
+        trio: built.coupons.trio,
         corners: cornersCoupons
       },
+      couponMeta: built.couponMeta,
+      marketReliability: built.marketReliability,
+      rejectedSummary: built.rejectedSummary,
+      backtestSource: built.backtestSource,
+      performanceSummary,
       cornersVip,
       publishedCoupons: mappedPublished,
       publishedTodayCount: publishedCoupons.filter((c) => c.dateKey === todayKey).length,
@@ -1912,6 +1935,89 @@ app.get('/api/vip/coupons', async (req, res) => {
       status: 'ERROR',
       success: false,
       message: err.message || 'Erreur lors de la génération des coupons réels'
+    });
+  }
+});
+
+/**
+ * Bilan réel des coupons VIP suivis et réglés uniquement sur matchs officiels FINISHED
+ */
+app.get('/api/vip/coupons/performance', (req, res) => {
+  const ownerSession = verifyOwnerBearerToken(req);
+  const isOwner = Boolean(ownerSession);
+  const headerVipCode = String(req.headers['x-vip-code'] || '').trim();
+  const activeVipMember = !isOwner && headerVipCode ? findActiveVipUserByCode(headerVipCode) : null;
+  const isUnlocked = isOwner || Boolean(activeVipMember);
+  const stats = computeCouponPerformanceStats(trackedCoupons);
+  const limitRaw = Number(req.query.limit || 25);
+  const limit = Number.isFinite(limitRaw) && limitRaw >= 1 && limitRaw <= 100 ? Math.floor(limitRaw) : 25;
+  const recentCoupons = trackedCoupons.slice(0, limit).map((c) => ({
+    ...c,
+    picks: !isUnlocked && c.category !== 'SECURITE' && c.status === 'PENDING'
+      ? c.picks.map((p) => ({
+          matchId: p.matchId,
+          matchName: p.matchName,
+          competition: p.competition,
+          utcDate: p.utcDate,
+          marketGroup: p.marketGroup,
+          pick: 'VIP REQUIS',
+          actualResult: p.actualResult,
+        }))
+      : c.picks,
+  }));
+  return res.json({
+    status: 'OK',
+    success: true,
+    engineVersion: VIP_COUPON_ENGINE_VERSION,
+    maxMatchesPerAutoCoupon: MAX_AUTO_COUPON_MATCHES,
+    performance: stats,
+    trackedCoupons: recentCoupons,
+    source: 'Règlement réel exclusivement sur matchs officiels status === FINISHED (Zéro historique inventé)'
+  });
+});
+
+/**
+ * Vérifie et règle les coupons VIP en attente à partir des matchs officiellement terminés
+ */
+app.post('/api/vip/coupons/settle', async (req, res) => {
+  try {
+    const ownerSession = verifyOwnerBearerToken(req);
+    const isOwner = Boolean(ownerSession);
+    const headerVipCode = String(req.headers['x-vip-code'] || '').trim();
+    const activeVipMember = !isOwner && headerVipCode ? findActiveVipUserByCode(headerVipCode) : null;
+    if (!isOwner && !activeVipMember) {
+      return res.status(401).json({
+        status: 'ERROR',
+        success: false,
+        error: 'UNAUTHORIZED',
+        message: 'Accès réservé aux membres VIP ou à ADMIN ARON73 pour déclencher le règlement officiel.'
+      });
+    }
+    const hist = await footballService.getHistoryMatches({ bypassCache: req.query.refresh === '1' });
+    if (hist.status === 'ERROR') {
+      return sendApiError(res, hist.httpStatus || 503, hist);
+    }
+    const finished = (hist.matches || []).filter((m: any) => m && m.status === 'FINISHED');
+    const result = settleTrackedCoupons(trackedCoupons, finished);
+    if (result.updatedCount > 0 || result.settledPicksCount > 0) {
+      saveVipStore();
+    }
+    return res.json({
+      status: 'OK',
+      success: true,
+      updatedCoupons: result.updatedCount,
+      settledPicks: result.settledPicksCount,
+      finishedMatchesScanned: finished.length,
+      performance: computeCouponPerformanceStats(trackedCoupons),
+      message: result.settledPicksCount > 0
+        ? `${result.settledPicksCount} sélection(s) réglée(s) sur ${result.updatedCount} coupon(s) à partir des scores officiels.`
+        : 'Aucun nouveau match officiel terminé à régler pour les coupons enregistrés.'
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      message: err?.message || 'Erreur lors du règlement réel des coupons'
     });
   }
 });
