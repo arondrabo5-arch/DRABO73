@@ -2635,9 +2635,11 @@ export default function App() {
         });
         if (forceRefresh) todayParamsInitial.set('refresh', '1');
 
+        const upcomingParams = new URLSearchParams({ days: '10' });
+        if (forceRefresh) upcomingParams.set('refresh', '1');
         const [upSettled, todaySettled] = await Promise.allSettled([
           fetchWithRetry(
-            `${base}/api/matches/upcoming${refreshQuery}`,
+            `${base}/api/matches/upcoming?${upcomingParams.toString()}`,
             { headers: { Accept: 'application/json' } },
             35000,
             800
@@ -3423,8 +3425,7 @@ export default function App() {
           getCompetitionPriority(b.competition?.code, b.competition?.name);
         if (pDiff !== 0) return pDiff;
         return new Date(a.utcDate).getTime() - new Date(b.utcDate).getTime();
-      })
-      .slice(0, 20);
+      });
   }, [matches, selectedDateFilter, todayOuagaKey]);
 
   // Authentification Propriétaire sécurisée côté serveur (POST /api/vip/owner-verify)

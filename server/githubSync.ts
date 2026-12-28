@@ -326,8 +326,8 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.4 — 68 fichiers (versionCode 14), optimisation réseau Infinix Android 12 (cache disque, gzip/keep-alive, requêtes parallèles, délais 10s/18s, diagnostic DNS/SSL) & SafeJson'
-      : 'DRABO73 V4.0.4 — Moteur Poisson + Dixon-Coles V2, /api/vip/ranking, /api/backtest, FIFA, Corners, Orange Money/Wave & workflow APK V4.0.4 corrigé';
+      ? 'DRABO73-ANDROID V4.0.4 — 68 fichiers (versionCode 14), affichage intégral matchs 10j (bulkLimit 250, défaut Toutes, 0 limite 3), coupons auto max 3 & sync Render'
+      : 'DRABO73 V4.0.4 — Matchs 10j complets (/api/matches/today + ?days=10), coupons VIP renforcés max 3, suivi réel & sync GitHub/Render';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 
   // 1. Vérifie que le dépôt EXISTE et que l'utilisateur a les droits d'écriture (ne crée JAMAIS de nouveau dépôt)

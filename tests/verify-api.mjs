@@ -3463,18 +3463,20 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(strings404.includes('Version 4.0.4'), 'strings.xml V4.0.4 doit afficher Version 4.0.4');
     const repo404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
     assert.ok(!repo404.includes('.getAsJsonObject(') && !repo404.includes('.getAsJsonArray('), 'PronoRepository.kt v4.0.4 ne doit contenir aucun appel Gson non sécurisé');
-    for (const marker of ['GZIPInputStream', 'DISK_CACHE_STALE_MAX_MS', 'UnknownHostException', 'SSLException', 'parallelFetchPool', 'bulkLimit = matchesArray.size().coerceIn(30, 80)', 'loadDiskCachedMatches()', 'saveUpcomingDiskCache(']) {
+    for (const marker of ['GZIPInputStream', 'DISK_CACHE_STALE_MAX_MS', 'UnknownHostException', 'SSLException', 'parallelFetchPool', 'bulkLimit = matchesArray.size().coerceIn(30, 250)', '?days=10', 'maxMatchesPerAutoCoupon', 'loadDiskCachedMatches()', 'saveUpcomingDiskCache(']) {
       assert.ok(repo404.includes(marker), `PronoRepository.kt v4.0.4 doit inclure ${marker}`);
     }
     const splash404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/SplashActivity.kt'], { encoding: 'utf8' });
     assert.ok(splash404.includes('300') && splash404.includes('loadDiskCachedMatches') && splash404.includes('warmUpRenderConnection'), 'SplashActivity.kt v4.0.4 doit ouvrir vite (300ms) avec préchargement non bloquant');
     const frag404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
     assert.ok(frag404.includes('loadDiskCachedMatches') && frag404.includes('300_000L'), 'PronosFragment.kt v4.0.4 doit afficher le cache disque instantanément et rafraîchir toutes les 5 min');
+    assert.ok(frag404.includes('selectedDateKey = null') && !frag404.includes(').take(6)'), 'PronosFragment.kt v4.0.4 doit afficher toutes les dates par défaut sans limite .take(6)');
+    assert.ok(frag404.includes('flatMap { it.matches }.take(3)'), 'PronosFragment.kt v4.0.4 doit limiter chaque coupon auto à 3 matchs maximum');
     const adapter404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     assert.ok(adapter404.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.4 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
     assert.ok(wf404.includes('GZIPInputStream') && wf404.includes('DISK_CACHE_STALE_MAX_MS') && wf404.includes('UnknownHostException') && wf404.includes('SSLException'), 'public/android-apk.yml doit vérifier les marqueurs réseau v4.0.4');
     assert.ok(wf404.includes("          python3 - <<'PY'") && !wf404.includes('\nimport os, sys\n'), 'public/android-apk.yml doit indenter le bloc Python à 10 espaces (YAML valide)');
-    console.log(`PASS 31: DRABO73-ANDROID-V4.0.4.zip vérifié (${and404List.length} fichiers, versionCode 14 / v4.0.4, cache disque, gzip/keep-alive, parallèle, délais 10s/18s, DNS/SSL, Splash 300ms, workflow YAML valide)`);
+    console.log(`PASS 31: DRABO73-ANDROID-V4.0.4.zip vérifié (${and404List.length} fichiers, versionCode 14 / v4.0.4, matchs 10j complets, bulkLimit 250, défaut Toutes, 0 .take(6), coupons auto max 3, cache disque, gzip/keep-alive, workflow YAML valide)`);
 
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {
