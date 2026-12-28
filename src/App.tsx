@@ -2576,7 +2576,7 @@ export default function App() {
 
         const [upSettled, todaySettled] = await Promise.allSettled([
           fetchWithRetry(
-            `${base}/api/matches/upcoming${refreshQuery}`,
+            `${base}/api/matches/upcoming?days=20${forceRefresh ? '&refresh=1' : ''}`,
             { headers: { Accept: 'application/json' } },
             35000,
             800
