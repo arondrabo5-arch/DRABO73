@@ -1579,6 +1579,76 @@ function formatDateChipDisplay(dateKey: string, todayKey: string): { top: string
   };
 }
 
+function formatDateSectionHeader(dateKey: string, todayKey: string): string {
+  const shortDate = `${dateKey.slice(8, 10)}/${dateKey.slice(5, 7)}`;
+  if (dateKey === todayKey) return `AUJOURD'HUI • ${shortDate}`;
+  if (dateKey === addDaysToDateKey(todayKey, 1)) return `DEMAIN • ${shortDate}`;
+  if (dateKey === addDaysToDateKey(todayKey, -1)) return `HIER • ${shortDate}`;
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  const fullDays = ['DIMANCHE', 'LUNDI', 'MARDI', 'MERCREDI', 'JEUDI', 'VENDREDI', 'SAMEDI'];
+  return `${fullDays[dt.getUTCDay()] || 'JOUR'} • ${shortDate}`;
+}
+
+interface LeagueGroupEntry {
+  name: string;
+  emblem?: string;
+  code?: string;
+  items: RealMatch[];
+}
+
+interface DateGroupEntry {
+  dateKey: string;
+  label: string;
+  totalCount: number;
+  leagues: LeagueGroupEntry[];
+}
+
+function groupMatchesByDateAndLeague(items: RealMatch[], todayKey: string): DateGroupEntry[] {
+  const byDate = new Map<string, RealMatch[]>();
+  for (const m of items) {
+    const dk = getMatchOuagaDateKey(m) || todayKey;
+    const list = byDate.get(dk);
+    if (list) list.push(m);
+    else byDate.set(dk, [m]);
+  }
+  const allKeys = Array.from(byDate.keys());
+  const futureOrToday = allKeys.filter((k) => k >= todayKey).sort((a, b) => a.localeCompare(b));
+  const past = allKeys.filter((k) => k < todayKey).sort((a, b) => b.localeCompare(a));
+  const orderedKeys = [...futureOrToday, ...past];
+
+  return orderedKeys.map((dk) => {
+    const dayMatches = (byDate.get(dk) || []).slice().sort((a, b) => {
+      const ta = new Date(a.utcDate).getTime();
+      const tb = new Date(b.utcDate).getTime();
+      return ta - tb;
+    });
+    const leagueMap = new Map<string, LeagueGroupEntry>();
+    for (const m of dayMatches) {
+      const key = m.competition?.name || 'Compétition Officielle';
+      const existing = leagueMap.get(key);
+      if (existing) existing.items.push(m);
+      else {
+        leagueMap.set(key, {
+          name: key,
+          emblem: m.competition?.emblem,
+          code: m.competition?.code,
+          items: [m]
+        });
+      }
+    }
+    const leagues = Array.from(leagueMap.values()).sort(
+      (a, b) => getCompetitionPriority(a.code, a.name) - getCompetitionPriority(b.code, b.name)
+    );
+    return {
+      dateKey: dk,
+      label: formatDateSectionHeader(dk, todayKey),
+      totalCount: dayMatches.length,
+      leagues
+    };
+  });
+}
+
 function getCompetitionPriority(code?: string, name?: string): number {
   const c = String(code || '').toUpperCase();
   const n = String(name || '').toLowerCase();
@@ -4451,25 +4521,12 @@ export default function App() {
                           ? allHomeMatches
                           : allHomeMatches.filter((m) => getMatchOuagaDateKey(m) === selectedDateFilter);
 
-                      const groupedHomeLeagues = new Map<string, { name: string; emblem?: string; code?: string; items: RealMatch[] }>();
                       const homeSliceLimit = Math.max(250, dateFilteredHome.length);
-                      for (const m of dateFilteredHome.slice(0, homeSliceLimit)) {
-                        const key = m.competition?.name || 'Compétition Officielle';
-                        const existing = groupedHomeLeagues.get(key);
-                        if (existing) {
-                          existing.items.push(m);
-                        } else {
-                          groupedHomeLeagues.set(key, {
-                            name: key,
-                            emblem: m.competition?.emblem,
-                            code: m.competition?.code,
-                            items: [m]
-                          });
-                        }
-                      }
-                      const leagueSections = Array.from(groupedHomeLeagues.values()).sort(
-                        (a, b) => getCompetitionPriority(a.code, a.name) - getCompetitionPriority(b.code, b.name)
+                      const homeDateGroups = groupMatchesByDateAndLeague(
+                        dateFilteredHome.slice(0, homeSliceLimit),
+                        todayOuagaKey
                       );
+                      const leagueSections = homeDateGroups.flatMap((dg) => dg.leagues);
 
                       return (
                         <div className="p-3 space-y-3.5">
@@ -4659,9 +4716,11 @@ export default function App() {
                           <section className="space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider truncate">
-                                {selectedDateFilter === todayOuagaKey
+                                {selectedDateFilter === 'ALL'
+                                  ? 'Calendrier par date (Africa/Ouagadougou)'
+                                  : selectedDateFilter === todayOuagaKey
                                   ? 'Matchs du jour (Africa/Ouagadougou)'
-                                  : 'Calendrier (Africa/Ouagadougou)'}
+                                  : `Matchs du ${formatDateChipDisplay(selectedDateFilter, todayOuagaKey).bottom} (GMT)`}
                               </span>
                               <div className="flex items-center gap-1.5 shrink-0">
                                 <span className="text-[9px] text-[#d4af37] font-semibold tabular-nums">
@@ -4679,6 +4738,18 @@ export default function App() {
                               </div>
                             </div>
                             <div className="flex gap-1.5 overflow-x-auto pb-1">
+                              <button
+                                type="button"
+                                onClick={() => selectDateTab('ALL')}
+                                className={`shrink-0 px-3 py-1.5 rounded-xl border text-center transition-all min-h-[42px] flex flex-col items-center justify-center ${
+                                  selectedDateFilter === 'ALL'
+                                    ? 'bg-[#d4af37] text-black border-[#f5d77f] font-black'
+                                    : 'bg-[#14141c] text-gray-300 border-[#2b2516]'
+                                }`}
+                              >
+                                <span className="text-[9px] leading-none font-bold">TOUTES</span>
+                                <span className="text-[10px] leading-tight tabular-nums">{allHomeMatches.length}</span>
+                              </button>
                               {homeAvailableDateKeys.map((dk) => {
                                 const lbl = formatDateChipDisplay(dk, todayOuagaKey);
                                 const isSel = selectedDateFilter === dk;
@@ -4699,18 +4770,6 @@ export default function App() {
                                   </button>
                                 );
                               })}
-                              <button
-                                type="button"
-                                onClick={() => selectDateTab('ALL')}
-                                className={`shrink-0 px-3 py-1.5 rounded-xl border text-center transition-all min-h-[42px] flex flex-col items-center justify-center ${
-                                  selectedDateFilter === 'ALL'
-                                    ? 'bg-[#d4af37] text-black border-[#f5d77f] font-black'
-                                    : 'bg-[#14141c] text-gray-300 border-[#2b2516]'
-                                }`}
-                              >
-                                <span className="text-[9px] leading-none font-bold">TOUTES</span>
-                                <span className="text-[10px] leading-tight tabular-nums">{allHomeMatches.length}</span>
-                              </button>
                             </div>
                           </section>
 
@@ -4824,15 +4883,25 @@ export default function App() {
                                 })()}
                               </div>
                             ) : (
-                              leagueSections.map((group) => (
-                                <div key={`home_grp_${group.name}`} className="bg-[#121218] border border-[#282216] rounded-2xl overflow-hidden">
-                                  <div className="bg-[#18150f] border-b border-[#2b2416] px-3 py-2 flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2 min-w-0">
-                                      <LeagueEmblem name={group.name} emblem={group.emblem} />
-                                      <span className="text-[11px] font-black text-[#f5d77f] truncate">{group.name}</span>
-                                    </div>
-                                    <span className="text-[9px] text-gray-400 font-mono shrink-0 tabular-nums">{group.items.length}</span>
+                              homeDateGroups.map((dateGroup) => (
+                                <div key={`home_date_${dateGroup.dateKey}`} className="space-y-2.5">
+                                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#241d0d] to-[#14141b] border border-[#d4af37]/45">
+                                    <span className="text-[10px] font-black text-[#f5d77f] uppercase tracking-wider">
+                                      {dateGroup.label}
+                                    </span>
+                                    <span className="text-[9px] font-mono font-bold text-[#d4af37] tabular-nums shrink-0">
+                                      {dateGroup.totalCount} match{dateGroup.totalCount > 1 ? 's' : ''}
+                                    </span>
                                   </div>
+                                  {dateGroup.leagues.map((group) => (
+                                    <div key={`home_grp_${dateGroup.dateKey}_${group.name}`} className="bg-[#121218] border border-[#282216] rounded-2xl overflow-hidden">
+                                      <div className="bg-[#18150f] border-b border-[#2b2416] px-3 py-2 flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <LeagueEmblem name={group.name} emblem={group.emblem} />
+                                          <span className="text-[11px] font-black text-[#f5d77f] truncate">{group.name}</span>
+                                        </div>
+                                        <span className="text-[9px] text-gray-400 font-mono shrink-0 tabular-nums">{group.items.length}</span>
+                                      </div>
 
                                   <div className="divide-y divide-[#221e14]">
                                     {group.items.map((m) => {
@@ -4926,7 +4995,9 @@ export default function App() {
                                         </div>
                                       );
                                     })}
-                                  </div>
+                                      </div>
+                                    </div>
+                                  ))}
                                 </div>
                               ))
                             )}
@@ -5012,24 +5083,10 @@ export default function App() {
                           ? statusFiltered
                           : statusFiltered.filter((m) => getMatchOuagaDateKey(m) === selectedDateFilter);
 
-                      const groupedByLeague = new Map<string, { name: string; emblem?: string; code?: string; items: RealMatch[] }>();
                       const matchesSliceLimit = Math.max(250, displayedMatches.length);
-                      for (const m of displayedMatches.slice(0, matchesSliceLimit)) {
-                        const key = m.competition?.name || 'Compétition Officielle';
-                        const existing = groupedByLeague.get(key);
-                        if (existing) {
-                          existing.items.push(m);
-                        } else {
-                          groupedByLeague.set(key, {
-                            name: key,
-                            emblem: m.competition?.emblem,
-                            code: m.competition?.code,
-                            items: [m]
-                          });
-                        }
-                      }
-                      const leagueGroups = Array.from(groupedByLeague.values()).sort(
-                        (a, b) => getCompetitionPriority(a.code, a.name) - getCompetitionPriority(b.code, b.name)
+                      const matchDateGroups = groupMatchesByDateAndLeague(
+                        displayedMatches.slice(0, matchesSliceLimit),
+                        todayOuagaKey
                       );
 
                       const activeMatchError =
@@ -5116,8 +5173,20 @@ export default function App() {
                             ))}
                           </div>
 
-                          {/* Navigation Horizontale par Date (Aujourd'hui en premier, GMT Ouagadougou) */}
+                          {/* Navigation Horizontale par Date (TOUTES, AUJ, DEM, puis jours suivants — GMT Ouagadougou) */}
                           <div className="flex gap-1.5 overflow-x-auto pb-1">
+                            <button
+                              type="button"
+                              onClick={() => selectDateTab('ALL')}
+                              className={`shrink-0 px-2.5 py-1 rounded-xl border text-center min-h-[38px] flex flex-col items-center justify-center ${
+                                selectedDateFilter === 'ALL'
+                                  ? 'bg-[#d4af37] text-black border-[#f5d77f] font-black'
+                                  : 'bg-[#14141c] text-gray-300 border-[#2b2516]'
+                              }`}
+                            >
+                              <span className="text-[8px] font-bold">TOUTES</span>
+                              <span className="text-[9px] tabular-nums">{statusFiltered.length}</span>
+                            </button>
                             {availableDateKeys.map((dk) => {
                               const lbl = formatDateChipDisplay(dk, todayOuagaKey);
                               const isSel = selectedDateFilter === dk;
@@ -5138,18 +5207,6 @@ export default function App() {
                                 </button>
                               );
                             })}
-                            <button
-                              type="button"
-                              onClick={() => selectDateTab('ALL')}
-                              className={`shrink-0 px-2.5 py-1 rounded-xl border text-center min-h-[38px] flex flex-col items-center justify-center ${
-                                selectedDateFilter === 'ALL'
-                                  ? 'bg-[#d4af37] text-black border-[#f5d77f] font-black'
-                                  : 'bg-[#14141c] text-gray-300 border-[#2b2516]'
-                              }`}
-                            >
-                              <span className="text-[8px] font-bold">TOUTES</span>
-                              <span className="text-[9px] tabular-nums">{statusFiltered.length}</span>
-                            </button>
                           </div>
 
                           {/* Statut dédié Ligue 1 Burkina Faso (API-Football v3 — zéro donnée fictive) */}
@@ -5341,17 +5398,27 @@ export default function App() {
                             </div>
                           )}
 
-                          {/* Matchs regroupés par championnat */}
+                          {/* Matchs regroupés par date (AUJOURD'HUI, DEMAIN, jours suivants) puis par championnat */}
                           <div className="space-y-3">
-                            {leagueGroups.map((group) => (
-                              <div key={`m_grp_${group.name}`} className="bg-[#121218] border border-[#282216] rounded-2xl overflow-hidden">
-                                <div className="bg-[#18150f] border-b border-[#2b2416] px-3 py-2 flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <LeagueEmblem name={group.name} emblem={group.emblem} />
-                                    <span className="text-[11px] font-black text-[#f5d77f] truncate">{group.name}</span>
-                                  </div>
-                                  <span className="text-[9px] text-gray-400 font-mono shrink-0 tabular-nums">{group.items.length}</span>
+                            {matchDateGroups.map((dateGroup) => (
+                              <div key={`m_date_${dateGroup.dateKey}`} className="space-y-2.5">
+                                <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#241d0d] to-[#14141b] border border-[#d4af37]/45">
+                                  <span className="text-[10px] font-black text-[#f5d77f] uppercase tracking-wider">
+                                    {dateGroup.label}
+                                  </span>
+                                  <span className="text-[9px] font-mono font-bold text-[#d4af37] tabular-nums shrink-0">
+                                    {dateGroup.totalCount} match{dateGroup.totalCount > 1 ? 's' : ''}
+                                  </span>
                                 </div>
+                                {dateGroup.leagues.map((group) => (
+                                  <div key={`m_grp_${dateGroup.dateKey}_${group.name}`} className="bg-[#121218] border border-[#282216] rounded-2xl overflow-hidden">
+                                    <div className="bg-[#18150f] border-b border-[#2b2416] px-3 py-2 flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <LeagueEmblem name={group.name} emblem={group.emblem} />
+                                        <span className="text-[11px] font-black text-[#f5d77f] truncate">{group.name}</span>
+                                      </div>
+                                      <span className="text-[9px] text-gray-400 font-mono shrink-0 tabular-nums">{group.items.length}</span>
+                                    </div>
 
                                 <div className="divide-y divide-[#221e14]">
                                   {group.items.map(m => {
@@ -5446,7 +5513,9 @@ export default function App() {
                                       </div>
                                     );
                                   })}
-                                </div>
+                                    </div>
+                                  </div>
+                                ))}
                               </div>
                             ))}
                           </div>

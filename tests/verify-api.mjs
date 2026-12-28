@@ -3459,6 +3459,9 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(gradle404.includes('versionCode = 14') && gradle404.includes('versionName = "4.0.4"'), 'V4.0.4 doit avoir versionCode = 14 et versionName = "4.0.4"');
     const constants404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt'], { encoding: 'utf8' });
     assert.ok(constants404.includes('APP_VERSION_NAME = "4.0.4"') && constants404.includes('APP_VERSION_CODE = 14'), 'Constants.kt V4.0.4 doit avoir version 4.0.4 / code 14');
+    assert.ok(constants404.includes('fun stripInvisibleChars('), 'Constants.kt V4.0.4 doit définir stripInvisibleChars (fix CI 727607f)');
+    assert.ok(constants404.includes('Regex("\\\\s+")'), 'Constants.kt V4.0.4 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
+    assert.ok(!constants404.includes('Regex("\\s+")'), 'Constants.kt V4.0.4 ne doit contenir aucun escape Kotlin invalide \\s+');
     const strings404 = execFileSync('unzip', ['-p', and404, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
     assert.ok(strings404.includes('Version 4.0.4'), 'strings.xml V4.0.4 doit afficher Version 4.0.4');
     const repo404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
@@ -3471,12 +3474,19 @@ print(f"XML_OK:{len(xml_files)}")
     const frag404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
     assert.ok(frag404.includes('loadDiskCachedMatches') && frag404.includes('300_000L'), 'PronosFragment.kt v4.0.4 doit afficher le cache disque instantanément et rafraîchir toutes les 5 min');
     assert.ok(frag404.includes('selectedDateKey = null') && !frag404.includes(').take(6)'), 'PronosFragment.kt v4.0.4 doit afficher toutes les dates par défaut sans limite .take(6)');
+    assert.ok(frag404.includes('showDateHeaders = true') && frag404.includes('dateHeaderFormatter ='), 'PronosFragment.kt v4.0.4 doit grouper les prochains matchs par date');
+    assert.ok(frag404.includes('selectedCategory != TicketCategory.FUN'), 'PronosFragment.kt v4.0.4 doit conserver la garde 9646a61 sur TicketCategory.FUN');
     assert.ok(frag404.includes('flatMap { it.matches }.take(3)'), 'PronosFragment.kt v4.0.4 doit limiter chaque coupon auto à 3 matchs maximum');
+    assert.ok(frag404.indexOf('addDateChip(null, "Toutes') < frag404.indexOf('addDateChip(todayKey,'), 'PronosFragment.kt v4.0.4 doit placer le chip Toutes avant Aujourd\'hui');
     const adapter404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     assert.ok(adapter404.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.4 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
+    assert.ok(adapter404.includes('showDateHeaders') && adapter404.includes('VIEW_TYPE_HEADER'), 'PronoTicketAdapter.kt v4.0.4 doit supporter les en-têtes de date chronologiques');
+    const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
+    assert.ok(appSrc.includes('function formatDateSectionHeader(') && appSrc.includes('function groupMatchesByDateAndLeague('), 'src/App.tsx doit grouper les matchs par date (AUJOURD\'HUI, DEMAIN, suivants)');
+    assert.ok(appSrc.includes('homeDateGroups.map(') && appSrc.includes('matchDateGroups.map('), 'src/App.tsx doit rendre les sections de date sur Accueil et Matchs');
     assert.ok(wf404.includes('GZIPInputStream') && wf404.includes('DISK_CACHE_STALE_MAX_MS') && wf404.includes('UnknownHostException') && wf404.includes('SSLException'), 'public/android-apk.yml doit vérifier les marqueurs réseau v4.0.4');
     assert.ok(wf404.includes("          python3 - <<'PY'") && !wf404.includes('\nimport os, sys\n'), 'public/android-apk.yml doit indenter le bloc Python à 10 espaces (YAML valide)');
-    console.log(`PASS 31: DRABO73-ANDROID-V4.0.4.zip vérifié (${and404List.length} fichiers, versionCode 14 / v4.0.4, matchs 10j complets, bulkLimit 250, défaut Toutes, 0 .take(6), coupons auto max 3, cache disque, gzip/keep-alive, workflow YAML valide)`);
+    console.log(`PASS 31: DRABO73-ANDROID-V4.0.4.zip vérifié (${and404List.length} fichiers, versionCode 14 / v4.0.4, fix CI Constants.kt stripInvisibleChars + regex, calendrier groupé par date Web & Android, bulkLimit 250, défaut Toutes, 0 .take(6), coupons auto max 3, cache disque, gzip/keep-alive, workflow YAML valide)`);
 
     console.log('\nTOUS LES TESTS BACKEND & POISSON ONT RÉUSSI.');
   } finally {
