@@ -42,6 +42,17 @@ import {
   runMultiWindowV5Backtest,
   type LearnedV5Params
 } from './poissonEngineV5.ts';
+import {
+  WORLD_CONTINENTS,
+  resolveContinentForArea,
+  buildMatchGeoMeta,
+  buildContinentCoverage,
+  matchesGeoFilter,
+  type WorldContinent
+} from './worldFootballCatalog.ts';
+
+const discoveredCompetitionCodes = new Set<string>();
+const CACHE_TTL_COMPETITIONS_CATALOG_MS = 6 * 60 * 60 * 1000; // 6h pour /v4/competitions (préserve le quota API)
 
 let latestLearnedV3Params: LearnedEnsembleParams | null = null;
 let latestLearnedV4Params: LearnedV4MarketParams | null = null;
@@ -1033,18 +1044,27 @@ export function normalizeAndDeduplicateMatches(rawMatches: any[]): any[] {
     if (!homeName || !awayName) continue;
 
     const formatted = formatMatchData(raw);
-    const fixtureKey = `${formatted.ouagaDateKey}|${formatted.kickoffTimeOuaga}|${homeName.toLowerCase()}|${awayName.toLowerCase()}`;
+    const geoMeta = buildMatchGeoMeta(formatted);
+    const enrichedFormatted = {
+      ...formatted,
+      continent: geoMeta.continent,
+      country: geoMeta.country,
+      area: formatted.area
+        ? { ...formatted.area, code: formatted.area.code || geoMeta.areaCode || undefined }
+        : { name: geoMeta.country, code: geoMeta.areaCode || undefined }
+    };
+    const fixtureKey = `${enrichedFormatted.ouagaDateKey}|${enrichedFormatted.kickoffTimeOuaga}|${homeName.toLowerCase()}|${awayName.toLowerCase()}`;
     const existingIdForFixture = idByFixtureKey.get(fixtureKey);
 
     if (existingIdForFixture !== undefined && existingIdForFixture !== numericId) {
       const existing = byId.get(existingIdForFixture);
-      if (existing && getMatchStatusRank(existing.status) <= getMatchStatusRank(formatted.status)) {
+      if (existing && getMatchStatusRank(existing.status) <= getMatchStatusRank(enrichedFormatted.status)) {
         continue;
       }
       byId.delete(existingIdForFixture);
     }
 
-    byId.set(numericId, formatted);
+    byId.set(numericId, enrichedFormatted);
     idByFixtureKey.set(fixtureKey, numericId);
   }
 
@@ -1529,7 +1549,7 @@ export async function getUpcomingMatches(options: any = {}) {
   const res: any = await fetchMatchesWindow(dateFromStr, upstreamTo, options.competitions, options.status, bypassCache);
   if (res?.status !== 'OK') return res;
   const exclusiveBound = !isInclusiveRange && dateToStr > dateFromStr;
-  const cleaned = normalizeAndDeduplicateMatches(
+  const allInWindow = normalizeAndDeduplicateMatches(
     (res.matches || []).filter((m: any) => {
       const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
       if (!dk) return false;
@@ -1537,18 +1557,50 @@ export async function getUpcomingMatches(options: any = {}) {
       return exclusiveBound ? (dk >= dateFromStr && dk < dateToStr) : dk === dateFromStr;
     })
   );
-  const compMap = new Map<string, { code: string; name: string; count: number }>();
+
+  // Décomptes mondiaux réels calculés avant filtrage continent/pays/compétition
+  const continentMatchMap = new Map<WorldContinent, number>();
+  const countryMap = new Map<string, { country: string; continent: WorldContinent; count: number }>();
+  const compMap = new Map<string, { code: string; name: string; country: string; continent: WorldContinent; count: number }>();
+  for (const m of allInWindow) {
+    const geo = buildMatchGeoMeta(m);
+    continentMatchMap.set(geo.continent, (continentMatchMap.get(geo.continent) || 0) + 1);
+    const cExisting = countryMap.get(geo.country);
+    if (cExisting) cExisting.count++;
+    else countryMap.set(geo.country, { country: geo.country, continent: geo.continent, count: 1 });
+    const code = String(m?.competition?.code || m?.competition?.name || 'AUTRE').trim();
+    const name = String(m?.competition?.name || code).trim();
+    const existing = compMap.get(code);
+    if (existing) existing.count++;
+    else compMap.set(code, { code, name, country: geo.country, continent: geo.continent, count: 1 });
+  }
+
+  // Filtrage optionnel par continent, pays, championnat (rétrocompatible : sans filtre, renvoie TOUS les vrais matchs)
+  const filterContinent = typeof options.continent === 'string' ? options.continent.trim() : '';
+  const filterCountry = typeof options.country === 'string' ? options.country.trim() : '';
+  const filterCompetition =
+    typeof options.competition === 'string'
+      ? options.competition.trim()
+      : typeof options.competitions === 'string'
+      ? options.competitions.trim()
+      : '';
+  const hasGeoFilter = Boolean(filterContinent || filterCountry || filterCompetition);
+  const cleaned = hasGeoFilter
+    ? allInWindow.filter((m: any) =>
+        matchesGeoFilter(m, {
+          continent: filterContinent,
+          country: filterCountry,
+          competition: filterCompetition
+        })
+      )
+    : allInWindow;
+
   const dateSet = new Set<string>();
   let todayCount = 0;
   for (const m of cleaned) {
     const dk = m?.ouagaDateKey || (m?.utcDate ? formatOuagadougouDate(new Date(m.utcDate)) : '');
     if (dk) dateSet.add(dk);
     if (dk === todayIso) todayCount++;
-    const code = String(m?.competition?.code || m?.competition?.name || 'AUTRE').trim();
-    const name = String(m?.competition?.name || code).trim();
-    const existing = compMap.get(code);
-    if (existing) existing.count++;
-    else compMap.set(code, { code, name, count: 1 });
   }
   const sortedDates = Array.from(dateSet).sort();
   const nextAvailableDate = sortedDates.find((dk) => dk > todayIso) || sortedDates[0] || null;
@@ -1559,6 +1611,11 @@ export async function getUpcomingMatches(options: any = {}) {
       }).length
     : 0;
   const competitionsBreakdown = Array.from(compMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const countriesBreakdown = Array.from(countryMap.values()).sort((a, b) => b.count - a.count || a.country.localeCompare(b.country));
+  const continentsBreakdown = WORLD_CONTINENTS.map((continent) => ({
+    continent,
+    count: continentMatchMap.get(continent) || 0
+  }));
 
   // Pagination optionnelle (rétrocompatible : sans page/limit, renvoie tous les matchs réels)
   const hasPageParam = options.page !== undefined && options.page !== '';
@@ -1589,7 +1646,18 @@ export async function getUpcomingMatches(options: any = {}) {
     windowDays: spanDays,
     competitionsCount: competitionsBreakdown.length,
     competitionsBreakdown,
-    africanCompetitionsNote: 'football-data.org V4 ne couvre actuellement que 13 compétitions (Europe, Amérique du Sud, Coupe du Monde) — aucun championnat national africain n’est inclus dans ce flux officiel. Aucun match fictif n’est affiché.',
+    countriesBreakdown,
+    continentsBreakdown,
+    filtersApplied: {
+      continent: filterContinent || 'ALL',
+      country: filterCountry || 'ALL',
+      competition: filterCompetition || 'ALL'
+    },
+    totalUnfiltered: allInWindow.length,
+    africanCompetitionsNote:
+      (continentMatchMap.get('Afrique') || 0) > 0
+        ? `${continentMatchMap.get('Afrique')} match(s) africain(s) officiel(s) inclus dans ce flux.`
+        : 'Aucune compétition africaine accessible dans le plan football-data.org V4 actuel (Europe, Amérique du Sud et International uniquement selon la clé serveur). Aucun match fictif n’est affiché.',
     ...(pagination ? { pagination } : {}),
     total: cleaned.length,
     matches: pageMatches
@@ -5815,18 +5883,209 @@ export const SUPPORTED_STANDINGS_COMPETITIONS = [
 
 const ALLOWED_STANDINGS_CODES = new Set<string>(SUPPORTED_STANDINGS_COMPETITIONS.map((c) => c.code));
 
+export interface AccessibleCompetitionItem {
+  id: number | null;
+  code: string;
+  name: string;
+  type: string;
+  plan: string | null;
+  emblem: string | null;
+  country: string;
+  areaCode: string;
+  areaFlag: string | null;
+  continent: WorldContinent;
+  currentSeasonStart: string | null;
+  currentSeasonEnd: string | null;
+  currentMatchday: number | null;
+}
+
+/**
+ * Découverte automatique de TOUTES les compétitions réellement accessibles
+ * avec la clé serveur FOOTBALL_DATA_API_KEY via GET /v4/competitions.
+ * Zéro compétition fictive : affiche honnêtement la couverture des 6 continents + International.
+ */
+export async function getAccessibleCompetitions(options: {
+  bypassCache?: boolean;
+  continent?: string;
+  country?: string;
+} = {}) {
+  const bypassCache = Boolean(options.bypassCache);
+  const cacheKey = 'world_competitions_catalog_v1';
+
+  const applyCatalogFilters = (basePayload: any) => {
+    const allComps: AccessibleCompetitionItem[] = Array.isArray(basePayload?.competitions)
+      ? basePayload.competitions
+      : [];
+    const wantedContinentRaw = typeof options.continent === 'string' ? options.continent.trim() : '';
+    const wantedCountryRaw = typeof options.country === 'string' ? options.country.trim().toLowerCase() : '';
+    const filtered = allComps.filter((c) => {
+      if (wantedContinentRaw && wantedContinentRaw.toUpperCase() !== 'ALL' && wantedContinentRaw.toUpperCase() !== 'TOUS') {
+        if (c.continent.toLowerCase() !== wantedContinentRaw.toLowerCase()) return false;
+      }
+      if (wantedCountryRaw && wantedCountryRaw !== 'all' && wantedCountryRaw !== 'tous') {
+        if (c.country.toLowerCase() !== wantedCountryRaw && c.areaCode.toLowerCase() !== wantedCountryRaw) return false;
+      }
+      return true;
+    });
+    return {
+      ...basePayload,
+      total: filtered.length,
+      totalAccessible: allComps.length,
+      competitions: filtered
+    };
+  };
+
+  if (!bypassCache) {
+    const cached = getCached(cacheKey, CACHE_TTL_COMPETITIONS_CATALOG_MS);
+    if (cached) return applyCatalogFilters(cached);
+  }
+
+  const apiMeta = resolveFootballApiKeyMeta();
+  if (!apiMeta.key) {
+    return {
+      status: 'ERROR',
+      success: false,
+      httpStatus: 503,
+      error: 'MISSING_API_KEY',
+      message: 'FOOTBALL_DATA_API_KEY manquante sur le serveur Render.',
+      competitions: [],
+      continentCoverage: buildContinentCoverage([])
+    };
+  }
+
+  return runDeduplicated(bypassCache ? `${cacheKey}:refresh` : cacheKey, async () => {
+    const url = `${FOOTBALL_DATA_BASE_URL}/competitions`;
+    const fetched = await scheduleFootballDataFetch(url, apiMeta.key!, 'catalogue mondial /v4/competitions');
+    if (fetched.kind === 'rate_limited') {
+      const stale = getStaleCached(cacheKey, 24 * 60 * 60 * 1000);
+      if (stale) {
+        return applyCatalogFilters({
+          ...stale,
+          rateLimited: true,
+          retryAfterSeconds: fetched.retryAfterSeconds
+        });
+      }
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: 429,
+        error: 'RATE_LIMIT_EXCEEDED',
+        retryAfterSeconds: fetched.retryAfterSeconds,
+        message: fetched.message,
+        competitions: [],
+        continentCoverage: buildContinentCoverage([])
+      };
+    }
+    if (fetched.kind === 'network_error') {
+      const stale = getStaleCached(cacheKey, 24 * 60 * 60 * 1000);
+      if (stale) return applyCatalogFilters(stale);
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: 503,
+        error: 'NETWORK_ERROR',
+        message: fetched.error.message,
+        competitions: [],
+        continentCoverage: buildContinentCoverage([])
+      };
+    }
+
+    const resp = fetched.response;
+    if (!resp.ok) {
+      const bodyText = await resp.text().catch(() => '');
+      const stale = getStaleCached(cacheKey, 24 * 60 * 60 * 1000);
+      if (stale && (resp.status === 429 || resp.status >= 500)) {
+        return applyCatalogFilters(stale);
+      }
+      return {
+        status: 'ERROR',
+        success: false,
+        httpStatus: resp.status,
+        error: resp.status === 400 || resp.status === 403 ? 'INVALID_API_KEY_OR_TIER' : 'UPSTREAM_ERROR',
+        message: `football-data.org /v4/competitions a répondu HTTP ${resp.status}${bodyText ? ` : ${bodyText.slice(0, 140)}` : ''}`,
+        competitions: [],
+        continentCoverage: buildContinentCoverage([])
+      };
+    }
+
+    const json: any = await resp.json();
+    const rawList: any[] = Array.isArray(json?.competitions) ? json.competitions : [];
+    const mapped: AccessibleCompetitionItem[] = rawList
+      .filter((c) => c && typeof c === 'object' && (c.code || c.name))
+      .map((c) => {
+        const code = String(c.code || c.id || '').trim().toUpperCase();
+        const name = String(c.name || code).trim();
+        const areaName = String(c.area?.name || '').trim();
+        const areaCode = String(c.area?.code || '').trim().toUpperCase();
+        const continent = resolveContinentForArea(areaName, areaCode, code, name);
+        if (code && /^[A-Z0-9]{2,6}$/.test(code)) {
+          discoveredCompetitionCodes.add(code);
+        }
+        return {
+          id: typeof c.id === 'number' ? c.id : null,
+          code,
+          name,
+          type: String(c.type || 'LEAGUE').trim(),
+          plan: c.plan ? String(c.plan) : null,
+          emblem: c.emblem ? String(c.emblem) : null,
+          country: areaName || (continent === 'International' ? 'International' : continent),
+          areaCode,
+          areaFlag: c.area?.flag ? String(c.area.flag) : null,
+          continent,
+          currentSeasonStart: c.currentSeason?.startDate || null,
+          currentSeasonEnd: c.currentSeason?.endDate || null,
+          currentMatchday: typeof c.currentSeason?.currentMatchday === 'number' ? c.currentSeason.currentMatchday : null
+        };
+      })
+      .sort((a, b) => a.continent.localeCompare(b.continent) || a.country.localeCompare(b.country) || a.name.localeCompare(b.name));
+
+    const continentCoverage = buildContinentCoverage(mapped);
+    const countriesSet = new Map<string, { country: string; continent: WorldContinent; areaCode: string; count: number }>();
+    for (const c of mapped) {
+      const existing = countriesSet.get(c.country);
+      if (existing) existing.count++;
+      else countriesSet.set(c.country, { country: c.country, continent: c.continent, areaCode: c.areaCode, count: 1 });
+    }
+    const unavailableContinents = continentCoverage
+      .filter((item) => !item.accessible && item.continent !== 'International')
+      .map((item) => item.continent);
+
+    const payload = {
+      status: 'OK',
+      success: true,
+      source: 'live',
+      provider: 'football-data.org v4',
+      syncedAtUtc: new Date().toISOString(),
+      continents: WORLD_CONTINENTS,
+      continentCoverage,
+      countries: Array.from(countriesSet.values()).sort((a, b) => b.count - a.count || a.country.localeCompare(b.country)),
+      competitions: mapped,
+      total: mapped.length,
+      totalAccessible: mapped.length,
+      unavailableContinents,
+      disclaimer:
+        unavailableContinents.length > 0
+          ? `Votre formule football-data.org V4 actuelle n’inclut pas de compétitions accessibles pour : ${unavailableContinents.join(', ')}. Aucune compétition fictive n’est ajoutée.`
+          : 'Toutes les régions couvertes par votre formule football-data.org V4 sont synchronisées.'
+    };
+
+    setCached(cacheKey, payload, CACHE_TTL_COMPETITIONS_CATALOG_MS);
+    return applyCatalogFilters(payload);
+  });
+}
+
 export async function getCompetitionStandings(
   rawCompetitionCode = 'PL',
   options?: { bypassCache?: boolean }
 ) {
   const code = String(rawCompetitionCode || 'PL').trim().toUpperCase();
-  if (!/^[A-Z0-9]{2,6}$/.test(code) || !ALLOWED_STANDINGS_CODES.has(code)) {
+  if (!/^[A-Z0-9]{2,6}$/.test(code) || (!ALLOWED_STANDINGS_CODES.has(code) && !discoveredCompetitionCodes.has(code))) {
     return {
       status: 'ERROR',
       success: false,
       httpStatus: 400,
       error: 'INVALID_COMPETITION',
-      message: `Code compétition invalide ou non supporté : ${code}. Codes acceptés : ${Array.from(ALLOWED_STANDINGS_CODES).join(', ')}.`,
+      message: `Code compétition invalide ou non supporté : ${code}. Codes acceptés : ${Array.from(new Set([...ALLOWED_STANDINGS_CODES, ...discoveredCompetitionCodes])).join(', ')}.`,
       standings: []
     };
   }

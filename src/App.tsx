@@ -55,6 +55,14 @@ interface RealMatch {
   utcDate: string;
   status: string;
   matchday?: number;
+  continent?: string;
+  country?: string;
+  area?: {
+    id?: number;
+    name?: string;
+    code?: string;
+    flag?: string;
+  };
   competition: {
     id: number;
     name: string;
@@ -1664,6 +1672,47 @@ function getCompetitionPriority(code?: string, name?: string): number {
   return 20;
 }
 
+const WORLD_CONTINENTS_UI = [
+  'Europe',
+  'Afrique',
+  'Asie',
+  'Amérique du Nord',
+  'Amérique du Sud',
+  'Océanie',
+  'International'
+] as const;
+
+const WORLD_CONTINENT_SHORT_LABEL: Record<string, string> = {
+  Europe: 'Europe',
+  Afrique: 'Afrique',
+  Asie: 'Asie',
+  'Amérique du Nord': 'Amér. Nord',
+  'Amérique du Sud': 'Amér. Sud',
+  Océanie: 'Océanie',
+  International: 'Inter.'
+};
+
+function getClientMatchGeo(m: RealMatch): { continent: string; country: string; compCode: string; compName: string } {
+  const compCode = String(m.competition?.code || '').trim().toUpperCase();
+  const compName = String(m.competition?.name || compCode || 'Compétition').trim();
+  const rawCountry = String(m.country || m.area?.name || '').trim();
+  if (m.continent && WORLD_CONTINENTS_UI.includes(m.continent as any)) {
+    return { continent: m.continent, country: rawCountry || m.continent, compCode, compName };
+  }
+  const norm = `${rawCountry} ${m.area?.code || ''} ${compName}`.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  let continent = 'International';
+  if (['WC', 'CWC', 'OLY'].includes(compCode)) continent = 'International';
+  else if (['CL', 'EL', 'ECL', 'EC', 'UNL', 'PL', 'PD', 'SA', 'BL1', 'FL1', 'PPL', 'DED', 'ELC'].includes(compCode)) continent = 'Europe';
+  else if (['BSA', 'BSB', 'CLI', 'CS', 'CA'].includes(compCode)) continent = 'Amérique du Sud';
+  else if (['BF1', 'AFCON', 'CAFCL'].includes(compCode) || /burkina|africa|afrique|caf|egypt|morocco|tunisia|algeria|senegal|ivory|cote d'ivoire|nigeria|ghana|cameroon|south africa|mali/.test(norm)) continent = 'Afrique';
+  else if (/asia|asie|afc|japan|korea|saudi|china|qatar|iran|iraq|india|thailand|indonesia|vietnam/.test(norm)) continent = 'Asie';
+  else if (/concacaf|mls|north america|central america|caribbean|usa|united states|mexico|canada|costa rica|panama|jamaica/.test(norm)) continent = 'Amérique du Nord';
+  else if (/oceania|ofc|australia|new zealand|fiji/.test(norm)) continent = 'Océanie';
+  else if (/south america|conmebol|brazil|argentina|uruguay|colombia|chile|peru|ecuador|paraguay|bolivia|venezuela|libertadores|brasileir/.test(norm)) continent = 'Amérique du Sud';
+  else if (/europe|uefa|england|france|spain|italy|germany|portugal|netherlands|belgium|scotland|turkey|greece|poland|austria|switzerland|denmark|sweden|norway|croatia|serbia|czech|ukraine/.test(norm)) continent = 'Europe';
+  return { continent, country: rawCountry || (continent === 'International' ? 'International' : continent), compCode, compName };
+}
+
 function ClubCrest({
   name,
   tla,
@@ -1880,7 +1929,56 @@ export default function App() {
     checkedAtUtc?: string | null;
   } | null>(null);
   const latestAnalysisRequestRef = useRef<number>(0);
-  const clientAnalysisCacheRef = useRef<Map<number, { timestamp: number; analysis: MatchAnalysis; rateLimitNote?: string | null }>>(new Map());
+  const ANALYSIS_CACHE_STORAGE_KEY = 'drabo73_analysis_cache_v1';
+  const ANALYSIS_CACHE_TTL_MS = 20 * 60 * 1000;
+  const clientAnalysisCacheRef = useRef<Map<number, { timestamp: number; analysis: MatchAnalysis; rateLimitNote?: string | null }>>(
+    (() => {
+      const m = new Map<number, { timestamp: number; analysis: MatchAnalysis; rateLimitNote?: string | null }>();
+      try {
+        const raw = typeof window !== 'undefined' ? window.localStorage.getItem('drabo73_analysis_cache_v1') : null;
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const now = Date.now();
+          if (parsed && typeof parsed === 'object') {
+            for (const [k, v] of Object.entries(parsed)) {
+              const id = Number(k);
+              const entry = v as any;
+              if (Number.isFinite(id) && id > 0 && entry?.analysis && typeof entry.timestamp === 'number' && now - entry.timestamp < 20 * 60 * 1000) {
+                m.set(id, { timestamp: entry.timestamp, analysis: entry.analysis, rateLimitNote: entry.rateLimitNote || null });
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore storage errors safely
+      }
+      return m;
+    })()
+  );
+  const persistAnalysisCacheEntry = (matchId: number, entry: { timestamp: number; analysis: MatchAnalysis; rateLimitNote?: string | null }) => {
+    clientAnalysisCacheRef.current.set(matchId, entry);
+    try {
+      const entries = Array.from(clientAnalysisCacheRef.current.entries())
+        .sort((a, b) => b[1].timestamp - a[1].timestamp)
+        .slice(0, 120);
+      clientAnalysisCacheRef.current = new Map(entries);
+      const obj: Record<string, any> = {};
+      for (const [id, val] of entries) {
+        obj[String(id)] = val;
+      }
+      window.localStorage.setItem(ANALYSIS_CACHE_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // Quota exceeded or disabled storage — keep in-memory cache
+    }
+  };
+  const clearAnalysisCache = () => {
+    clientAnalysisCacheRef.current.clear();
+    try {
+      window.localStorage.removeItem(ANALYSIS_CACHE_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors safely
+    }
+  };
   const inFlightAnalysisPromiseRef = useRef<Map<number, Promise<void>>>(new Map());
   const inFlightMatchesLoadRef = useRef<Promise<void> | null>(null);
   const matchesLoadGenRef = useRef<number>(0);
@@ -1901,6 +1999,15 @@ export default function App() {
   const [matchStatusFilter, setMatchStatusFilter] = useState<'ALL' | 'LIVE' | 'UPCOMING' | 'FINISHED'>(initialSettings.defaultMatchFilter);
   const [showPhoneMenu, setShowPhoneMenu] = useState<boolean>(false);
   const [selectedDateFilter, setSelectedDateFilter] = useState<string>('ALL');
+  const [selectedContinentFilter, setSelectedContinentFilter] = useState<string>('ALL');
+  const [selectedCountryFilter, setSelectedCountryFilter] = useState<string>('ALL');
+  const [selectedCompetitionFilter, setSelectedCompetitionFilter] = useState<string>('ALL');
+  const [worldCompetitionsCatalog, setWorldCompetitionsCatalog] = useState<{
+    totalAccessible: number;
+    competitions: Array<{ code: string; name: string; country: string; continent: string; plan?: string | null }>;
+    continentCoverage: Array<{ continent: string; competitionsCount: number; matchesCount: number; accessible: boolean }>;
+    disclaimer?: string;
+  } | null>(null);
   const [serverTodayOuagaKey, setServerTodayOuagaKey] = useState<string>(() => getTodayOuagaDateKey());
   const hasManualDateFilterRef = useRef<boolean>(false);
   const selectDateTab = (val: string) => {
@@ -2640,7 +2747,7 @@ export default function App() {
       return;
     }
     if (forceRefresh) {
-      clientAnalysisCacheRef.current.clear();
+      clearAnalysisCache();
     }
 
     const loadGen = ++matchesLoadGenRef.current;
@@ -2707,7 +2814,8 @@ export default function App() {
 
         const upcomingParams = new URLSearchParams({ days: '10' });
         if (forceRefresh) upcomingParams.set('refresh', '1');
-        const [upSettled, todaySettled] = await Promise.allSettled([
+        const compsUrl = forceRefresh ? `${base}/api/competitions?refresh=1` : `${base}/api/competitions`;
+        const [upSettled, todaySettled, compsSettled] = await Promise.allSettled([
           fetchWithRetry(
             `${base}/api/matches/upcoming?${upcomingParams.toString()}`,
             { headers: { Accept: 'application/json' } },
@@ -2718,9 +2826,26 @@ export default function App() {
             `${base}/api/matches?${todayParamsInitial.toString()}`,
             { headers: { Accept: 'application/json' } },
             20000
-          )
+          ),
+          fetchWithTimeout(compsUrl, { headers: { Accept: 'application/json' } }, 15000)
         ]);
         if (loadGen !== matchesLoadGenRef.current) return;
+        if (compsSettled.status === 'fulfilled' && compsSettled.value.ok) {
+          try {
+            const cParsed = await safeParseApiJsonResponse(compsSettled.value, '/api/competitions');
+            const cJson = cParsed.ok ? cParsed.data : null;
+            if (cJson && cJson.status === 'OK' && Array.isArray(cJson.competitions)) {
+              setWorldCompetitionsCatalog({
+                totalAccessible: Number(cJson.totalAccessible || cJson.competitions.length),
+                competitions: cJson.competitions,
+                continentCoverage: Array.isArray(cJson.continentCoverage) ? cJson.continentCoverage : [],
+                disclaimer: typeof cJson.disclaimer === 'string' ? cJson.disclaimer : undefined
+              });
+            }
+          } catch {
+            // Catalogue mondial optionnel — ne bloque jamais les matchs
+          }
+        }
 
         if (upSettled.status === 'fulfilled') {
           try {
@@ -2972,7 +3097,7 @@ export default function App() {
                     if (isValidAnalysisPayload(a)) {
                       serverByMatchId.set(Number(a.matchId), a);
                       if (!a.insufficientData) {
-                        clientAnalysisCacheRef.current.set(Number(a.matchId), {
+                        persistAnalysisCacheEntry(Number(a.matchId), {
                           timestamp: Date.now(),
                           analysis: a,
                           rateLimitNote: bulkJson.rateLimitNote || null
@@ -2987,7 +3112,7 @@ export default function App() {
                     if (normalized) {
                       serverByMatchId.set(Number(normalized.matchId), normalized);
                       if (!normalized.insufficientData) {
-                        clientAnalysisCacheRef.current.set(Number(normalized.matchId), {
+                        persistAnalysisCacheEntry(Number(normalized.matchId), {
                           timestamp: Date.now(),
                           analysis: normalized,
                           rateLimitNote: bulkJson.rateLimitNote || null
@@ -3062,7 +3187,7 @@ export default function App() {
     setMatchesError(null);
     setHistoryError(null);
     setSelectedAnalysisError(null);
-    clientAnalysisCacheRef.current.clear();
+    clearAnalysisCache();
     inFlightAnalysisPromiseRef.current.clear();
     inFlightMatchesLoadRef.current = null;
     matchesLoadGenRef.current += 1;
@@ -3229,7 +3354,7 @@ export default function App() {
     }
 
     const cachedClient = !forceRefresh ? clientAnalysisCacheRef.current.get(match.id) : undefined;
-    if (cachedClient && Date.now() - cachedClient.timestamp < 5 * 60 * 1000) {
+    if (cachedClient && Date.now() - cachedClient.timestamp < ANALYSIS_CACHE_TTL_MS) {
       setSelectedAnalysis(cachedClient.analysis);
       setSelectedAnalysisError(cachedClient.rateLimitNote || null);
       setIsLoadingSelectedAnalysis(false);
@@ -3289,7 +3414,7 @@ export default function App() {
               setSelectedAnalysisError(json.rateLimitNote);
             }
             if (!normalizedAnalysis.insufficientData) {
-              clientAnalysisCacheRef.current.set(match.id, {
+              persistAnalysisCacheEntry(match.id, {
                 timestamp: Date.now(),
                 analysis: normalizedAnalysis,
                 rateLimitNote: json.rateLimitNote || null
@@ -3305,6 +3430,45 @@ export default function App() {
               return [normalizedAnalysis, ...prev];
             });
             return;
+          }
+          // Repli automatique par IDs officiels des deux équipes (sans saisie manuelle)
+          if (match.homeTeam?.id > 0 && match.awayTeam?.id > 0) {
+            try {
+              const customRes = await fetchWithTimeout(
+                `${base}/api/analyses/custom`,
+                {
+                  method: 'POST',
+                  headers: { ...singleHeaders, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    homeTeamId: match.homeTeam.id,
+                    awayTeamId: match.awayTeam.id,
+                    homeTeamName: match.homeTeam.name,
+                    awayTeamName: match.awayTeam.name
+                  })
+                },
+                25000
+              );
+              if (customRes.ok) {
+                const cParsed = await safeParseApiJsonResponse(customRes, '/api/analyses/custom');
+                const cNorm = cParsed.ok && (cParsed.data?.status === 'OK' || cParsed.data?.success === true)
+                  ? normalizeAnalysisApiResponse(cParsed.data, match)
+                  : null;
+                if (cNorm) {
+                  setSelectedAnalysis(cNorm);
+                  if (!cNorm.insufficientData) {
+                    persistAnalysisCacheEntry(match.id, { timestamp: Date.now(), analysis: cNorm, rateLimitNote: null });
+                  }
+                  setAnalyses(prev => {
+                    const idx = prev.findIndex(a => a.matchId === match.id);
+                    if (idx >= 0) { const copy = [...prev]; copy[idx] = cNorm; return copy; }
+                    return [cNorm, ...prev];
+                  });
+                  return;
+                }
+              }
+            } catch {
+              // Poursuit vers le message honnête ci-dessous
+            }
           }
           setSelectedAnalysis(null);
           setSelectedAnalysisError(json?.message || 'Réponse incomplète du serveur pour cette analyse (aucune donnée inventée).');
@@ -3346,6 +3510,51 @@ export default function App() {
               setSelectedAnalysis(null);
               setSelectedAnalysisError(`Limite API (HTTP 429) atteinte sur football-data.org — patientez ${waitSec}s avant de réessayer. ${apiMsg}`);
             } else {
+              // Repli automatique par identifiants officiels des équipes sur 404/500 (sans saisie manuelle)
+              if ((res.status === 404 || res.status >= 500) && match.homeTeam?.id > 0 && match.awayTeam?.id > 0) {
+                try {
+                  const customRes = await fetchWithTimeout(
+                    `${base}/api/analyses/custom`,
+                    {
+                      method: 'POST',
+                      headers: { ...singleHeaders, 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        homeTeamId: match.homeTeam.id,
+                        awayTeamId: match.awayTeam.id,
+                        homeTeamName: match.homeTeam.name,
+                        awayTeamName: match.awayTeam.name
+                      })
+                    },
+                    25000
+                  );
+                  if (customRes.ok) {
+                    const cParsed = await safeParseApiJsonResponse(customRes, '/api/analyses/custom');
+                    const cNorm = cParsed.ok && (cParsed.data?.status === 'OK' || cParsed.data?.success === true)
+                      ? normalizeAnalysisApiResponse(cParsed.data, match)
+                      : null;
+                    if (cNorm) {
+                      setSelectedAnalysis(cNorm);
+                      if (!cNorm.insufficientData) {
+                        persistAnalysisCacheEntry(match.id, { timestamp: Date.now(), analysis: cNorm, rateLimitNote: null });
+                      }
+                      setAnalyses(prev => {
+                        const idx = prev.findIndex(a => a.matchId === match.id);
+                        if (idx >= 0) { const copy = [...prev]; copy[idx] = cNorm; return copy; }
+                        return [cNorm, ...prev];
+                      });
+                      return;
+                    }
+                  } else if (customRes.status === 429) {
+                    const cErr = await safeParseApiJsonResponse(customRes, '/api/analyses/custom');
+                    const waitSec = registerRateLimit(customRes, cErr.ok ? cErr.data : null);
+                    setSelectedAnalysis(null);
+                    setSelectedAnalysisError(`Limite API (HTTP 429) atteinte — patientez ${waitSec}s.`);
+                    return;
+                  }
+                } catch {
+                  // Conserve le message d'erreur honnête ci-dessous
+                }
+              }
               const statusLabel =
                 errJson?.error === 'INVALID_API_KEY' || (res.status === 400 && /token|api key/i.test(String(apiMsg)))
                   ? 'Clé API football-data.org invalide ou refusée (HTTP 400)'
@@ -3379,6 +3588,80 @@ export default function App() {
     inFlightAnalysisPromiseRef.current.set(match.id, runPromise);
     return runPromise;
   };
+
+  // Préchargement progressif doux des analyses (1 match toutes les 4.5s, max 10, stop immédiat sur HTTP 429)
+  useEffect(() => {
+    if (isLoadingMatches || matches.length === 0) return;
+    if (rateLimitCooldownUntilRef.current > Date.now()) return;
+    let cancelled = false;
+    let timerId: number | null = null;
+    const queue = matches
+      .filter((m) => {
+        if (!m || !m.id || m.competition?.code === 'BF1' || m.id >= 900_000_000) return false;
+        const cached = clientAnalysisCacheRef.current.get(m.id);
+        return !(cached && Date.now() - cached.timestamp < ANALYSIS_CACHE_TTL_MS);
+      })
+      .slice(0, 10);
+    if (queue.length === 0) return;
+
+    const runNext = async (idx: number) => {
+      if (cancelled || idx >= queue.length) return;
+      if (rateLimitCooldownUntilRef.current > Date.now()) return;
+      const targetMatch = queue[idx];
+      const existing = clientAnalysisCacheRef.current.get(targetMatch.id);
+      if (existing && Date.now() - existing.timestamp < ANALYSIS_CACHE_TTL_MS) {
+        timerId = window.setTimeout(() => void runNext(idx + 1), 300);
+        return;
+      }
+      if (!inFlightAnalysisPromiseRef.current.has(targetMatch.id)) {
+        try {
+          const base = effectiveBaseUrl;
+          const headers: Record<string, string> = { Accept: 'application/json' };
+          if (ownerToken) headers.Authorization = `Bearer ${ownerToken}`;
+          const res = await fetchWithTimeout(`${base}/api/analyses/${targetMatch.id}`, { headers }, 20000);
+          if (cancelled) return;
+          if (res.status === 429) {
+            const parsed429 = await safeParseApiJsonResponse(res, `/api/analyses/${targetMatch.id}`);
+            registerRateLimit(res, parsed429.ok ? parsed429.data : null);
+            return;
+          }
+          if (res.ok) {
+            const parsed = await safeParseApiJsonResponse(res, `/api/analyses/${targetMatch.id}`);
+            const norm = parsed.ok && (parsed.data?.status === 'OK' || parsed.data?.success === true)
+              ? normalizeAnalysisApiResponse(parsed.data, targetMatch)
+              : null;
+            if (norm && !norm.insufficientData) {
+              persistAnalysisCacheEntry(targetMatch.id, {
+                timestamp: Date.now(),
+                analysis: norm,
+                rateLimitNote: parsed.ok ? (parsed.data?.rateLimitNote || null) : null
+              });
+              setAnalyses(prev => {
+                const existingIdx = prev.findIndex(a => a.matchId === targetMatch.id);
+                if (existingIdx >= 0) {
+                  const copy = [...prev];
+                  copy[existingIdx] = norm;
+                  return copy;
+                }
+                return [...prev, norm];
+              });
+            }
+          }
+        } catch {
+          // Ne jamais perturber l'interface lors du préchargement silencieux
+        }
+      }
+      if (!cancelled && rateLimitCooldownUntilRef.current <= Date.now()) {
+        timerId = window.setTimeout(() => void runNext(idx + 1), 4500);
+      }
+    };
+
+    timerId = window.setTimeout(() => void runNext(0), 3500);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [matches, isLoadingMatches, effectiveBaseUrl, ownerToken]);
 
   // Calculs Bankroll
   const stats = useMemo(() => {
@@ -4516,10 +4799,46 @@ export default function App() {
                         return new Date(a.utcDate).getTime() - new Date(b.utcDate).getTime();
                       });
 
-                      const dateFilteredHome =
+                      const matchesGeoClient = (m: RealMatch): boolean => {
+                        const geo = getClientMatchGeo(m);
+                        if (selectedContinentFilter !== 'ALL' && geo.continent !== selectedContinentFilter) return false;
+                        if (selectedCountryFilter !== 'ALL' && geo.country !== selectedCountryFilter) return false;
+                        if (selectedCompetitionFilter !== 'ALL') {
+                          const key = geo.compCode || geo.compName;
+                          if (key !== selectedCompetitionFilter && geo.compName !== selectedCompetitionFilter) return false;
+                        }
+                        return true;
+                      };
+
+                      const homeContinentCounts = new Map<string, number>();
+                      const homeCountryOptions = new Map<string, number>();
+                      const homeCompOptions = new Map<string, { code: string; name: string; count: number }>();
+                      for (const m of allHomeMatches) {
+                        const geo = getClientMatchGeo(m);
+                        homeContinentCounts.set(geo.continent, (homeContinentCounts.get(geo.continent) || 0) + 1);
+                        if (selectedContinentFilter === 'ALL' || geo.continent === selectedContinentFilter) {
+                          homeCountryOptions.set(geo.country, (homeCountryOptions.get(geo.country) || 0) + 1);
+                        }
+                        if (
+                          (selectedContinentFilter === 'ALL' || geo.continent === selectedContinentFilter) &&
+                          (selectedCountryFilter === 'ALL' || geo.country === selectedCountryFilter)
+                        ) {
+                          const k = geo.compCode || geo.compName;
+                          const ex = homeCompOptions.get(k);
+                          if (ex) ex.count++;
+                          else homeCompOptions.set(k, { code: k, name: geo.compName, count: 1 });
+                        }
+                      }
+                      const hasActiveGeoFilter =
+                        selectedContinentFilter !== 'ALL' ||
+                        selectedCountryFilter !== 'ALL' ||
+                        selectedCompetitionFilter !== 'ALL';
+
+                      const dateFilteredHome = (
                         selectedDateFilter === 'ALL'
                           ? allHomeMatches
-                          : allHomeMatches.filter((m) => getMatchOuagaDateKey(m) === selectedDateFilter);
+                          : allHomeMatches.filter((m) => getMatchOuagaDateKey(m) === selectedDateFilter)
+                      ).filter(matchesGeoClient);
 
                       const homeSliceLimit = Math.max(250, dateFilteredHome.length);
                       const homeDateGroups = groupMatchesByDateAndLeague(
@@ -4642,7 +4961,7 @@ export default function App() {
                                         <div className="flex-1 flex flex-col items-center text-center gap-1 min-w-0">
                                           <ClubCrest name={m.homeTeam.name} tla={m.homeTeam.tla} crest={m.homeTeam.crest} size="md" />
                                           <span className="text-[10px] font-bold text-white truncate w-full">
-                                            {m.homeTeam.shortName || m.homeTeam.name}
+                                            {m.homeTeam.name || m.homeTeam.shortName}
                                           </span>
                                         </div>
 
@@ -4658,7 +4977,7 @@ export default function App() {
                                         <div className="flex-1 flex flex-col items-center text-center gap-1 min-w-0">
                                           <ClubCrest name={m.awayTeam.name} tla={m.awayTeam.tla} crest={m.awayTeam.crest} size="md" />
                                           <span className="text-[10px] font-bold text-white truncate w-full">
-                                            {m.awayTeam.shortName || m.awayTeam.name}
+                                            {m.awayTeam.name || m.awayTeam.shortName}
                                           </span>
                                         </div>
                                       </div>
@@ -4753,7 +5072,7 @@ export default function App() {
                               {homeAvailableDateKeys.map((dk) => {
                                 const lbl = formatDateChipDisplay(dk, todayOuagaKey);
                                 const isSel = selectedDateFilter === dk;
-                                const dkCount = allHomeMatches.filter((m) => getMatchOuagaDateKey(m) === dk).length;
+                                const dkCount = allHomeMatches.filter((m) => getMatchOuagaDateKey(m) === dk && matchesGeoClient(m)).length;
                                 return (
                                   <button
                                     key={`date_${dk}`}
@@ -4770,6 +5089,112 @@ export default function App() {
                                   </button>
                                 );
                               })}
+                            </div>
+
+                            {/* Filtre mondial : Continent / Pays / Championnat (données réelles API uniquement) */}
+                            <div className="bg-[#121218] border border-[#2b2416] rounded-xl p-2 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[9px] font-bold text-[#f5d77f] uppercase tracking-wider">
+                                  Couverture mondiale ({worldCompetitionsCatalog?.totalAccessible ?? homeCompOptions.size} compétitions API)
+                                </span>
+                                {hasActiveGeoFilter && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedContinentFilter('ALL');
+                                      setSelectedCountryFilter('ALL');
+                                      setSelectedCompetitionFilter('ALL');
+                                    }}
+                                    className="text-[9px] font-bold text-[#d4af37] hover:underline"
+                                  >
+                                    Tout effacer
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex gap-1 overflow-x-auto pb-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedContinentFilter('ALL');
+                                    setSelectedCountryFilter('ALL');
+                                    setSelectedCompetitionFilter('ALL');
+                                  }}
+                                  className={`shrink-0 px-2 py-1 rounded-lg border text-[9px] font-bold ${
+                                    selectedContinentFilter === 'ALL'
+                                      ? 'bg-[#d4af37] text-black border-[#f5d77f]'
+                                      : 'bg-[#181820] text-gray-300 border-[#2b2516]'
+                                  }`}
+                                >
+                                  Monde ({allHomeMatches.length})
+                                </button>
+                                {WORLD_CONTINENTS_UI.map((cont) => {
+                                  const matchCnt = homeContinentCounts.get(cont) || 0;
+                                  const covCnt = worldCompetitionsCatalog?.continentCoverage.find((c) => c.continent === cont)?.competitionsCount || 0;
+                                  const isSel = selectedContinentFilter === cont;
+                                  const active = matchCnt > 0 || covCnt > 0;
+                                  return (
+                                    <button
+                                      key={`h_cont_${cont}`}
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedContinentFilter(cont);
+                                        setSelectedCountryFilter('ALL');
+                                        setSelectedCompetitionFilter('ALL');
+                                      }}
+                                      className={`shrink-0 px-2 py-1 rounded-lg border text-[9px] font-bold ${
+                                        isSel
+                                          ? 'bg-[#d4af37] text-black border-[#f5d77f]'
+                                          : active
+                                          ? 'bg-[#181820] text-gray-200 border-[#2b2516]'
+                                          : 'bg-[#111117] text-gray-500 border-[#201c13]'
+                                      }`}
+                                      title={active ? `${cont} : ${matchCnt} match(s), ${covCnt} compétition(s)` : `${cont} : 0 compétition accessible sur le plan API actuel`}
+                                    >
+                                      {WORLD_CONTINENT_SHORT_LABEL[cont] || cont} ({matchCnt})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <select
+                                  aria-label="Filtrer par pays"
+                                  value={selectedCountryFilter}
+                                  onChange={(e) => {
+                                    setSelectedCountryFilter(e.target.value);
+                                    setSelectedCompetitionFilter('ALL');
+                                  }}
+                                  className="bg-[#0d0d13] border border-[#2d2616] rounded-lg px-2 py-1 text-[10px] text-gray-200 focus:outline-none focus:border-[#d4af37]"
+                                >
+                                  <option value="ALL">Tous les pays ({homeCountryOptions.size})</option>
+                                  {Array.from(homeCountryOptions.entries())
+                                    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+                                    .map(([country, cnt]) => (
+                                      <option key={`hc_${country}`} value={country}>
+                                        {country} ({cnt})
+                                      </option>
+                                    ))}
+                                </select>
+                                <select
+                                  aria-label="Filtrer par championnat"
+                                  value={selectedCompetitionFilter}
+                                  onChange={(e) => setSelectedCompetitionFilter(e.target.value)}
+                                  className="bg-[#0d0d13] border border-[#2d2616] rounded-lg px-2 py-1 text-[10px] text-gray-200 focus:outline-none focus:border-[#d4af37]"
+                                >
+                                  <option value="ALL">Tous les championnats ({homeCompOptions.size})</option>
+                                  {Array.from(homeCompOptions.values())
+                                    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+                                    .map((c) => (
+                                      <option key={`hl_${c.code}`} value={c.code}>
+                                        {c.name} ({c.count})
+                                      </option>
+                                    ))}
+                                </select>
+                              </div>
+                              {worldCompetitionsCatalog?.disclaimer && selectedContinentFilter !== 'ALL' && (homeContinentCounts.get(selectedContinentFilter) || 0) === 0 && (
+                                <div className="text-[9px] text-amber-300/90 leading-snug">
+                                  {selectedContinentFilter} : aucune compétition accessible sur votre plan football-data.org V4 actuel (0 match fictif affiché).
+                                </div>
+                              )}
                             </div>
                           </section>
 
@@ -4861,7 +5286,7 @@ export default function App() {
                                                 <div className="flex-1 flex items-center gap-2 min-w-0">
                                                   <ClubCrest name={m.homeTeam.name} tla={m.homeTeam.tla} crest={m.homeTeam.crest} size="sm" />
                                                   <span className="text-[11px] font-bold text-white truncate">
-                                                    {m.homeTeam.shortName || m.homeTeam.name}
+                                                    {m.homeTeam.name || m.homeTeam.shortName}
                                                   </span>
                                                 </div>
                                                 <span className="px-2 py-0.5 rounded bg-[#0b0b0f] border border-[#2c2516] font-mono text-[10px] font-black text-[#f5d77f]">
@@ -4869,10 +5294,26 @@ export default function App() {
                                                 </span>
                                                 <div className="flex-1 flex items-center justify-end gap-2 min-w-0">
                                                   <span className="text-[11px] font-bold text-white truncate text-right">
-                                                    {m.awayTeam.shortName || m.awayTeam.name}
+                                                    {m.awayTeam.name || m.awayTeam.shortName}
                                                   </span>
                                                   <ClubCrest name={m.awayTeam.name} tla={m.awayTeam.tla} crest={m.awayTeam.crest} size="sm" />
                                                 </div>
+                                              </div>
+                                              <div className="flex items-center justify-end pt-1">
+                                                <button
+                                                  type="button"
+                                                  onClick={(ev) => {
+                                                    ev.stopPropagation();
+                                                    void selectMatchForAnalysis(m);
+                                                  }}
+                                                  className="px-2.5 py-1 rounded-lg bg-[#241d0c] border border-[#d4af37]/60 text-[#f5d77f] hover:bg-[#d4af37] hover:text-black text-[9px] font-black uppercase tracking-wider transition-colors"
+                                                >
+                                                  {(() => {
+                                                    const cached = clientAnalysisCacheRef.current.get(m.id);
+                                                    const hasReal = cached && Date.now() - cached.timestamp < ANALYSIS_CACHE_TTL_MS && !cached.analysis.insufficientData;
+                                                    return hasReal ? 'Voir Analyse' : 'Analyser';
+                                                  })()}
+                                                </button>
                                               </div>
                                             </div>
                                           );
@@ -4957,7 +5398,7 @@ export default function App() {
                                             <div className="flex-1 flex items-center gap-2 min-w-0">
                                               <ClubCrest name={m.homeTeam.name} tla={m.homeTeam.tla} crest={m.homeTeam.crest} size="sm" />
                                               <span className="text-[11px] font-bold text-white truncate">
-                                                {m.homeTeam.shortName || m.homeTeam.name}
+                                                {m.homeTeam.name || m.homeTeam.shortName}
                                               </span>
                                             </div>
 
@@ -4967,20 +5408,34 @@ export default function App() {
 
                                             <div className="flex-1 flex items-center justify-end gap-2 min-w-0">
                                               <span className="text-[11px] font-bold text-white truncate text-right">
-                                                {m.awayTeam.shortName || m.awayTeam.name}
+                                                {m.awayTeam.name || m.awayTeam.shortName}
                                               </span>
                                               <ClubCrest name={m.awayTeam.name} tla={m.awayTeam.tla} crest={m.awayTeam.crest} size="sm" />
                                             </div>
                                           </div>
 
-                                          {/* Pronostic sous chaque match */}
+                                          {/* Pronostic + Bouton explicite ANALYSER sous chaque match */}
                                           <div className="pt-1.5 border-t border-[#1e1b13] flex items-center justify-between gap-2 text-[10px]">
-                                            <span className={hasRealProno ? 'font-bold text-[#f5d77f] truncate' : 'text-gray-300 truncate'}>
-                                              {pronosticText}
-                                            </span>
-                                            <span className="font-mono font-bold text-[#d4af37] shrink-0 tabular-nums">
-                                              {pronosticRight}
-                                            </span>
+                                            <div className="min-w-0 flex-1">
+                                              <div className={hasRealProno ? 'font-bold text-[#f5d77f] truncate' : 'text-gray-300 truncate'}>
+                                                {pronosticText}
+                                              </div>
+                                              {hasRealProno && (
+                                                <div className="text-[8px] font-mono font-bold text-[#d4af37] tabular-nums truncate">
+                                                  {pronosticRight}
+                                                </div>
+                                              )}
+                                            </div>
+                                            <button
+                                              type="button"
+                                              onClick={(ev) => {
+                                                ev.stopPropagation();
+                                                void selectMatchForAnalysis(m);
+                                              }}
+                                              className="shrink-0 px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#f5d77f] to-[#d4af37] text-black font-black text-[9px] uppercase tracking-wider hover:brightness-110"
+                                            >
+                                              {a ? 'Voir Analyse' : 'Analyser'}
+                                            </button>
                                           </div>
                                           {a && (
                                             <div className="flex flex-wrap items-center justify-between gap-1.5 text-[8px] font-mono tabular-nums pt-0.5">
@@ -5078,10 +5533,45 @@ export default function App() {
                           ? finishedOnly
                           : orderedAll;
 
-                      const displayedMatches =
+                      const matchesGeoClientTab = (m: RealMatch): boolean => {
+                        const geo = getClientMatchGeo(m);
+                        if (selectedContinentFilter !== 'ALL' && geo.continent !== selectedContinentFilter) return false;
+                        if (selectedCountryFilter !== 'ALL' && geo.country !== selectedCountryFilter) return false;
+                        if (selectedCompetitionFilter !== 'ALL') {
+                          const key = geo.compCode || geo.compName;
+                          if (key !== selectedCompetitionFilter && geo.compName !== selectedCompetitionFilter) return false;
+                        }
+                        return true;
+                      };
+                      const tabContinentCounts = new Map<string, number>();
+                      const tabCountryOptions = new Map<string, number>();
+                      const tabCompOptions = new Map<string, { code: string; name: string; count: number }>();
+                      for (const m of statusFiltered) {
+                        const geo = getClientMatchGeo(m);
+                        tabContinentCounts.set(geo.continent, (tabContinentCounts.get(geo.continent) || 0) + 1);
+                        if (selectedContinentFilter === 'ALL' || geo.continent === selectedContinentFilter) {
+                          tabCountryOptions.set(geo.country, (tabCountryOptions.get(geo.country) || 0) + 1);
+                        }
+                        if (
+                          (selectedContinentFilter === 'ALL' || geo.continent === selectedContinentFilter) &&
+                          (selectedCountryFilter === 'ALL' || geo.country === selectedCountryFilter)
+                        ) {
+                          const k = geo.compCode || geo.compName;
+                          const ex = tabCompOptions.get(k);
+                          if (ex) ex.count++;
+                          else tabCompOptions.set(k, { code: k, name: geo.compName, count: 1 });
+                        }
+                      }
+                      const hasActiveGeoFilterTab =
+                        selectedContinentFilter !== 'ALL' ||
+                        selectedCountryFilter !== 'ALL' ||
+                        selectedCompetitionFilter !== 'ALL';
+
+                      const displayedMatches = (
                         selectedDateFilter === 'ALL'
                           ? statusFiltered
-                          : statusFiltered.filter((m) => getMatchOuagaDateKey(m) === selectedDateFilter);
+                          : statusFiltered.filter((m) => getMatchOuagaDateKey(m) === selectedDateFilter)
+                      ).filter(matchesGeoClientTab);
 
                       const matchesSliceLimit = Math.max(250, displayedMatches.length);
                       const matchDateGroups = groupMatchesByDateAndLeague(
@@ -5190,7 +5680,7 @@ export default function App() {
                             {availableDateKeys.map((dk) => {
                               const lbl = formatDateChipDisplay(dk, todayOuagaKey);
                               const isSel = selectedDateFilter === dk;
-                              const dkCount = statusFiltered.filter((m) => getMatchOuagaDateKey(m) === dk).length;
+                              const dkCount = statusFiltered.filter((m) => getMatchOuagaDateKey(m) === dk && matchesGeoClientTab(m)).length;
                               return (
                                 <button
                                   key={`mdate_${dk}`}
@@ -5207,6 +5697,104 @@ export default function App() {
                                 </button>
                               );
                             })}
+                          </div>
+
+                          {/* Filtres mondiaux Continent / Pays / Championnat (Matchs) */}
+                          <div className="bg-[#121218] border border-[#2b2416] rounded-xl p-2 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[9px] font-bold text-[#f5d77f] uppercase tracking-wider">
+                                Continents, pays & championnats
+                              </span>
+                              {hasActiveGeoFilterTab && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedContinentFilter('ALL');
+                                    setSelectedCountryFilter('ALL');
+                                    setSelectedCompetitionFilter('ALL');
+                                  }}
+                                  className="text-[9px] font-bold text-[#d4af37] hover:underline"
+                                >
+                                  Tout effacer
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex gap-1 overflow-x-auto pb-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedContinentFilter('ALL');
+                                  setSelectedCountryFilter('ALL');
+                                  setSelectedCompetitionFilter('ALL');
+                                }}
+                                className={`shrink-0 px-2 py-1 rounded-lg border text-[9px] font-bold ${
+                                  selectedContinentFilter === 'ALL'
+                                    ? 'bg-[#d4af37] text-black border-[#f5d77f]'
+                                    : 'bg-[#181820] text-gray-300 border-[#2b2516]'
+                                }`}
+                              >
+                                Monde ({statusFiltered.length})
+                              </button>
+                              {WORLD_CONTINENTS_UI.map((cont) => {
+                                const cnt = tabContinentCounts.get(cont) || 0;
+                                const isSel = selectedContinentFilter === cont;
+                                return (
+                                  <button
+                                    key={`t_cont_${cont}`}
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedContinentFilter(cont);
+                                      setSelectedCountryFilter('ALL');
+                                      setSelectedCompetitionFilter('ALL');
+                                    }}
+                                    className={`shrink-0 px-2 py-1 rounded-lg border text-[9px] font-bold ${
+                                      isSel
+                                        ? 'bg-[#d4af37] text-black border-[#f5d77f]'
+                                        : cnt > 0
+                                        ? 'bg-[#181820] text-gray-200 border-[#2b2516]'
+                                        : 'bg-[#111117] text-gray-500 border-[#201c13]'
+                                    }`}
+                                  >
+                                    {WORLD_CONTINENT_SHORT_LABEL[cont] || cont} ({cnt})
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <select
+                                aria-label="Pays (Matchs)"
+                                value={selectedCountryFilter}
+                                onChange={(e) => {
+                                  setSelectedCountryFilter(e.target.value);
+                                  setSelectedCompetitionFilter('ALL');
+                                }}
+                                className="bg-[#0d0d13] border border-[#2d2616] rounded-lg px-2 py-1 text-[10px] text-gray-200 focus:outline-none focus:border-[#d4af37]"
+                              >
+                                <option value="ALL">Tous pays ({tabCountryOptions.size})</option>
+                                {Array.from(tabCountryOptions.entries())
+                                  .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+                                  .map(([country, cnt]) => (
+                                    <option key={`tc_${country}`} value={country}>
+                                      {country} ({cnt})
+                                    </option>
+                                  ))}
+                              </select>
+                              <select
+                                aria-label="Championnat (Matchs)"
+                                value={selectedCompetitionFilter}
+                                onChange={(e) => setSelectedCompetitionFilter(e.target.value)}
+                                className="bg-[#0d0d13] border border-[#2d2616] rounded-lg px-2 py-1 text-[10px] text-gray-200 focus:outline-none focus:border-[#d4af37]"
+                              >
+                                <option value="ALL">Tous championnats ({tabCompOptions.size})</option>
+                                {Array.from(tabCompOptions.values())
+                                  .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+                                  .map((c) => (
+                                    <option key={`tl_${c.code}`} value={c.code}>
+                                      {c.name} ({c.count})
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
                           </div>
 
                           {/* Statut dédié Ligue 1 Burkina Faso (API-Football v3 — zéro donnée fictive) */}
@@ -5376,7 +5964,7 @@ export default function App() {
                                               <div className="flex-1 flex items-center gap-2 min-w-0">
                                                 <ClubCrest name={m.homeTeam.name} tla={m.homeTeam.tla} crest={m.homeTeam.crest} size="sm" />
                                                 <span className="text-[11px] font-bold text-white truncate">
-                                                  {m.homeTeam.shortName || m.homeTeam.name}
+                                                  {m.homeTeam.name || m.homeTeam.shortName}
                                                 </span>
                                               </div>
                                               <span className="px-2 py-0.5 rounded bg-[#0b0b0f] border border-[#2c2516] font-mono text-[10px] font-black text-[#f5d77f]">
@@ -5384,10 +5972,26 @@ export default function App() {
                                               </span>
                                               <div className="flex-1 flex items-center justify-end gap-2 min-w-0">
                                                 <span className="text-[11px] font-bold text-white truncate text-right">
-                                                  {m.awayTeam.shortName || m.awayTeam.name}
+                                                  {m.awayTeam.name || m.awayTeam.shortName}
                                                 </span>
                                                 <ClubCrest name={m.awayTeam.name} tla={m.awayTeam.tla} crest={m.awayTeam.crest} size="sm" />
                                               </div>
+                                            </div>
+                                            <div className="flex items-center justify-end pt-1">
+                                              <button
+                                                type="button"
+                                                onClick={(ev) => {
+                                                  ev.stopPropagation();
+                                                  void selectMatchForAnalysis(m);
+                                                }}
+                                                className="px-2.5 py-1 rounded-lg bg-[#241d0c] border border-[#d4af37]/60 text-[#f5d77f] hover:bg-[#d4af37] hover:text-black text-[9px] font-black uppercase tracking-wider transition-colors"
+                                              >
+                                                {(() => {
+                                                  const cached = clientAnalysisCacheRef.current.get(m.id);
+                                                  const hasReal = cached && Date.now() - cached.timestamp < ANALYSIS_CACHE_TTL_MS && !cached.analysis.insufficientData;
+                                                  return hasReal ? 'Voir Analyse' : 'Analyser';
+                                                })()}
+                                              </button>
                                             </div>
                                           </div>
                                         ))}
@@ -5474,7 +6078,7 @@ export default function App() {
                                           <div className="flex-1 flex items-center gap-2 min-w-0">
                                             <ClubCrest name={m.homeTeam.name} tla={m.homeTeam.tla} crest={m.homeTeam.crest} size="sm" />
                                             <span className="text-[11px] font-bold text-white truncate">
-                                              {m.homeTeam.shortName || m.homeTeam.name}
+                                              {m.homeTeam.name || m.homeTeam.shortName}
                                             </span>
                                           </div>
 
@@ -5486,19 +6090,33 @@ export default function App() {
 
                                           <div className="flex-1 flex items-center justify-end gap-2 min-w-0">
                                             <span className="text-[11px] font-bold text-white text-right truncate">
-                                              {m.awayTeam.shortName || m.awayTeam.name}
+                                              {m.awayTeam.name || m.awayTeam.shortName}
                                             </span>
                                             <ClubCrest name={m.awayTeam.name} tla={m.awayTeam.tla} crest={m.awayTeam.crest} size="sm" />
                                           </div>
                                         </div>
 
-                                        <div className="pt-1.5 border-t border-[#1e1b13] flex items-center justify-between text-[10px]">
-                                          <span className={hasRealProno ? 'text-[#f5d77f] font-bold truncate' : 'text-gray-300 truncate'}>
-                                            {pronoText}
-                                          </span>
-                                          <span className="text-[#d4af37] font-mono font-bold shrink-0 tabular-nums">
-                                            {pronoMeta}
-                                          </span>
+                                        <div className="pt-1.5 border-t border-[#1e1b13] flex items-center justify-between gap-2 text-[10px]">
+                                          <div className="min-w-0 flex-1">
+                                            <div className={hasRealProno ? 'text-[#f5d77f] font-bold truncate' : 'text-gray-300 truncate'}>
+                                              {pronoText}
+                                            </div>
+                                            {hasRealProno && (
+                                              <div className="text-[8px] text-[#d4af37] font-mono font-bold tabular-nums truncate">
+                                                {pronoMeta}
+                                              </div>
+                                            )}
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={(ev) => {
+                                              ev.stopPropagation();
+                                              void selectMatchForAnalysis(m);
+                                            }}
+                                            className="shrink-0 px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#f5d77f] to-[#d4af37] text-black font-black text-[9px] uppercase tracking-wider hover:brightness-110"
+                                          >
+                                            {a ? 'Voir Analyse' : 'Analyser'}
+                                          </button>
                                         </div>
                                         {a && (
                                           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[8px] font-mono tabular-nums pt-0.5">
@@ -5891,7 +6509,7 @@ export default function App() {
                                   const tag = t.tier === 'HAUTE' ? '★' : t.tier === 'MODEREE' ? '◆' : t.tier === 'LIMITEE' ? '•' : '○';
                                   return (
                                     <option key={m.id} value={m.id}>
-                                      {tag} [{m.competition.code || m.competition.name}] {m.homeTeam.shortName || m.homeTeam.name} vs {m.awayTeam.shortName || m.awayTeam.name}
+                                      {tag} [{m.competition.code || m.competition.name}] {m.homeTeam.name || m.homeTeam.shortName} vs {m.awayTeam.name || m.awayTeam.shortName}
                                     </option>
                                   );
                                 })}
@@ -5927,7 +6545,7 @@ export default function App() {
                                     }`}
                                   >
                                     <span className={`w-1.5 h-1.5 rounded-full ${selectedAnalysisMatchId === m.id ? 'bg-black' : dotColor}`} />
-                                    <span>{m.homeTeam.tla || m.homeTeam.shortName?.slice(0, 3)} vs {m.awayTeam.tla || m.awayTeam.shortName?.slice(0, 3)}</span>
+                                    <span>{m.homeTeam.name || m.homeTeam.shortName} vs {m.awayTeam.name || m.awayTeam.shortName}</span>
                                   </button>
                                 );
                               })}
@@ -7032,11 +7650,11 @@ export default function App() {
                                 </span>
                               </div>
                               <div className="flex items-center justify-between text-xs font-bold text-white">
-                                <span className="flex-1 truncate">{hm.homeTeam.shortName || hm.homeTeam.name}</span>
+                                <span className="flex-1 truncate">{hm.homeTeam.name || hm.homeTeam.shortName}</span>
                                 <span className="px-2 py-0.5 mx-1.5 bg-[#0c0c10] rounded font-mono text-[#f5d77f] border border-[#2b2719]">
                                   {hm.score?.fullTime?.home ?? '-'} - {hm.score?.fullTime?.away ?? '-'}
                                 </span>
-                                <span className="flex-1 text-right truncate">{hm.awayTeam.shortName || hm.awayTeam.name}</span>
+                                <span className="flex-1 text-right truncate">{hm.awayTeam.name || hm.awayTeam.shortName}</span>
                               </div>
                               <div className="text-[9px] text-gray-500 mt-1 font-mono">
                                 {formatMatchDateTime(hm.utcDate)} GMT
@@ -7906,7 +8524,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => {
-                                clientAnalysisCacheRef.current.clear();
+                                clearAnalysisCache();
                                 setSettingsSavedMessage('Cache local vidé et synchronisation relancée.');
                                 void fetchMatchesAndAnalyses(undefined, true);
                               }}

@@ -866,6 +866,7 @@ app.get('/api/health', (_req, res) => {
       '/api/matches/today',
       '/api/matches/upcoming',
       '/api/matches/history',
+      '/api/competitions',
       '/api/football-diagnostic',
       '/api/analyses',
       '/api/analyses/custom',
@@ -1040,6 +1041,31 @@ app.get('/api/matches/upcoming', async (req, res) => {
       error: 'SERVER_ERROR',
       message: err?.message || 'Erreur lors de la récupération des matchs à venir',
       matches: []
+    });
+  }
+});
+
+/**
+ * Découverte mondiale automatique des compétitions accessibles via football-data.org V4 (/api/competitions)
+ * Supporte ?continent=..., ?country=..., ?refresh=1 (clé API exclusivement côté serveur).
+ */
+app.get('/api/competitions', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const continent = typeof req.query.continent === 'string' ? req.query.continent : undefined;
+    const country = typeof req.query.country === 'string' ? req.query.country : undefined;
+    const result: any = await footballService.getAccessibleCompetitions({ bypassCache, continent, country });
+    const statusCode = result?.status === 'OK' ? 200 : result?.httpStatus || 503;
+    return res.status(statusCode).json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SERVER_ERROR',
+      message: err?.message || 'Erreur lors de la découverte des compétitions mondiales',
+      competitions: []
     });
   }
 });
