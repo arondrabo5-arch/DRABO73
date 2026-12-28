@@ -1720,7 +1720,7 @@ app.get('/api/vip/coupons', async (req, res) => {
       .filter((a: any) => !a.insufficientData && a.doubleChance)
       .sort((a: any, b: any) => Number(b.confidence?.percentage || 0) - Number(a.confidence?.percentage || 0));
 
-    const securite = qualified.slice(0, isOwner ? 5 : 2).map((a: any) => ({
+    const securite = qualified.slice(0, isOwner ? 3 : 2).map((a: any) => ({
       matchId: a.matchId,
       matchName: a.matchName,
       competition: a.competition,
@@ -1799,7 +1799,7 @@ app.get('/api/vip/coupons', async (req, res) => {
         return Number(y.bestCorner.probabilityPct) - Number(x.bestCorner.probabilityPct);
       });
 
-    const cornersCoupons = cornersEligible.slice(0, 5).map(({ a, bestCorner }: any) => ({
+    const cornersCoupons = cornersEligible.slice(0, 3).map(({ a, bestCorner }: any) => ({
       matchId: a.matchId,
       matchName: a.matchName,
       competition: a.competition,
