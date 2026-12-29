@@ -1300,6 +1300,12 @@ interface BetRecord {
 const RENDER_BASE_URL = 'https://drabo73-we6c.onrender.com';
 const OWNER_WALLET_PHONE = '22667194768';
 const OFFICIAL_RECEIVING_PHONE_DISPLAY = '+226 67 19 47 68';
+const WHATSAPP_GROUP_URL = 'https://chat.whatsapp.com/LVFpcjpmY0TFownks6Ycu8?s=cl&p=a&iam=2';
+const WhatsAppIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+    <path d="M20.52 3.48A11.86 11.86 0 0 0 12.06 0C5.49 0 .14 5.34.14 11.91c0 2.1.55 4.15 1.59 5.95L0 24l6.33-1.66a11.9 11.9 0 0 0 5.73 1.46h.01c6.57 0 11.92-5.34 11.92-11.91 0-3.18-1.24-6.17-3.47-8.41ZM12.07 21.8h-.01a9.89 9.89 0 0 1-5.04-1.38l-.36-.21-3.75.98 1-3.66-.24-.38a9.87 9.87 0 0 1-1.52-5.24c0-5.46 4.44-9.9 9.92-9.9 2.65 0 5.14 1.03 7.01 2.9a9.83 9.83 0 0 1 2.9 7c0 5.46-4.45 9.89-9.91 9.89Zm5.44-7.41c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.16-.17.2-.35.22-.64.07-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.49-1.76-1.66-2.06-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.61-.92-2.21-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.48s1.07 2.88 1.21 3.07c.15.2 2.1 3.2 5.08 4.49.71.31 1.26.49 1.69.63.71.22 1.36.19 1.87.12.57-.09 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35Z" />
+  </svg>
+);
 const ALLOWED_CLIENT_PROOF_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 const isSafeProofImageDataUrl = (value?: unknown): value is string =>
   typeof value === 'string' && value.length <= 850_000 && ALLOWED_CLIENT_PROOF_DATA_URL.test(value);
@@ -4393,7 +4399,7 @@ export default function App() {
               }`}
             >
               <Code2 className="w-3.5 h-3.5" />
-              <span>Projet Android (68 fichiers)</span>
+              <span>Projet Android (69 fichiers)</span>
             </button>
 
             <button
@@ -4849,6 +4855,17 @@ export default function App() {
 
                       return (
                         <div className="p-3 space-y-3.5">
+                          {/* Accès rapide officiel Groupe WhatsApp DRABO73 */}
+                          <a
+                            href={WHATSAPP_GROUP_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex items-center justify-center gap-2 w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-[#1d170b] via-[#121218] to-[#1d170b] border border-[#d4af37]/75 text-[#f5d77f] hover:from-[#d4af37] hover:to-[#aa820a] hover:text-black font-black text-[11px] uppercase tracking-wider shadow-md transition-all group"
+                          >
+                            <WhatsAppIcon className="w-4 h-4 shrink-0 text-[#25D366] group-hover:text-black transition-colors" />
+                            <span>REJOINDRE NOTRE GROUPE WHATSAPP</span>
+                          </a>
+
                           {/* Carrousel des Grandes Rencontres */}
                           <section className="space-y-2">
                             <div className="flex items-center justify-between gap-2">
@@ -8610,6 +8627,16 @@ export default function App() {
 
                         <div className="space-y-2">
                           <a
+                            href={WHATSAPP_GROUP_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex items-center justify-center gap-2 w-full bg-gradient-to-r from-[#1d170b] via-[#121218] to-[#1d170b] border border-[#d4af37] text-[#f5d77f] hover:from-[#d4af37] hover:to-[#aa820a] hover:text-black font-black text-xs p-3 rounded-xl text-center shadow-md transition-all group"
+                          >
+                            <WhatsAppIcon className="w-4 h-4 shrink-0 text-[#25D366] group-hover:text-black transition-colors" />
+                            <span>REJOINDRE NOTRE GROUPE WHATSAPP</span>
+                          </a>
+
+                          <a
                             href="https://t.me/drabo73_vip"
                             target="_blank"
                             rel="noopener noreferrer"
@@ -9207,7 +9234,7 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-base font-black text-white">
-                    APK V4.0.4 (versionCode 14) &amp; Sources Android (68 fichiers)
+                    APK V4.0.4 (versionCode 14) &amp; Sources Android (69 fichiers)
                   </h3>
                   <p className="text-xs text-[#d4af37]">
                     Workflow GitHub Actions V4.0.4 (Gradle 8.4 + JDK 17 + Android SDK 34)
@@ -9221,10 +9248,10 @@ export default function App() {
                   <span>APK V4.0.4 (versionCode 14) compilé sur GitHub Actions — DRABO73-VIP-PRONOS-v4.0.4-debug-apk</span>
                 </p>
                 <p>
-                  Sources complètes (<strong>68 fichiers</strong> dont <code className="text-white">SafeJson.kt</code>, cache disque 6&nbsp;h, gzip/keep-alive, requêtes parallèles et Coil SVG) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.4.zip</code> : <code className="text-white">versionCode = 14</code>, <code className="text-white">versionName = 4.0.4</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
+                  Sources complètes (<strong>69 fichiers</strong> dont <code className="text-white">SafeJson.kt</code>, cache disque 6&nbsp;h, gzip/keep-alive, requêtes parallèles et Coil SVG) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.4.zip</code> : <code className="text-white">versionCode = 14</code>, <code className="text-white">versionName = 4.0.4</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
                 </p>
                 <p className="text-emerald-200/90">
-                  Run GitHub Actions vérifié : <code className="text-white">51999497203</code> (commit <code className="text-white">1a4d78bcb4da</code>, artifact <code className="text-white">17931916555</code>, 6&nbsp;944&nbsp;847 octets). Le téléchargement de l&apos;artefact nécessite d&apos;être connecté à GitHub (APK debug — pour un APK release signé, ajouter les secrets keystore dans <code className="text-white">DRABO73-ANDROID</code>).
+                  Dernier run GitHub Actions vérifié : <code className="text-white">52296183209</code> (commit <code className="text-white">0aa769f</code>, artifact <code className="text-white">18050921774</code>, 6,64&nbsp;Mo). Le téléchargement nécessite d&apos;être connecté à GitHub (APK debug — pour un APK release signé, ajouter les secrets keystore dans <code className="text-white">DRABO73-ANDROID</code>).
                 </p>
               </div>
 
@@ -9272,10 +9299,10 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#252014] pt-4">
-                <div className="text-xs text-gray-400">APK V4.0.4 (versionCode 14) • 68 fichiers sources Android vérifiés • Moteur Poisson + Dixon-Coles V2</div>
+                <div className="text-xs text-gray-400">APK V4.0.4 (versionCode 14) • 69 fichiers sources Android vérifiés • Moteur Poisson + Dixon-Coles V2</div>
                 <div className="flex flex-wrap items-center gap-2">
                   <a
-                    href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51999497203/artifacts/17931916555"
+                    href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/52296183209"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"

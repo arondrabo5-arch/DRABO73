@@ -3448,17 +3448,18 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(wf404.includes('SafeJson.kt') && wf404.includes('DRABO73-ANDROID-V4.0.4*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.4*.zip');
     console.log(`PASS 30: DRABO73-ANDROID-V4.0.3.zip vérifié (${and403List.length} fichiers, versionCode 13 / v4.0.3, SafeJson.kt, 0 appel Gson non sécurisé, 0 escape Kotlin invalide)`);
 
-    // 31. Vérification DRABO73-ANDROID-V4.0.4.zip (68 fichiers, versionCode 14, optimisation réseau Infinix Android 12)
+    // 31. Vérification DRABO73-ANDROID-V4.0.4.zip (69 fichiers, versionCode 14, groupe WhatsApp + optimisation réseau Infinix Android 12)
     const r31 = await fetch(`${BASE_URL}/DRABO73-ANDROID-V4.0.4.zip`, { method: 'HEAD' });
     assert.equal(r31.status, 200, '/DRABO73-ANDROID-V4.0.4.zip doit répondre 200');
     assert.ok((r31.headers.get('content-disposition') || '').includes('DRABO73-ANDROID-V4.0.4.zip'), 'Content-Disposition doit cibler V4.0.4');
     const and404 = path.join(ROOT_DIR, 'public', 'DRABO73-ANDROID-V4.0.4.zip');
     const and404List = execFileSync('unzip', ['-Z1', and404], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
-    assert.equal(and404List.length, 68, 'DRABO73-ANDROID-V4.0.4.zip doit contenir exactement 68 fichiers');
+    assert.equal(and404List.length, 69, 'DRABO73-ANDROID-V4.0.4.zip doit contenir exactement 69 fichiers');
     const gradle404 = execFileSync('unzip', ['-p', and404, 'app/build.gradle.kts'], { encoding: 'utf8' });
     assert.ok(gradle404.includes('versionCode = 14') && gradle404.includes('versionName = "4.0.4"'), 'V4.0.4 doit avoir versionCode = 14 et versionName = "4.0.4"');
     const constants404 = execFileSync('unzip', ['-p', and404, 'app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt'], { encoding: 'utf8' });
     assert.ok(constants404.includes('APP_VERSION_NAME = "4.0.4"') && constants404.includes('APP_VERSION_CODE = 14'), 'Constants.kt V4.0.4 doit avoir version 4.0.4 / code 14');
+    assert.ok(constants404.includes('WHATSAPP_GROUP_URL = "https://chat.whatsapp.com/LVFpcjpmY0TFownks6Ycu8?s=cl&p=a&iam=2"'), 'Constants.kt V4.0.4 doit exposer WHATSAPP_GROUP_URL officiel');
     assert.ok(constants404.includes('fun stripInvisibleChars('), 'Constants.kt V4.0.4 doit définir stripInvisibleChars (fix CI 727607f)');
     assert.ok(constants404.includes('Regex("\\\\s+")'), 'Constants.kt V4.0.4 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
     assert.ok(!constants404.includes('Regex("\\s+")'), 'Constants.kt V4.0.4 ne doit contenir aucun escape Kotlin invalide \\s+');

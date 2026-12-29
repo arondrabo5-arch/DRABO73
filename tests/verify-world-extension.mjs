@@ -141,14 +141,14 @@ async function run() {
     assert.ok(appSrc.includes('/api/competitions') && appSrc.includes('WORLD_CONTINENTS_UI') && appSrc.includes('selectedContinentFilter'), 'Web UI doit charger /api/competitions et filtrer par continent/pays/championnat');
     const andZip = path.join(ROOT_DIR, 'public/DRABO73-ANDROID-V4.0.4.zip');
     const andList = execFileSync('unzip', ['-Z1', andZip], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
-    assert.equal(andList.length, 68, 'ZIP Android V4.0.4 doit contenir exactement 68 fichiers');
+    assert.equal(andList.length, 69, 'ZIP Android V4.0.4 doit contenir exactement 69 fichiers');
     const pt = execFileSync('unzip', ['-p', andZip, 'app/src/main/java/com/drabo73/vip/pronos/data/model/PronoTicket.kt'], { encoding: 'utf8' });
     const pf = execFileSync('unzip', ['-p', andZip, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt'], { encoding: 'utf8' });
     const pr = execFileSync('unzip', ['-p', andZip, 'app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt'], { encoding: 'utf8' });
     assert.ok(pt.includes('val continent: String = ""') && pt.includes('val country: String = ""'), 'PronoTicket.kt doit exposer continent et country');
     assert.ok(pr.includes('fun resolveContinentName('), 'PronoRepository.kt doit classifier les continents');
     assert.ok(pf.includes('buildWorldFilterStrip(') && pf.includes('ticketMatchesGeoFilter('), 'PronosFragment.kt doit afficher les filtres continent/pays/ligue');
-    console.log('PASS 4: Web & Android V4.0.4 (68 fichiers) intègrent le filtre mondial complet');
+    console.log('PASS 4: Web & Android V4.0.4 (69 fichiers) intègrent le filtre mondial complet');
 
     console.log('\nALL WORLD FOOTBALL EXTENSION TESTS PASSED: 4/4');
   } finally {

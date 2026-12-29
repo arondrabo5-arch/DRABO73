@@ -265,7 +265,7 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
   const entries: Array<{ relPath: string; buffer: Buffer }> = [];
   const seen = new Set<string>();
 
-  // 1. Publie directement les 68 fichiers Android V4.0.4 (versionCode 14 : cache disque, gzip/keep-alive, SafeJson, Coil SVG, workflow YAML réparé)
+  // 1. Publie directement les 69 fichiers Android V4.0.4 (versionCode 14 : groupe WhatsApp, analyse auto, cache disque, gzip/keep-alive, SafeJson, Coil SVG)
   for (const [key, item] of Object.entries(ANDROID_FILES)) {
     const relPath = String(item?.path || key).replace(/^\/+/, '');
     if (!relPath || seen.has(relPath)) continue;
@@ -326,8 +326,8 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.4 — Analyse auto par match (noms complets, IDs équipes, cache), extension mondiale, max 3 par coupon'
-      : 'DRABO73 V4.0.4 — Analyse auto par match (noms complets, O/U 0.5-4.5, cache, préchargement), extension mondiale, coupons max 3';
+      ? 'DRABO73-ANDROID V4.0.4 — Groupe WhatsApp (Accueil & Support), icône vectorielle, Android 12-14, analyse auto'
+      : 'DRABO73 V4.0.4 — Bouton Groupe WhatsApp (Accueil & Support), icône WhatsApp noir & or, synchronisation V4.0.4';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 
   // 1. Vérifie que le dépôt EXISTE et que l'utilisateur a les droits d'écriture (ne crée JAMAIS de nouveau dépôt)

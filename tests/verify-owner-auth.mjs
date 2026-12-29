@@ -186,17 +186,18 @@ try {
   assert.ok(Number(blocked.headers.get('retry-after')) > 0);
   ok('Protection anti brute-force active (HTTP 429 + Retry-After après 10 échecs)');
 
-  // 9. Vérification archive Android V4.0.4 mise à jour (68 fichiers, zéro secret)
+  // 9. Vérification archive Android V4.0.4 mise à jour (69 fichiers, zéro secret)
   const checkPy = execFileSync('python3', ['-c', `
 import zipfile
 with zipfile.ZipFile('DRABO73_LIVRAISON_FINALE/DRABO73-ANDROID-V4.0.4.zip') as z:
     names = z.namelist()
-    assert len(names) == 68, f'Expected 68 files, got {len(names)}'
+    assert len(names) == 69, f'Expected 69 files, got {len(names)}'
     c_kt = z.read('app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt').decode()
     p_kt = z.read('app/src/main/java/com/drabo73/vip/pronos/data/local/PreferencesManager.kt').decode()
     r_kt = z.read('app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt').decode()
     v_kt = z.read('app/src/main/java/com/drabo73/vip/pronos/ui/vip/VipFragment.kt').decode()
     assert 'stripInvisibleChars' in c_kt
+    assert 'WHATSAPP_GROUP_URL' in c_kt
     assert '.commit()' in p_kt
     assert 'stripInvisibleChars' in r_kt
     assert 'VIP À VIE ACTIVÉ' in v_kt
@@ -205,7 +206,7 @@ with zipfile.ZipFile('DRABO73_LIVRAISON_FINALE/DRABO73-ANDROID-V4.0.4.zip') as z
 print('OK')
 `]).toString().trim();
   assert.equal(checkPy, 'OK');
-  ok('Archive DRABO73-ANDROID-V4.0.4.zip vérifiée (68 fichiers, correctifs auth + persistance, zéro secret)');
+  ok('Archive DRABO73-ANDROID-V4.0.4.zip vérifiée (69 fichiers, correctifs auth + groupe WhatsApp, zéro secret)');
 
   console.log(`\nALL OWNER AUTH & SECURITY TESTS PASSED: ${passed}/9`);
 } finally {
