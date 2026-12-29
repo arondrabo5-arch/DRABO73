@@ -468,7 +468,7 @@ function buildOwnerLifetimePayload(ownerToken?: string) {
 const publicCorsOptions: cors.CorsOptions = {
   origin: '*',
   methods: ['GET', 'POST', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Accept', 'Authorization', 'X-Auth-Token', 'Cache-Control', 'Pragma', 'X-Requested-With'],
+  allowedHeaders: ['Content-Type', 'Accept', 'Authorization', 'X-Auth-Token', 'X-Owner-Token', 'X-Admin-Token', 'X-VIP-Code', 'Cache-Control', 'Pragma', 'X-Requested-With'],
   exposedHeaders: ['Retry-After'],
   maxAge: 86400
 };
