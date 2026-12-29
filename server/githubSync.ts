@@ -285,13 +285,16 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
     else entries.push({ relPath: '.github/workflows/android-apk.yml', buffer: wfBuf });
   }
 
-  // 3. Archive ZIP v4.0.4 (versionCode 14) en complément (avec fallback v4.0.3 / v4.0.2 / v4.0.1 / v4.0.0)
+  // 3. Archive ZIP v4.0.5 (versionCode 15) en complément (avec fallback v4.0.4 / v4.0.3 / v4.0.2 / v4.0.1 / v4.0.0)
+  const zipV405 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.5.zip');
   const zipV404 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.4.zip');
   const zipV403 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.3.zip');
   const zipV402 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.2.zip');
   const zipV401 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.1.zip');
   const zipLegacy = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.0-REPARE.zip');
-  if (zipV404.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV404) && fs.statSync(zipV404).isFile()) {
+  if (zipV405.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV405) && fs.statSync(zipV405).isFile()) {
+    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.5.zip', buffer: fs.readFileSync(zipV405) });
+  } else if (zipV404.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV404) && fs.statSync(zipV404).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.4.zip', buffer: fs.readFileSync(zipV404) });
   } else if (zipV403.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV403) && fs.statSync(zipV403).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.3.zip', buffer: fs.readFileSync(zipV403) });
@@ -326,8 +329,8 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.4 — Groupe WhatsApp (Accueil & Support), icône vectorielle, Android 12-14, analyse auto'
-      : 'DRABO73 V4.0.4 — Bouton Groupe WhatsApp (Accueil & Support), icône WhatsApp noir & or, synchronisation V4.0.4';
+      ? 'DRABO73-ANDROID V4.0.5 — Top 10 scores exacts (grille Poisson ≥ 12×12), SOS, versionCode 15, Groupe WhatsApp'
+      : 'DRABO73 V4.0.5 — Moteur Poisson/Dixon-Coles ≥ 12×12, Top 10 scores exacts, force adversaires (SOS) & qualité 3 niveaux';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 
   // 1. Vérifie que le dépôt EXISTE et que l'utilisateur a les droits d'écriture (ne crée JAMAIS de nouveau dépôt)

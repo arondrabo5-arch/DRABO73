@@ -15,7 +15,7 @@ jobs:
       - name: Extract Android ZIP if uploaded directly on mobile
         run: |
           if [ ! -f app/build.gradle.kts ]; then
-            ZIP_FILE=$(ls -1t DRABO73-ANDROID-V4.0.4*.zip DRABO73-ANDROID-V4.0.3*.zip DRABO73-ANDROID-V4.0.2*.zip *.zip 2>/dev/null | head -n 1 || true)
+            ZIP_FILE=$(ls -1t DRABO73-ANDROID-V4.0.5*.zip DRABO73-ANDROID-V4.0.4*.zip DRABO73-ANDROID-V4.0.3*.zip DRABO73-ANDROID-V4.0.2*.zip *.zip 2>/dev/null | head -n 1 || true)
             if [ -z "$ZIP_FILE" ]; then
               echo "ERREUR: Aucun projet Android ni archive ZIP trouvé."
               exit 1
@@ -24,14 +24,15 @@ jobs:
             python3 -m zipfile -e "$ZIP_FILE" .
           fi
 
-      - name: Verify project package, V4.0.4 performance/cache, SafeJson & Kotlin safety
+      - name: Verify project package, V4.0.5 performance/cache, Top 10 exact scores, SafeJson & Kotlin safety
         run: |
           grep -q 'applicationId = "com.drabo73.vip.pronos"' app/build.gradle.kts
-          grep -q 'versionCode = 14' app/build.gradle.kts
-          grep -q 'versionName = "4.0.4"' app/build.gradle.kts
+          grep -q 'versionCode = 15' app/build.gradle.kts
+          grep -q 'versionName = "4.0.5"' app/build.gradle.kts
           grep -q 'io.coil-kt:coil:2.6.0' app/build.gradle.kts
           grep -q 'io.coil-kt:coil-svg:2.6.0' app/build.gradle.kts
           test -f app/src/main/java/com/drabo73/vip/pronos/util/SafeJson.kt
+          grep -q 'exactScoresTop10' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
           grep -q 'GZIPInputStream' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
           grep -q 'DISK_CACHE_STALE_MAX_MS' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
           grep -q 'UnknownHostException' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
@@ -151,7 +152,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: gradle-build-log-v4.0.4
+          name: gradle-build-log-v4.0.5
           path: /tmp/gradle_build.log
           if-no-files-found: ignore
 
@@ -176,6 +177,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.signing.outputs.has_release_key == 'true' && 'DRABO73-VIP-PRONOS-v4.0.4-release-signed-apk' || 'DRABO73-VIP-PRONOS-v4.0.4-debug-apk' }}
+          name: ${{ steps.signing.outputs.has_release_key == 'true' && 'DRABO73-VIP-PRONOS-v4.0.5-release-signed-apk' || 'DRABO73-VIP-PRONOS-v4.0.5-debug-apk' }}
           path: ${{ env.APK_PATH }}
           if-no-files-found: error

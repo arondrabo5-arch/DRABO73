@@ -9,10 +9,10 @@
  */
 
 export const ENGINE_V2_VERSION = 'v2-dixon-coles';
-export const DEFAULT_HALF_LIFE_DAYS = 28;
-export const DEFAULT_SHRINKAGE_K = 3.5;
-export const DEFAULT_VENUE_SHRINKAGE_K = 4.0;
-export const DEFAULT_DIXON_COLES_RHO = -0.10;
+export const DEFAULT_HALF_LIFE_DAYS = 35;
+export const DEFAULT_SHRINKAGE_K = 2.6;
+export const DEFAULT_VENUE_SHRINKAGE_K = 3.0;
+export const DEFAULT_DIXON_COLES_RHO = -0.04;
 export const DEFAULT_H2H_MAX_WEIGHT = 0.14;
 export const DEFAULT_HOME_ADV_FACTOR = 1.07;
 export const DEFAULT_AWAY_ADV_FACTOR = 0.93;
@@ -127,6 +127,14 @@ export interface DixonColesDistribution {
   bttsNoPct: number;
   mostLikelyGoalsRange: string;
   mostLikelyGoalsRangePct: number;
+  gridDimensions: string;
+  gridCellsCount: number;
+  normalizedSumCheckPct: number;
+  gridExpectedHome: number;
+  gridExpectedAway: number;
+  lambdaHomeGap: number;
+  lambdaAwayGap: number;
+  top10Scores: Array<{ home: number; away: number; prob: number }>;
   top5Scores: Array<{ home: number; away: number; prob: number }>;
   top3Scores: Array<{ home: number; away: number; prob: number }>;
 }
@@ -173,11 +181,36 @@ export interface V2ParameterResult {
   strengths: TeamStrengthMetrics;
   dixonColes: DixonColesDistribution;
   halfTimeDixonColes: DixonColesDistribution | null;
+  opponentStrength?: {
+    homeOpponentsAnalyzed: number;
+    awayOpponentsAnalyzed: number;
+    homeAttackSosFactor: number;
+    homeDefenseSosFactor: number;
+    awayAttackSosFactor: number;
+    awayDefenseSosFactor: number;
+    note: string;
+  };
+  scoreProfile: {
+    label: string;
+    rhoApplied: number;
+    top1Score: string;
+    top1ProbPct: number;
+    top5CumulativePct: number;
+    top10CumulativePct: number;
+    expectedTotalGoals: number;
+  };
   simulationAudit: {
     monteCarloExecuted: false;
     method: string;
     gridMaxGoals: number;
+    gridDimensions: string;
+    gridCellsCount: number;
     massCapturedPct: number;
+    normalizedSumCheckPct: number;
+    gridExpectedHome: number;
+    gridExpectedAway: number;
+    lambdaHomeGap: number;
+    lambdaAwayGap: number;
     dixonColesRho: number;
     note: string;
   };
@@ -267,8 +300,15 @@ export function computeDixonColesDistribution(
   let bttsProb = 0;
   const totalGoalProb = new Float64Array(maxGoals * 2 + 1);
 
+  let normalizedSum = 0;
+  let gridExpectedHome = 0;
+  let gridExpectedAway = 0;
+
   for (const c of cells) {
     c.prob *= invSum;
+    normalizedSum += c.prob;
+    gridExpectedHome += c.home * c.prob;
+    gridExpectedAway += c.away * c.prob;
     if (c.home > c.away) homeWinProb += c.prob;
     else if (c.home === c.away) drawProb += c.prob;
     else awayWinProb += c.prob;
@@ -353,6 +393,14 @@ export function computeDixonColesDistribution(
     bttsNoPct: round1(100 - bttsPct),
     mostLikelyGoalsRange: `${bestRangeStart}-${bestRangeStart + 1} buts`,
     mostLikelyGoalsRangePct: round1(clamp(bestRangeProb, 0, 1) * 100),
+    gridDimensions: `${maxGoals + 1}x${maxGoals + 1}`,
+    gridCellsCount: cells.length,
+    normalizedSumCheckPct: round4(normalizedSum * 100),
+    gridExpectedHome: round4(gridExpectedHome),
+    gridExpectedAway: round4(gridExpectedAway),
+    lambdaHomeGap: round4(Math.abs(gridExpectedHome - lambdaHome)),
+    lambdaAwayGap: round4(Math.abs(gridExpectedAway - lambdaAway)),
+    top10Scores: cells.slice(0, 10),
     top5Scores: cells.slice(0, 5),
     top3Scores: cells.slice(0, 3),
   };
@@ -748,16 +796,16 @@ export function computeV2MatchParameters(
     return (n * obs + k * prior) / (n + k);
   };
 
-  // Blend global pondéré + split lieu (domicile pour l'équipe à domicile, extérieur pour l'équipe en déplacement)
+  // Shrinkage empirique hiérarchique : les splits domicile/extérieur se rétractent vers
+  // la moyenne propre rétractée de l'équipe (pas une seconde fois vers la moyenne de ligue).
   const blendVenue = (
     overallShrunk: number,
     venueObs: number | null,
     venueCount: number,
-    venuePrior: number,
   ): number => {
     if (venueObs === null || venueCount <= 0) return overallShrunk;
-    const venueShrunk = shrink(venueObs, venueCount, venuePrior, venueShrinkageK);
-    const wVenue = clamp(venueCount / (venueCount + venueShrinkageK), 0, 0.55);
+    const venueShrunk = shrink(venueObs, venueCount, overallShrunk, venueShrinkageK);
+    const wVenue = clamp(venueCount / (venueCount + venueShrinkageK), 0, 0.62);
     return (1 - wVenue) * overallShrunk + wVenue * venueShrunk;
   };
 
@@ -766,24 +814,76 @@ export function computeV2MatchParameters(
   const aOverallAtt = shrink(awayExt.weightedAvgGoalsFor, awayExt.matchesCount10, avgLeagueGoal, shrinkageK);
   const aOverallDef = shrink(awayExt.weightedAvgGoalsAgainst, awayExt.matchesCount10, avgLeagueGoal, shrinkageK);
 
-  const hVenueAtt = blendVenue(hOverallAtt, homeExt.weightedHomeAvgGoalsFor, homeExt.homeMatchesCount10, leagueBaseline.homeGoalsMean);
-  const hVenueDef = blendVenue(hOverallDef, homeExt.weightedHomeAvgGoalsAgainst, homeExt.homeMatchesCount10, leagueBaseline.awayGoalsMean);
-  const aVenueAtt = blendVenue(aOverallAtt, awayExt.weightedAwayAvgGoalsFor, awayExt.awayMatchesCount10, leagueBaseline.awayGoalsMean);
-  const aVenueDef = blendVenue(aOverallDef, awayExt.weightedAwayAvgGoalsAgainst, awayExt.awayMatchesCount10, leagueBaseline.homeGoalsMean);
+  const hVenueAtt = blendVenue(hOverallAtt, homeExt.weightedHomeAvgGoalsFor, homeExt.homeMatchesCount10);
+  const hVenueDef = blendVenue(hOverallDef, homeExt.weightedHomeAvgGoalsAgainst, homeExt.homeMatchesCount10);
+  const aVenueAtt = blendVenue(aOverallAtt, awayExt.weightedAwayAvgGoalsFor, awayExt.awayMatchesCount10);
+  const aVenueDef = blendVenue(aOverallDef, awayExt.weightedAwayAvgGoalsAgainst, awayExt.awayMatchesCount10);
 
-  // Forces relatives attaque / défense normalisées autour de la moyenne de ligue
-  const homeAttackIndex = clamp(hVenueAtt / Math.max(0.4, avgLeagueGoal), 0.35, 2.4);
-  const homeDefenseIndex = clamp(hVenueDef / Math.max(0.4, avgLeagueGoal), 0.35, 2.4);
-  const awayAttackIndex = clamp(aVenueAtt / Math.max(0.4, avgLeagueGoal), 0.35, 2.4);
-  const awayDefenseIndex = clamp(aVenueDef / Math.max(0.4, avgLeagueGoal), 0.35, 2.4);
+  // Ajustement prudent par la force réelle des adversaires rencontrés (SOS — 0 donnée inventée)
+  const computeSosFactors = (targetId: number | null, targetName: string): {
+    opponentsAnalyzed: number;
+    attackFactor: number;
+    defenseFactor: number;
+  } => {
+    const tLower = String(targetName || '').trim().toLowerCase();
+    const oppStats = new Map<string, { gf: number; ga: number; n: number }>();
+    for (const m of strictHistory) {
+      const hKey = m.homeTeamId ? `id:${m.homeTeamId}` : `nm:${m.homeTeamName.toLowerCase()}`;
+      const aKey = m.awayTeamId ? `id:${m.awayTeamId}` : `nm:${m.awayTeamName.toLowerCase()}`;
+      const hRec = oppStats.get(hKey) || { gf: 0, ga: 0, n: 0 };
+      hRec.gf += m.ftHome; hRec.ga += m.ftAway; hRec.n += 1;
+      oppStats.set(hKey, hRec);
+      const aRec = oppStats.get(aKey) || { gf: 0, ga: 0, n: 0 };
+      aRec.gf += m.ftAway; aRec.ga += m.ftHome; aRec.n += 1;
+      oppStats.set(aKey, aRec);
+    }
+    const recent = strictHistory
+      .filter((m) => teamMatchesEntry(m, targetId, tLower).matched)
+      .slice(0, 10);
+    let attSum = 0;
+    let defSum = 0;
+    let count = 0;
+    for (const m of recent) {
+      const res = teamMatchesEntry(m, targetId, tLower);
+      const oppKey = res.isHome
+        ? (m.awayTeamId ? `id:${m.awayTeamId}` : `nm:${m.awayTeamName.toLowerCase()}`)
+        : (m.homeTeamId ? `id:${m.homeTeamId}` : `nm:${m.homeTeamName.toLowerCase()}`);
+      const opp = oppStats.get(oppKey);
+      if (!opp || opp.n < 2) continue;
+      // Si l'adversaire encaisse moins que la moyenne, marquer contre lui vaut plus (attFactor > 1)
+      const oppGaShrunk = (opp.ga + 2 * avgLeagueGoal) / (opp.n + 2);
+      const oppGfShrunk = (opp.gf + 2 * avgLeagueGoal) / (opp.n + 2);
+      attSum += avgLeagueGoal / Math.max(0.45, oppGaShrunk);
+      defSum += avgLeagueGoal / Math.max(0.45, oppGfShrunk);
+      count++;
+    }
+    if (count === 0) return { opponentsAnalyzed: 0, attackFactor: 1, defenseFactor: 1 };
+    const weight = clamp(count / 8, 0, 0.35);
+    const rawAtt = attSum / count;
+    const rawDef = defSum / count;
+    return {
+      opponentsAnalyzed: count,
+      attackFactor: clamp(1 + weight * (rawAtt - 1), 0.80, 1.25),
+      defenseFactor: clamp(1 + weight * (rawDef - 1), 0.80, 1.25),
+    };
+  };
 
-  // Modèle Dixon-Coles amorti (empêche l'explosion quadratique lorsque deux petits échantillons extrêmes se rencontrent)
+  const homeSos = computeSosFactors(match?.homeTeam?.id ? Number(match.homeTeam.id) : null, homeName);
+  const awaySos = computeSosFactors(match?.awayTeam?.id ? Number(match.awayTeam.id) : null, awayName);
+
+  // Forces relatives attaque / défense normalisées autour de la moyenne de ligue (+ SOS réel)
+  const homeAttackIndex = clamp((hVenueAtt / Math.max(0.4, avgLeagueGoal)) * homeSos.attackFactor, 0.28, 2.75);
+  const homeDefenseIndex = clamp((hVenueDef / Math.max(0.4, avgLeagueGoal)) * homeSos.defenseFactor, 0.28, 2.75);
+  const awayAttackIndex = clamp((aVenueAtt / Math.max(0.4, avgLeagueGoal)) * awaySos.attackFactor, 0.28, 2.75);
+  const awayDefenseIndex = clamp((aVenueDef / Math.max(0.4, avgLeagueGoal)) * awaySos.defenseFactor, 0.28, 2.75);
+
+  // Interaction attaque × défense amortie uniquement sur petits échantillons (0.40 -> 0.85 à 10/10M)
   const multH = leagueBaseline.homeGoalsMean * homeAttackIndex * awayDefenseIndex;
   const addH = leagueBaseline.homeGoalsMean * ((homeAttackIndex + awayDefenseIndex) / 2);
   const multA = leagueBaseline.awayGoalsMean * awayAttackIndex * homeDefenseIndex;
   const addA = leagueBaseline.awayGoalsMean * ((awayAttackIndex + homeDefenseIndex) / 2);
   const sampleBalance = clamp((Math.min(homeExt.matchesCount10, awayExt.matchesCount10) - 2) / 8, 0, 1);
-  const multWeight = 0.25 + 0.45 * sampleBalance; // 0.25 sur petits échantillons -> 0.70 sur 10/10 matchs
+  const multWeight = 0.40 + 0.45 * sampleBalance;
   let lambdaHomeRaw = multWeight * multH + (1 - multWeight) * addH;
   let lambdaAwayRaw = multWeight * multA + (1 - multWeight) * addA;
 
@@ -793,9 +893,34 @@ export function computeV2MatchParameters(
     lambdaAwayRaw = (1 - h2h.weightApplied) * lambdaAwayRaw + h2h.weightApplied * h2h.awayAvgGoals;
   }
 
-  const lambdaHome = round4(clamp(lambdaHomeRaw, 0.25, 4.2));
-  const lambdaAway = round4(clamp(lambdaAwayRaw, 0.2, 3.8));
-  const dixonColes = computeDixonColesDistribution(lambdaHome, lambdaAway, rho);
+  const lambdaHome = round4(clamp(lambdaHomeRaw, 0.18, 4.6));
+  const lambdaAway = round4(clamp(lambdaAwayRaw, 0.15, 4.2));
+  const totalExpected = lambdaHome + lambdaAway;
+
+  // ρ adaptatif de Dixon-Coles : atténue la correction scores bas sur les matchs ouverts/prolifiques
+  // pour éviter de sur-favoriser artificiellement le 1-1 quand λH + λA est élevé.
+  const effectiveRho =
+    options.rho !== undefined
+      ? clamp(options.rho, -0.25, 0.25)
+      : totalExpected <= 2.6
+        ? rho
+        : Number((rho * clamp(1 - (totalExpected - 2.6) / 1.0, 0, 1)).toFixed(4));
+
+  const dixonColes = computeDixonColesDistribution(lambdaHome, lambdaAway, effectiveRho);
+  const top1 = dixonColes.top10Scores[0];
+  const top5CumulativePct = round1(dixonColes.top5Scores.reduce((acc, s) => acc + s.prob, 0) * 100);
+  const top10CumulativePct = round1(dixonColes.top10Scores.reduce((acc, s) => acc + s.prob, 0) * 100);
+  const lamDiff = lambdaHome - lambdaAway;
+  const profileLabel =
+    lamDiff >= 1.15
+      ? 'Déséquilibré (Domicile)'
+      : lamDiff <= -0.95
+        ? 'Déséquilibré (Extérieur)'
+        : totalExpected <= 2.15
+          ? 'Fermé / Défensif'
+          : totalExpected >= 3.25
+            ? 'Ouvert / Offensif'
+            : 'Équilibré';
 
   // Première mi-temps pondérée (strictement depuis score.halfTime officiel)
   const hasRealHT = homeExt.htMatchesCount10 >= 2 && awayExt.htMatchesCount10 >= 2;
@@ -805,13 +930,13 @@ export function computeV2MatchParameters(
   if (hasRealHT) {
     const htPriorH = leagueBaseline.homeGoalsMean * 0.44;
     const htPriorA = leagueBaseline.awayGoalsMean * 0.44;
-    const hHtAtt = shrink(homeExt.weightedHtGoalsFor, homeExt.htMatchesCount10, htPriorH, 2.5);
-    const hHtDef = shrink(homeExt.weightedHtGoalsAgainst, homeExt.htMatchesCount10, htPriorA, 2.5);
-    const aHtAtt = shrink(awayExt.weightedHtGoalsFor, awayExt.htMatchesCount10, htPriorA, 2.5);
-    const aHtDef = shrink(awayExt.weightedHtGoalsAgainst, awayExt.htMatchesCount10, htPriorH, 2.5);
-    lambdaHTHome = round4(clamp((hHtAtt + aHtDef) / 2, 0.12, 2.2));
-    lambdaHTAway = round4(clamp((aHtAtt + hHtDef) / 2, 0.1, 2.0));
-    halfTimeDixonColes = computeDixonColesDistribution(lambdaHTHome, lambdaHTAway, rho * 0.6, 8);
+    const hHtAtt = shrink(homeExt.weightedHtGoalsFor, homeExt.htMatchesCount10, htPriorH, 2.2);
+    const hHtDef = shrink(homeExt.weightedHtGoalsAgainst, homeExt.htMatchesCount10, htPriorA, 2.2);
+    const aHtAtt = shrink(awayExt.weightedHtGoalsFor, awayExt.htMatchesCount10, htPriorA, 2.2);
+    const aHtDef = shrink(awayExt.weightedHtGoalsAgainst, awayExt.htMatchesCount10, htPriorH, 2.2);
+    lambdaHTHome = round4(clamp((hHtAtt + aHtDef) / 2, 0.1, 2.4));
+    lambdaHTAway = round4(clamp((aHtAtt + hHtDef) / 2, 0.08, 2.2));
+    halfTimeDixonColes = computeDixonColesDistribution(lambdaHTHome, lambdaHTAway, effectiveRho * 0.6, 8);
   }
 
   return {
@@ -833,17 +958,42 @@ export function computeV2MatchParameters(
       leagueAwayMean: leagueBaseline.awayGoalsMean,
       shrinkageK,
       venueShrinkageK,
-      note: `Forces normalisées vs ligne de base ${leagueBaseline.source} (${leagueBaseline.matchesUsed}M) avec shrinkage bayésien k=${shrinkageK}.`,
+      note: `Forces normalisées vs ligne de base ${leagueBaseline.source} (${leagueBaseline.matchesUsed}M), shrinkage hiérarchique k=${shrinkageK}/${venueShrinkageK}, ρ adaptatif=${effectiveRho}.`,
     },
     dixonColes,
     halfTimeDixonColes,
+    opponentStrength: {
+      homeOpponentsAnalyzed: homeSos.opponentsAnalyzed,
+      awayOpponentsAnalyzed: awaySos.opponentsAnalyzed,
+      homeAttackSosFactor: Number(homeSos.attackFactor.toFixed(3)),
+      homeDefenseSosFactor: Number(homeSos.defenseFactor.toFixed(3)),
+      awayAttackSosFactor: Number(awaySos.attackFactor.toFixed(3)),
+      awayDefenseSosFactor: Number(awaySos.defenseFactor.toFixed(3)),
+      note: `Force des adversaires calculée uniquement sur les matchs FINISHED disponibles (${homeSos.opponentsAnalyzed} adv. Dom, ${awaySos.opponentsAnalyzed} adv. Ext ; facteur neutre 1.00 si historique insuffisant).`,
+    },
+    scoreProfile: {
+      label: profileLabel,
+      rhoApplied: effectiveRho,
+      top1Score: top1 ? `${top1.home} - ${top1.away}` : '-',
+      top1ProbPct: top1 ? round1(top1.prob * 100) : 0,
+      top5CumulativePct,
+      top10CumulativePct,
+      expectedTotalGoals: dixonColes.expectedTotalGoals,
+    },
     simulationAudit: {
       monteCarloExecuted: false,
-      method: 'Grille analytique exacte Poisson + ajustement Dixon-Coles (τ scores bas)',
+      method: `Grille analytique exacte Poisson + Dixon-Coles adaptatif (${dixonColes.gridDimensions}, 5–10M pondérés, splits dom/ext & force adversaires)`,
       gridMaxGoals: dixonColes.maxGoalsUsed,
+      gridDimensions: dixonColes.gridDimensions,
+      gridCellsCount: dixonColes.gridCellsCount,
       massCapturedPct: dixonColes.probabilityMassCapturedPct,
+      normalizedSumCheckPct: dixonColes.normalizedSumCheckPct,
+      gridExpectedHome: dixonColes.gridExpectedHome,
+      gridExpectedAway: dixonColes.gridExpectedAway,
+      lambdaHomeGap: dixonColes.lambdaHomeGap,
+      lambdaAwayGap: dixonColes.lambdaAwayGap,
       dixonColesRho: dixonColes.rho,
-      note: 'Transparence : aucune simulation Monte-Carlo 5M n’est exécutée côté serveur ; la distribution exacte analytique est sans bruit d’échantillonnage.',
+      note: 'Transparence V4.0.5 : grille Poisson ≥ 12×12 normalisée à 100%, zéro simulation fictive, zéro biais artificiel sur 1-1 / 2-1 / 0-1.',
     },
   };
 }

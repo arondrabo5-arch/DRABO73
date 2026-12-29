@@ -270,6 +270,66 @@ interface MatchAnalysis {
     };
   };
   exactScoresEstimated?: Array<{ score: string; probability: string; rawProbability?: number; label: string }>;
+  exactScoresTop5?: Array<{ score: string; probability: string; rawProbability?: number; label: string }>;
+  exactScoresTop10?: Array<{ score: string; probability: string; rawProbability?: number; label: string }>;
+  qualityIndicators?: {
+    dataQuality: {
+      score: number;
+      label: string;
+      isProbability: boolean;
+      homeMatches: number;
+      awayMatches: number;
+      homeMatches10?: number;
+      awayMatches10?: number;
+      hasOfficialHalfTime: boolean;
+      explanation: string;
+    };
+    statisticalProbability: {
+      topOutcome1N2: string;
+      topOutcome1N2Pct: number;
+      topScore: string;
+      topScorePct: number;
+      gridDimensions: string;
+      normalizedSumCheckPct: number;
+      explanation: string;
+    };
+    modelConfidence: {
+      tier: string;
+      tierV5?: string;
+      sampleWarning: string | null;
+      explanation: string;
+    };
+  };
+  v2Engine?: {
+    lambdaHome?: number;
+    lambdaAway?: number;
+    homeExtended?: { matchesCount10?: number; matchesCount?: number };
+    awayExtended?: { matchesCount10?: number; matchesCount?: number };
+    opponentStrength?: {
+      homeOpponentsAnalyzed: number;
+      awayOpponentsAnalyzed: number;
+      homeAttackSosFactor: number;
+      homeDefenseSosFactor: number;
+      awayAttackSosFactor: number;
+      awayDefenseSosFactor: number;
+      note: string;
+    };
+    scoreProfile?: {
+      label: string;
+      rhoApplied: number;
+      top1Score: string;
+      top1ProbPct: number;
+      top5CumulativePct: number;
+      top10CumulativePct?: number;
+      expectedTotalGoals: number;
+    };
+    simulationAudit?: {
+      gridDimensions?: string;
+      gridCellsCount?: number;
+      normalizedSumCheckPct?: number;
+      massCapturedPct?: number;
+    };
+  };
   goalsEstimation?: {
     over0_5?: string;
     under0_5?: string;
@@ -1111,18 +1171,28 @@ function normalizeCompactRenderAnalysis(raw: any, matchFallback: RealMatch): Mat
   const conf = Math.min(100, Math.max(20, Math.round(25 + sampleCoverage * 55)));
   const hasComplete5History = homeForm.matchesCount === 5 && awayForm.matchesCount === 5;
 
-  const exactScoresList: Array<{ score: string; probability: string; label: string }> = Array.isArray(raw.exactScores)
-    ? raw.exactScores.slice(0, 3).map((s: any, idx: number) => {
-        const rawScore = String(s?.score || '-');
-        const scoreLabel = rawScore.includes('-') && !rawScore.includes(' - ') ? rawScore.replace('-', ' - ') : rawScore;
-        const probVal = typeof s?.probability === 'number' ? `${s.probability.toFixed(1)}%` : String(s?.probability || '-');
-        return {
-          score: scoreLabel,
-          probability: probVal,
-          label: idx === 0 ? 'Score Poisson #1' : idx === 1 ? 'Score Poisson #2' : 'Score Poisson #3'
-        };
-      })
-    : [];
+  const rawExactSource = Array.isArray(raw.exactScoresTop10) && raw.exactScoresTop10.length > 0
+    ? raw.exactScoresTop10
+    : Array.isArray(raw.exactScoresTop5) && raw.exactScoresTop5.length > 0
+      ? raw.exactScoresTop5
+      : Array.isArray(raw.exactScores)
+        ? raw.exactScores
+        : [];
+  const formatScoreItem = (s: any, idx: number, prefix: string) => {
+    const rawScore = String(s?.score || '-');
+    const scoreLabel = rawScore.includes('-') && !rawScore.includes(' - ') ? rawScore.replace('-', ' - ') : rawScore;
+    const probVal = typeof s?.probability === 'number' ? `${s.probability.toFixed(1)}%` : String(s?.probability || '-');
+    return {
+      score: scoreLabel,
+      probability: probVal,
+      label: String(s?.label || `${prefix} #${idx + 1}`)
+    };
+  };
+  const exactScoresTop10List: Array<{ score: string; probability: string; label: string }> = rawExactSource
+    .slice(0, 10)
+    .map((s: any, idx: number) => formatScoreItem(s, idx, 'Score'));
+  const exactScoresTop5List = exactScoresTop10List.slice(0, 5);
+  const exactScoresList = exactScoresTop10List.slice(0, 3);
 
   return {
     matchId: Number(raw.matchId || matchFallback.id),
@@ -1187,6 +1257,8 @@ function normalizeCompactRenderAnalysis(raw: any, matchFallback: RealMatch): Mat
       }
     },
     exactScoresEstimated: exactScoresList,
+    exactScoresTop5: exactScoresTop5List.length > 0 ? exactScoresTop5List : undefined,
+    exactScoresTop10: exactScoresTop10List.length > 0 ? exactScoresTop10List : undefined,
     goalsEstimation: {
       over1_5: `${o15}%`,
       over2_5: `${o25}%`,
@@ -4301,9 +4373,9 @@ export default function App() {
     document.body.removeChild(a);
   };
 
-  // Téléchargement ZIP Android V4.0.4 (versionCode 14)
+  // Téléchargement ZIP Android V4.0.5 (versionCode 15)
   const handleDownloadZip = async () =>
-    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.4.zip', 'DRABO73-ANDROID-V4.0.4.zip', true);
+    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.5.zip', 'DRABO73-ANDROID-V4.0.5.zip', true);
 
   const handleDownloadBackendFixZip = async () =>
     triggerArchiveDownload('/DRABO73-SERVEUR-V4.0.1.zip', 'DRABO73-SERVEUR-V4.0.1.zip', false);
@@ -4427,7 +4499,7 @@ export default function App() {
             </button>
           </div>
 
-          {/* Actions APK V4.0.4 (versionCode 14), GitHub OAuth & ZIP Android */}
+          {/* Actions APK V4.0.5 (versionCode 15), GitHub OAuth & ZIP Android */}
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
@@ -4446,21 +4518,21 @@ export default function App() {
               </span>
             </button>
             <a
-              href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/51999497203/artifacts/17931916555"
+              href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions"
               target="_blank"
               rel="noopener noreferrer"
-              title="Télécharger l'APK V4.0.4 (versionCode 14) compilé par GitHub Actions (connexion GitHub requise)"
+              title="Builds GitHub Actions pour DRABO73 VIP PRONOS V4.0.5 (versionCode 15)"
               className="flex items-center gap-1.5 bg-[#1b1810] hover:bg-[#2a2414] text-[#f5d77f] px-3.5 py-2 rounded-xl text-xs font-bold border border-[#d4af37]/50 transition-all"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>APK V4.0.4 (v14)</span>
+              <span>APK V4.0.5 (v15)</span>
             </a>
             <button
               onClick={handleDownloadZip}
               className="flex items-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 text-black px-4 py-2 rounded-xl text-xs font-bold shadow-lg shadow-[#d4af37]/20 transition-all border border-[#fff2be]/40"
             >
               <Download className="w-4 h-4 text-black" />
-              <span>DRABO73-ANDROID-V4.0.4.zip</span>
+              <span>DRABO73-ANDROID-V4.0.5.zip</span>
             </button>
           </div>
         </div>
@@ -4954,7 +5026,7 @@ export default function App() {
                                     const px2 = parseInt(a.doubleChance.choiceX2.estimatedProbability, 10) || 0;
                                     const bestDc = p1x >= px2 ? a.doubleChance.choice1X : a.doubleChance.choiceX2;
                                     pronoLabel = bestDc.label;
-                                    pronoSub = `${bestDc.estimatedProbability} • Score ${a.exactScoresEstimated?.[0]?.score || '-'}`;
+                                    pronoSub = `${bestDc.estimatedProbability} • Score ${(a.exactScoresTop10?.[0] || a.exactScoresTop5?.[0] || a.exactScoresEstimated?.[0])?.score || '-'}`;
                                   }
 
                                   return (
@@ -5384,7 +5456,7 @@ export default function App() {
                                           const px2 = parseInt(a.doubleChance.choiceX2.estimatedProbability, 10) || 0;
                                           const bestDc = p1x >= px2 ? a.doubleChance.choice1X : a.doubleChance.choiceX2;
                                           pronosticText = `${bestDc.label} (${bestDc.estimatedProbability})`;
-                                          pronosticRight = `${a.exactScoresEstimated?.[0]?.score || '-'} • Qualité ${a.confidence.percentage ?? '--'}/100`;
+                                          pronosticRight = `${(a.exactScoresTop10?.[0] || a.exactScoresTop5?.[0] || a.exactScoresEstimated?.[0])?.score || '-'} • Qualité ${a.confidence.percentage ?? '--'}/100`;
                                         }
                                       }
 
@@ -6063,7 +6135,7 @@ export default function App() {
                                         const px2 = parseInt(a.doubleChance.choiceX2.estimatedProbability, 10) || 0;
                                         const bestDc = p1x >= px2 ? a.doubleChance.choice1X : a.doubleChance.choiceX2;
                                         pronoText = `${bestDc.label} (${bestDc.estimatedProbability})`;
-                                        pronoMeta = `${a.exactScoresEstimated?.[0]?.score || '-'} • Qualité ${a.confidence.percentage ?? '--'}/100`;
+                                        pronoMeta = `${(a.exactScoresTop10?.[0] || a.exactScoresTop5?.[0] || a.exactScoresEstimated?.[0])?.score || '-'} • Qualité ${a.confidence.percentage ?? '--'}/100`;
                                       }
                                     }
 
@@ -6634,8 +6706,8 @@ export default function App() {
                                   <div className="bg-[#111116] border border-[#d4af37]/35 rounded-lg p-1.5">
                                     <div className="text-[7px] text-gray-400 uppercase font-bold">Score probable #1</div>
                                     <div className="text-white font-mono font-black">
-                                      {selectedAnalysis.exactScoresEstimated?.[0]
-                                        ? `${selectedAnalysis.exactScoresEstimated[0].score} (${selectedAnalysis.exactScoresEstimated[0].probability})`
+                                      {(selectedAnalysis.exactScoresTop10?.[0] || selectedAnalysis.exactScoresTop5?.[0] || selectedAnalysis.exactScoresEstimated?.[0])
+                                        ? `${(selectedAnalysis.exactScoresTop10?.[0] || selectedAnalysis.exactScoresTop5?.[0] || selectedAnalysis.exactScoresEstimated?.[0])!.score} (${(selectedAnalysis.exactScoresTop10?.[0] || selectedAnalysis.exactScoresTop5?.[0] || selectedAnalysis.exactScoresEstimated?.[0])!.probability})`
                                         : 'N/D'}
                                     </div>
                                   </div>
@@ -6888,20 +6960,65 @@ export default function App() {
                                   </>
                                 )}
 
-                                {/* Trois Scores Exacts Estimés */}
-                                {selectedAnalysis.exactScoresEstimated && (
-                                  <div className="bg-[#111116] p-2.5 rounded-lg border border-[#242016] text-[10px]">
-                                    <div className="font-bold text-[#f5d77f] mb-1.5">3 Scores Exacts Estimés (Poisson) :</div>
-                                    <div className="grid grid-cols-3 gap-1.5 text-center">
-                                      {selectedAnalysis.exactScoresEstimated.map((sc, i) => (
-                                        <div key={i} className="bg-[#181820] p-1.5 rounded border border-[#2b2719]">
-                                          <div className="font-bold text-white font-mono text-xs">{sc.score}</div>
-                                          <div className="text-[9px] text-[#f5d77f] font-bold">{sc.probability}</div>
+                                {/* Top 10 Scores Exacts Estimés (Poisson + Dixon-Coles ≥ 12×12) */}
+                                {(selectedAnalysis.exactScoresTop10?.length || selectedAnalysis.exactScoresTop5?.length || selectedAnalysis.exactScoresEstimated?.length) ? (() => {
+                                  const displayScores = selectedAnalysis.exactScoresTop10?.length
+                                    ? selectedAnalysis.exactScoresTop10
+                                    : selectedAnalysis.exactScoresTop5?.length
+                                      ? selectedAnalysis.exactScoresTop5
+                                      : (selectedAnalysis.exactScoresEstimated || []);
+                                  const isTop10 = displayScores.length >= 10;
+                                  const isTop5 = displayScores.length >= 5 && !isTop10;
+                                  const profile = selectedAnalysis.v2Engine?.scoreProfile;
+                                  const sos = selectedAnalysis.v2Engine?.opponentStrength;
+                                  const audit = selectedAnalysis.v2Engine?.simulationAudit;
+                                  const nH = selectedAnalysis.v2Engine?.homeExtended?.matchesCount10 ?? selectedAnalysis.sampleSizes?.homeFinishedMatches;
+                                  const nA = selectedAnalysis.v2Engine?.awayExtended?.matchesCount10 ?? selectedAnalysis.sampleSizes?.awayFinishedMatches;
+                                  return (
+                                    <div className="bg-[#111116] p-2.5 rounded-lg border border-[#242016] text-[10px] space-y-1.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-1">
+                                        <span className="font-bold text-[#f5d77f]">
+                                          {isTop10
+                                            ? `Top 10 Scores Exacts Estimés (Grille ${audit?.gridDimensions || '12×12'} normalisée) :`
+                                            : isTop5
+                                              ? 'Top 5 Scores Exacts Estimés (Poisson + Dixon-Coles) :'
+                                              : '3 Scores Exacts Estimés (Poisson) :'}
+                                        </span>
+                                        {profile?.label && (
+                                          <span className="text-[8px] font-bold px-1.5 py-0.5 rounded bg-[#1d1a10] border border-[#d4af37]/35 text-[#f5d77f]">
+                                            {profile.label}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className={`grid gap-1.5 text-center ${displayScores.length >= 5 ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-3'}`}>
+                                        {displayScores.map((sc, i) => (
+                                          <div
+                                            key={`${sc.score}_${i}`}
+                                            className={`p-1.5 rounded border ${i === 0 ? 'bg-[#1f1b10] border-[#d4af37]/50' : 'bg-[#181820] border-[#2b2719]'}`}
+                                          >
+                                            <div className="text-[7px] text-gray-400 font-semibold">#{i + 1}</div>
+                                            <div className="font-bold text-white font-mono text-xs">{sc.score}</div>
+                                            <div className="text-[9px] text-[#f5d77f] font-bold">{sc.probability}</div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                      {profile && (
+                                        <div className="flex flex-wrap items-center justify-between gap-1 text-[8px] text-gray-400 font-mono pt-1 border-t border-[#231f14]">
+                                          <span>Échantillon : {nH ?? '--'}M Dom / {nA ?? '--'}M Ext</span>
+                                          <span>
+                                            ρ : {profile.rhoApplied} • Cumul Top {isTop10 ? '10' : '5'} : {isTop10 && profile.top10CumulativePct ? profile.top10CumulativePct : profile.top5CumulativePct}%
+                                            {audit?.normalizedSumCheckPct ? ` • Σ=${audit.normalizedSumCheckPct}%` : ''}
+                                          </span>
                                         </div>
-                                      ))}
+                                      )}
+                                      {sos && (sos.homeOpponentsAnalyzed > 0 || sos.awayOpponentsAnalyzed > 0) && (
+                                        <div className="text-[8px] text-gray-400 font-mono">
+                                          Force adversaires (SOS) : Dom ({sos.homeOpponentsAnalyzed} adv.) Att×{sos.homeAttackSosFactor} Déf×{sos.homeDefenseSosFactor} • Ext ({sos.awayOpponentsAnalyzed} adv.) Att×{sos.awayAttackSosFactor} Déf×{sos.awayDefenseSosFactor}
+                                        </div>
+                                      )}
                                     </div>
-                                  </div>
-                                )}
+                                  );
+                                })() : null}
 
                                 {/* SECTION 3 : PREMIÈRE MI-TEMPS (données officielles score.halfTime uniquement) */}
                                 {selectedAnalysis.halfTimePrediction && (
@@ -7082,6 +7199,38 @@ export default function App() {
                             <div className="text-[9px] text-gray-400 italic">
                               ℹ️ {selectedAnalysis.cornersData.note}
                             </div>
+
+                            {selectedAnalysis.qualityIndicators && (
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[9px] pt-1">
+                                <div className="bg-[#111116] p-2 rounded-lg border border-[#2b2719]">
+                                  <div className="text-[7px] text-gray-400 uppercase font-bold">Qualité des données</div>
+                                  <div className="text-[#f5d77f] font-mono font-bold">
+                                    {selectedAnalysis.qualityIndicators.dataQuality.score}/100 ({selectedAnalysis.qualityIndicators.dataQuality.label})
+                                  </div>
+                                  <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
+                                    Jamais une probabilité de victoire ({selectedAnalysis.qualityIndicators.dataQuality.homeMatches}/5 Dom, {selectedAnalysis.qualityIndicators.dataQuality.awayMatches}/5 Ext).
+                                  </div>
+                                </div>
+                                <div className="bg-[#111116] p-2 rounded-lg border border-[#d4af37]/35">
+                                  <div className="text-[7px] text-gray-400 uppercase font-bold">Probabilité statistique</div>
+                                  <div className="text-emerald-300 font-mono font-bold">
+                                    {selectedAnalysis.qualityIndicators.statisticalProbability.topOutcome1N2} : {selectedAnalysis.qualityIndicators.statisticalProbability.topOutcome1N2Pct}%
+                                  </div>
+                                  <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
+                                    Grille {selectedAnalysis.qualityIndicators.statisticalProbability.gridDimensions} • Σ={selectedAnalysis.qualityIndicators.statisticalProbability.normalizedSumCheckPct}%
+                                  </div>
+                                </div>
+                                <div className="bg-[#111116] p-2 rounded-lg border border-[#2b2719]">
+                                  <div className="text-[7px] text-gray-400 uppercase font-bold">Confiance du modèle</div>
+                                  <div className="text-white font-mono font-bold">
+                                    {selectedAnalysis.qualityIndicators.modelConfidence.tierV5 || selectedAnalysis.qualityIndicators.modelConfidence.tier}
+                                  </div>
+                                  <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
+                                    {selectedAnalysis.qualityIndicators.modelConfidence.sampleWarning || 'Volume historique complet validé.'}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
 
                             <div className="text-[9px] text-center text-[#d4af37] font-semibold pt-1 border-t border-[#231e13]">
                               « LA CONFIANCE RESTE » — Estimations statistiques, jamais des garanties. {selectedAnalysis.confidence.disclaimer}

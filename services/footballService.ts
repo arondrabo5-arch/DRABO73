@@ -2000,7 +2000,7 @@ export async function fetchTeamLast5FinishedMatches(
           })
           .map((m: any) => formatMatchData(m))
           .sort((a: any, b: any) => new Date(b.utcDate).getTime() - new Date(a.utcDate).getTime())
-          .slice(0, 5);
+          .slice(0, 10);
 
         const payload = {
           status: 'OK',
@@ -5349,12 +5349,46 @@ export function generateStatisticalAnalysis(
     cachedRatings,
     precomputed: { v2: v2Engine, v3: engineV3, v4: engineV4 }
   });
-  const exactScoresTop5 = v2Engine.dixonColes.top5Scores.map((s, idx) => ({
+  const exactScoresTop10 = v2Engine.dixonColes.top10Scores.map((s, idx) => ({
     score: `${s.home} - ${s.away}`,
     probability: `${(s.prob * 100).toFixed(2)}%`,
     rawProbability: Number((s.prob * 100).toFixed(4)),
-    label: `Score Dixon-Coles #${idx + 1}`
+    label: `Score #${idx + 1} (Dixon-Coles ${v2Engine.dixonColes.gridDimensions})`
   }));
+  const exactScoresTop5 = exactScoresTop10.slice(0, 5);
+  const top1X2Pct = Math.max(v2Engine.dixonColes.p1, v2Engine.dixonColes.px, v2Engine.dixonColes.p2);
+  const top1X2Outcome =
+    top1X2Pct === v2Engine.dixonColes.p1 ? '1' : top1X2Pct === v2Engine.dixonColes.p2 ? '2' : 'N';
+  const qualityIndicators = {
+    dataQuality: {
+      score: confidenceIndex.score,
+      label: confidenceIndex.label,
+      isProbability: false,
+      homeMatches: homeStats.matchesCount,
+      awayMatches: awayStats.matchesCount,
+      homeMatches10: v2Engine.homeExtended.matchesCount10,
+      awayMatches10: v2Engine.awayExtended.matchesCount10,
+      hasOfficialHalfTime: hasRealHT,
+      explanation: 'Mesure uniquement la disponibilité, le volume et la fraîcheur des données officielles (jamais une probabilité de victoire).'
+    },
+    statisticalProbability: {
+      topOutcome1N2: top1X2Outcome,
+      topOutcome1N2Pct: top1X2Pct,
+      topScore: exactScoresTop10[0]?.score || '-',
+      topScorePct: exactScoresTop10[0]?.rawProbability ?? 0,
+      gridDimensions: v2Engine.dixonColes.gridDimensions,
+      normalizedSumCheckPct: v2Engine.dixonColes.normalizedSumCheckPct,
+      explanation: 'Probabilités mathématiques exactes issues de la grille Poisson + Dixon-Coles normalisée à 100%.'
+    },
+    modelConfidence: {
+      tier: engineV4.confidence.tier,
+      tierV5: engineV5.confidence.tier,
+      sampleWarning: !hasComplete5History
+        ? `Historique partiel (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext) : confiance abaissée.`
+        : null,
+      explanation: 'Niveau de fiabilité structurelle du modèle selon le volume historique et la cohérence statistique.'
+    }
+  };
 
   const baseResult: any = {
     matchId: match.id,
@@ -5372,6 +5406,8 @@ export function generateStatisticalAnalysis(
     confidenceTierV5: engineV5.confidence.tier,
     contextAudit: engineV5.contextAudit,
     simulationAudit: v2Engine.simulationAudit,
+    qualityIndicators,
+    exactScoresTop10,
     exactScoresTop5,
     v2Engine,
     engineV3,

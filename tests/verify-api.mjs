@@ -3320,11 +3320,11 @@ print(f"XML_OK:{len(xml_files)}")
     }
     console.log('PASS 27: Poisson cohérent (clean-sheet ~2.53 sans effondrement, O+U=100.0% exact), Smouha vs Pyramids (relais API-Football v3 réel + ACCOUNT_SUSPENDED), alias /api/custom-analysis & /api/health routes');
 
-    // 28. Vérification des archives ZIP V4.0.1 et de /api/health + /api/status version 4.0.4
+    // 28. Vérification des archives ZIP V4.0.1 et de /api/health + /api/status version 4.0.5
     const health28 = await (await fetch(`${BASE_URL}/api/health`)).json();
-    assert.equal(health28.version, '4.0.4', '/api/health doit retourner version 4.0.4');
+    assert.equal(health28.version, '4.0.5', '/api/health doit retourner version 4.0.5');
     const status28 = await (await fetch(`${BASE_URL}/api/status`)).json();
-    assert.equal(status28.version, '4.0.4', '/api/status doit retourner version 4.0.4');
+    assert.equal(status28.version, '4.0.5', '/api/status doit retourner version 4.0.5');
 
     for (const dl28 of [
       '/DRABO73-ANDROID-V4.0.1.zip',
@@ -3412,7 +3412,7 @@ print(f"XML_OK:{len(xml_files)}")
     const strings402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
     assert.ok(strings402.includes('Version 4.0.2') && strings402.includes('MATCHS DU JOUR') && strings402.includes('PROCHAINS MATCHS'), 'strings.xml V4.0.2 doit inclure version + sections');
     const wf404 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
-    assert.ok(wf404.includes('versionCode = 14') && wf404.includes('versionName = "4.0.4"') && wf404.includes('v4.0.4-debug-apk'), 'public/android-apk.yml doit cibler v4.0.4 / versionCode 14');
+    assert.ok(wf404.includes('versionCode = 15') && wf404.includes('versionName = "4.0.5"') && wf404.includes('v4.0.5-debug-apk'), 'public/android-apk.yml doit cibler v4.0.5 / versionCode 15');
     const item402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/item_prono_ticket.xml'], { encoding: 'utf8' });
     const adapter402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     for (const vid of ['ivStadiumBanner', 'ivAreaFlag', 'ivHomeCrest', 'ivAwayCrest', 'tvHalfTimeScore', 'layoutPlayersStrip', 'tvMarket1N2', 'tvMarketDc', 'tvMarketOu', 'tvMarketBtts', 'tvMarketCorners']) {
@@ -3445,7 +3445,7 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(vip403.includes('SafeJson.parseArray('), 'VipFragment.kt v4.0.3 doit utiliser SafeJson.parseArray');
     const adapter403 = execFileSync('unzip', ['-p', and403, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     assert.ok(adapter403.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.3 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
-    assert.ok(wf404.includes('SafeJson.kt') && wf404.includes('DRABO73-ANDROID-V4.0.4*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.4*.zip');
+    assert.ok(wf404.includes('SafeJson.kt') && wf404.includes('DRABO73-ANDROID-V4.0.5*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.5*.zip');
     console.log(`PASS 30: DRABO73-ANDROID-V4.0.3.zip vérifié (${and403List.length} fichiers, versionCode 13 / v4.0.3, SafeJson.kt, 0 appel Gson non sécurisé, 0 escape Kotlin invalide)`);
 
     // 31. Vérification DRABO73-ANDROID-V4.0.4.zip (69 fichiers, versionCode 14, groupe WhatsApp + optimisation réseau Infinix Android 12)
