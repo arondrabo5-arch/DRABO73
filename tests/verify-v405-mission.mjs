@@ -102,6 +102,26 @@ assert.ok(fullAnalysis.halfTimePrediction.probabilities.bttsYes && fullAnalysis.
 assert.ok(fullAnalysis.halfTimePrediction.doubleChance?.choice1X, '1ère MT double chance requise');
 assert.ok(fullAnalysis.exactScoresTop10.length === 10, 'generateStatisticalAnalysis doit exposer exactScoresTop10 (10 scores)');
 assert.ok(fullAnalysis.qualityIndicators?.dataQuality.isProbability === false, 'Qualité données jamais une probabilité');
+assert.ok(fullAnalysis.qualityIndicators?.forecastConfidence?.isProbability === false, 'Confiance pronostic jamais une probabilité');
+
+// V4.0.6 Single Source of Truth checks: 1/N/2, DC, O/U, BTTS, Top 10, HT & gridDimensions
+const p1Disp = parseFloat(fullAnalysis.probabilities.homeWin);
+const pxDisp = parseFloat(fullAnalysis.probabilities.draw);
+const p2Disp = parseFloat(fullAnalysis.probabilities.awayWin);
+assert.equal(Number((p1Disp + pxDisp + p2Disp).toFixed(1)), 100.0, '1+N+2 affiché doit égaler exactement 100.0%');
+assert.equal(parseFloat(fullAnalysis.doubleChance.choice1X.estimatedProbability), Number((p1Disp + pxDisp).toFixed(1)), '1X doit égaler 1+N');
+assert.equal(parseFloat(fullAnalysis.doubleChance.choiceX2.estimatedProbability), Number((pxDisp + p2Disp).toFixed(1)), 'X2 doit égaler N+2');
+assert.equal(parseFloat(fullAnalysis.doubleChance.choice12.estimatedProbability), Number((p1Disp + p2Disp).toFixed(1)), '12 doit égaler 1+2');
+const topKey = fullAnalysis.qualityIndicators.statisticalProbability.topOutcome1N2;
+const topExpected = topKey === '1' ? p1Disp : topKey === '2' ? p2Disp : pxDisp;
+assert.equal(fullAnalysis.qualityIndicators.statisticalProbability.topOutcome1N2Pct, topExpected, 'Probabilité carte qualité doit correspondre exactement à probabilities');
+assert.equal(fullAnalysis.exactScoresEstimated[0].score, fullAnalysis.exactScoresTop10[0].score, 'Top 3 et Top 10 doivent partager exactement le même #1');
+assert.equal(fullAnalysis.poissonParameters.gridDimensions, fullAnalysis.v2Engine.dixonColes.gridDimensions, 'Grille FT unifiée');
+assert.equal(fullAnalysis.halfTimePrediction.gridDimensions, fullAnalysis.v2Engine.halfTimeDixonColes.gridDimensions, 'Grille HT unifiée');
+assert.equal(fullAnalysis.halfTimePrediction.probabilities.home, `${fullAnalysis.v2Engine.halfTimeDixonColes.p1}%`, '1ère MT unifiée (home)');
+assert.equal(fullAnalysis.halfTimePrediction.probabilities.draw, `${fullAnalysis.v2Engine.halfTimeDixonColes.px}%`, '1ère MT unifiée (draw)');
+assert.equal(fullAnalysis.halfTimePrediction.probabilities.away, `${fullAnalysis.v2Engine.halfTimeDixonColes.p2}%`, '1ère MT unifiée (away)');
+assert.ok(!fullAnalysis.confidence.disclaimer.includes('12×12'), 'Disclaimer ne doit plus coder 12×12 en dur');
 
 // Missing HT must NOT deduce from fullTime!
 const noHtHistory = history5.map((m) => ({
@@ -121,11 +141,14 @@ assert.equal(partialAnalysis.sampleSizes.homeFinishedMatches, 2);
 assert.equal(partialAnalysis.sampleSizes.awayFinishedMatches, 2);
 assert.ok(partialAnalysis.dataCompletenessNote.includes('2/5'), 'Doit afficher explicitement 2/5');
 assert.ok(
-  partialAnalysis.confidence.percentage < fullAnalysis.confidence.percentage,
-  `Confiance 2/5 (${partialAnalysis.confidence.percentage}) doit être < 5/5 (${fullAnalysis.confidence.percentage})`,
+  partialAnalysis.confidence.percentage <= 49,
+  `Qualité 2/5 (${partialAnalysis.confidence.percentage}) doit être plafonnée <= 49/100`,
 );
+assert.equal(partialAnalysis.decision, 'PASSER', 'Historique 2/5 doit émettre PASSER');
+assert.equal(partialAnalysis.qualityIndicators.forecastConfidence.decision, 'PASSER', 'forecastConfidence doit émettre PASSER sur 2/5');
+assert.ok(partialAnalysis.qualityIndicators.dataQuality.capApplied, 'capApplied doit justifier le plafonnement');
 assert.ok(partialAnalysis.qualityIndicators.modelConfidence.sampleWarning?.includes('2/5'));
-console.log(`TEST 8 PASS: Historique partiel 2/5 géré honnêtement (qualité ${partialAnalysis.confidence.percentage}/100 < ${fullAnalysis.confidence.percentage}/100).`);
+console.log(`TEST 8 PASS: Historique partiel 2/5 plafonné à ${partialAnalysis.confidence.percentage}/100 (PASSER) vs 5/5 ${fullAnalysis.confidence.percentage}/100 (${fullAnalysis.decision}).`);
 
 // Test 9 & 10: No fake matches & no fake stats (corners unavailable when API absent)
 const tinyAnalysis = generateStatisticalAnalysis(upcomingMatch, [history5[0]]);
@@ -147,12 +170,12 @@ const srvCode = fs.readFileSync('server.ts', 'utf8');
 assert.ok(srvCode.includes('DRABO ARON') && srvCode.includes('ARON73') && srvCode.includes('ADMIN_LIFETIME'), 'Propriétaire ARON73 ADMIN_LIFETIME préservé');
 console.log('TEST 12 PASS: Accès propriétaire DRABO ARON / ARON73 ADMIN + VIP à vie préservés.');
 
-// Test 13: Android V4.0.5 (69 files, versionCode 15, versionName 4.0.5, Top 10, WhatsApp, 9 screens, SafeJson)
-const zip1 = 'public/DRABO73-ANDROID-V4.0.5.zip';
-const zip2 = 'DRABO73_LIVRAISON_FINALE/DRABO73-ANDROID-V4.0.5.zip';
+// Test 13: Android V4.0.6 (69 files, versionCode 16, versionName 4.0.6, Top 10, WhatsApp, 9 screens, SafeJson)
+const zip1 = 'public/DRABO73-ANDROID-V4.0.6.zip';
+const zip2 = 'DRABO73_LIVRAISON_FINALE/DRABO73-ANDROID-V4.0.6.zip';
 const h1 = crypto.createHash('sha256').update(fs.readFileSync(zip1)).digest('hex');
 const h2 = crypto.createHash('sha256').update(fs.readFileSync(zip2)).digest('hex');
-assert.equal(h1, h2, 'Miroirs ZIP V4.0.5 identiques');
+assert.equal(h1, h2, 'Miroirs ZIP V4.0.6 identiques');
 const pyOut = execFileSync('python3', [
   '-c',
   `import zipfile
@@ -161,29 +184,30 @@ with zipfile.ZipFile("${zip1}") as z:
     assert len(names) == 69, len(names)
     g = z.read("app/build.gradle.kts").decode()
     assert 'applicationId = "com.drabo73.vip.pronos"' in g
-    assert 'versionCode = 15' in g
-    assert 'versionName = "4.0.5"' in g
+    assert 'versionCode = 16' in g
+    assert 'versionName = "4.0.6"' in g
     c = z.read("app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt").decode()
-    assert 'APP_VERSION_NAME = "4.0.5"' in c and 'APP_VERSION_CODE = 15' in c
+    assert 'APP_VERSION_NAME = "4.0.6"' in c and 'APP_VERSION_CODE = 16' in c
     assert 'WHATSAPP_GROUP_URL' in c
     s = z.read("app/src/main/res/values/strings.xml").decode()
-    assert 'Version 4.0.5' in s
+    assert 'Version 4.0.6' in s
     pr = z.read("app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt").decode()
     assert pr.count("exactScoresTop10") == 3
+    assert "forecastConfidence" in pr and "gridDimensions" in pr
     assert ".getAsJsonObject(" not in pr and ".getAsJsonArray(" not in pr
     pf = z.read("app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt").decode()
-    assert "TOP 10 SCORES EXACTS" in pf
+    assert "TOP 10 SCORES EXACTS" in pf and "Confiance pronostic" in pf
     print("OK")`,
 ], { encoding: 'utf8' }).trim();
 assert.equal(pyOut, 'OK');
-console.log(`TEST 13 PASS: Android V4.0.5 vérifié (69 fichiers, versionCode 15, com.drabo73.vip.pronos, Top 10, WhatsApp, SHA-256 ${h1.slice(0, 12)}…).`);
+console.log(`TEST 13 PASS: Android V4.0.6 vérifié (69 fichiers, versionCode 16, com.drabo73.vip.pronos, Top 10, WhatsApp, SHA-256 ${h1.slice(0, 12)}…).`);
 
 // Test 14: Render compatibility checks
-assert.ok(srvCode.includes("version: '4.0.5'") && srvCode.includes('/DRABO73-ANDROID-V4.0.5.zip'), 'server.ts prêt pour Render V4.0.5');
+assert.ok(srvCode.includes("version: '4.0.6'") && srvCode.includes('/DRABO73-ANDROID-V4.0.6.zip'), 'server.ts prêt pour Render V4.0.6');
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-assert.equal(pkg.version, '4.0.5', 'package.json doit être en 4.0.5');
+assert.equal(pkg.version, '4.0.6', 'package.json doit être en 4.0.6');
 const wf = fs.readFileSync('public/android-apk.yml', 'utf8');
-assert.ok(wf.includes('versionCode = 15') && wf.includes('versionName = "4.0.5"') && wf.includes('exactScoresTop10'), 'workflow Actions V4.0.5');
-console.log('TEST 14 PASS: Compatibilité serveur Render V4.0.5, package.json et workflow GitHub Actions vérifiés.');
+assert.ok(wf.includes('versionCode = 16') && wf.includes('versionName = "4.0.6"') && wf.includes('exactScoresTop10'), 'workflow Actions V4.0.6');
+console.log('TEST 14 PASS: Compatibilité serveur Render V4.0.6, package.json et workflow GitHub Actions vérifiés.');
 
 console.log('\nALL_14_V405_MISSION_TESTS_PASSED');

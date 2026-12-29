@@ -4925,15 +4925,32 @@ function computeDataConfidenceIndex(
             : maxAgeDays <= 120 ? 3
               : 1;
 
-  const total = Math.max(0, Math.min(100, dataAvailability + historyQuality + statisticalConsistency + dataFreshness));
+  const rawTotal = Math.max(0, Math.min(100, dataAvailability + historyQuality + statisticalConsistency + dataFreshness));
+  const minMatches = Math.min(homeStats.matchesCount, awayStats.matchesCount);
+  let total = rawTotal;
+  let capApplied: string | null = null;
+  if (minMatches < 3) {
+    if (total > 49) {
+      total = 49;
+    }
+    capApplied = `Historique très partiel (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext) — qualité plafonnée à 49/100 (PASSER).`;
+  } else if (minMatches < 5) {
+    if (total > 68) {
+      total = 68;
+    }
+    capApplied = `Historique incomplet (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext) — qualité plafonnée à 68/100.`;
+  }
+
   const label =
-    total >= 80 ? 'Données très fiables'
-      : total >= 60 ? 'Données fiables'
-        : total >= 40 ? 'Données partielles'
+    total >= 80 && minMatches >= 5 ? 'Données très fiables'
+      : total >= 65 && minMatches >= 4 ? 'Données fiables'
+        : total >= 50 ? 'Données partielles'
           : 'Données limitées';
 
   return {
     score: total,
+    rawScoreBeforeCap: rawTotal,
+    capApplied,
     label,
     isProbability: false,
     maxAgeDays: maxAgeDays < 999 ? maxAgeDays : null,
@@ -4947,8 +4964,89 @@ function computeDataConfidenceIndex(
       dataFreshness,
       dataFreshnessMax: 20
     },
-    formula: 'Disponibilité (30) + Qualité 5M (30) + Cohérence (20) + Fraîcheur (20) = Indice qualité données /100 (jamais une probabilité de victoire).'
+    formula: 'Disponibilité (30) + Qualité 5M (30) + Cohérence (20) + Fraîcheur (20) avec plafonnement si <5/5 matchs = Qualité données /100 (jamais une probabilité de victoire).'
   };
+}
+
+/**
+ * Confiance du pronostic (0–100, DISTINCTE de la qualité des données et d'une probabilité de victoire).
+ * Intègre : qualité des données plafonnée, complétude réelle, dispo score.halfTime, dispersion des buts,
+ * netteté du signal 1N2, et absence de contexte externe (blessures/compositions/corners).
+ */
+function computeForecastConfidenceScore(params: {
+  dataQualityScore: number;
+  homeStats: TeamFormStats;
+  awayStats: TeamFormStats;
+  hasRealHT: boolean;
+  top1X2Pct: number;
+  maxAgeDays: number | null;
+}): {
+  score: number;
+  label: string;
+  decision: 'JOUABLE' | 'PRUDENT' | 'PASSER';
+  reasons: string[];
+  isProbability: false;
+} {
+  const { dataQualityScore, homeStats, awayStats, hasRealHT, top1X2Pct, maxAgeDays } = params;
+  const minMatches = Math.min(homeStats.matchesCount, awayStats.matchesCount);
+  const reasons: string[] = [];
+  let score = dataQualityScore;
+
+  if (minMatches < 3) {
+    score = Math.min(score - 6, 42);
+    reasons.push(`Historique insuffisant (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext).`);
+  } else if (minMatches < 5) {
+    score = Math.min(score - 8, 64);
+    reasons.push(`Historique incomplet (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext).`);
+  }
+
+  if (!hasRealHT) {
+    score -= 6;
+    reasons.push('Scores officiels de 1ère mi-temps indisponibles.');
+  }
+
+  const avgStdDev = ((homeStats.totalGoalsStdDev ?? 2.0) + (awayStats.totalGoalsStdDev ?? 2.0)) / 2;
+  if (avgStdDev > 1.7) {
+    const pen = Math.min(12, Math.round((avgStdDev - 1.7) * 8));
+    score -= pen;
+    reasons.push(`Dispersion élevée des buts (écart-type moyen ${avgStdDev.toFixed(2)}).`);
+  }
+
+  if (top1X2Pct < 45) {
+    score -= 10;
+    reasons.push(`Match très ouvert (favori 1N2 à seulement ${top1X2Pct}%).`);
+  } else if (top1X2Pct < 55) {
+    score -= 5;
+    reasons.push(`Écart modéré sur le 1N2 (favori à ${top1X2Pct}%).`);
+  }
+
+  if (maxAgeDays !== null && maxAgeDays > 30) {
+    score -= 8;
+    reasons.push(`Données anciennes (${maxAgeDays} jours depuis le dernier match).`);
+  }
+
+  // Contexte non fourni par football-data.org V4 (compositions, blessures, xG)
+  score -= 4;
+  score = Math.max(0, Math.min(100, Math.round(score)));
+
+  let decision: 'JOUABLE' | 'PRUDENT' | 'PASSER';
+  let label: string;
+  if (minMatches < 3 || dataQualityScore < 50 || score < 48) {
+    decision = 'PASSER';
+    label = 'PASSER — Données trop limitées ou match trop incertain';
+  } else if (minMatches < 5 || score < 68) {
+    decision = 'PRUDENT';
+    label = 'Prudent — Fiabilité modérée (historique partiel ou incertitude)';
+  } else {
+    decision = 'JOUABLE';
+    label = 'Exploitable — Base statistique solide (aucune garantie)';
+  }
+
+  if (reasons.length === 0) {
+    reasons.push('Historique 5/5 complet, données fraîches et signal 1N2 lisible (hors blessures/compositions).');
+  }
+
+  return { score, label, decision, reasons, isProbability: false };
 }
 
 /**
@@ -5021,15 +5119,46 @@ export function generateStatisticalAnalysis(
         percentage: null,
         isProbability: false,
         label: 'Données insuffisantes',
+        decision: 'PASSER',
         motto: 'LA CONFIANCE RESTE',
         disclaimer: 'Données insuffisantes pour cette analyse : aucun pronostic ni indice généré.'
       },
+      decision: 'PASSER',
       engineVersion: ENGINE_V2_VERSION,
       engineV3Version: ENGINE_V3_VERSION,
       engineV4Version: ENGINE_V4_VERSION,
       engineV5Version: ENGINE_V5_VERSION,
       confidenceTier: 'PASSER',
       confidenceTierV5: 'PASSER',
+      qualityIndicators: {
+        dataQuality: {
+          score: 0,
+          label: 'Données insuffisantes',
+          isProbability: false,
+          homeMatches: homeStats.matchesCount,
+          awayMatches: awayStats.matchesCount,
+          homeMatches10: homeStats.matchesCount,
+          awayMatches10: awayStats.matchesCount,
+          hasOfficialHalfTime: false,
+          capApplied: 'Moins de 2 matchs officiels terminés par équipe.',
+          explanation: 'Mesure uniquement la disponibilité, le volume et la fraîcheur des données officielles (jamais une probabilité de victoire).'
+        },
+        forecastConfidence: {
+          score: 0,
+          label: 'PASSER — Données insuffisantes',
+          decision: 'PASSER',
+          reasons: [`Historique insuffisant (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext).`],
+          isProbability: false,
+          explanation: 'Évalue la solidité réelle du pronostic séparément de la qualité des données.'
+        },
+        statisticalProbability: null,
+        modelConfidence: {
+          tier: 'PASSER',
+          tierV5: 'PASSER',
+          sampleWarning: `Historique insuffisant (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext).`,
+          explanation: 'Aucun pronostic émis sans base statistique suffisante.'
+        }
+      },
       contextAudit: {
         injuriesAvailable: false,
         injuriesStatus: 'UNKNOWN_NOT_PROVIDED',
@@ -5102,23 +5231,31 @@ export function generateStatisticalAnalysis(
     };
   }
 
-  // Paramètres λ cohérents avec les moyennes historiques réelles (moyenne additive + léger facteur dom/ext)
-  // Évite l'effondrement à 0.15 lors de séries sans but encaissé (clean sheets) et préserve la somme attendue.
+  // V4.0.6 : Source canonique UNIQUE = v2Engine (Poisson pondéré + SOS + splits dom/ext + Dixon-Coles calibré)
+  // Élimine toute divergence entre les cartes (ex: 28,3% vs 40,1% ou grilles 12×12 vs 13×13).
+  const v2Engine = computeV2MatchParameters(match, finishedHistory, { referenceTimeMs: refMs });
+  const dc = v2Engine.dixonColes;
+  const lambdaHomeRaw = v2Engine.lambdaHome;
+  const lambdaAwayRaw = v2Engine.lambdaAway;
+
+  // Baseline V1 conservé uniquement à titre d'audit interne (jamais affiché dans les cartes principales)
   const expectedBaseHome = (homeStats.avgGoalsForRaw + awayStats.avgGoalsAgainstRaw) / 2;
   const expectedBaseAway = (awayStats.avgGoalsForRaw + homeStats.avgGoalsAgainstRaw) / 2;
-  const lambdaHomeRaw = Math.min(4.5, Math.max(0.15, expectedBaseHome * 1.06));
-  const lambdaAwayRaw = Math.min(4.5, Math.max(0.15, expectedBaseAway * 0.94));
-
-  const poisson = computePoissonDistribution(lambdaHomeRaw, lambdaAwayRaw);
+  const legacyV1LamH = Math.min(4.5, Math.max(0.15, expectedBaseHome * 1.06));
+  const legacyV1LamA = Math.min(4.5, Math.max(0.15, expectedBaseAway * 0.94));
+  const legacyPoisson = computePoissonDistribution(legacyV1LamH, legacyV1LamA);
 
   // Calcul Première Mi-Temps (1ère MT) basé STRICTEMENT sur les scores mi-temps officiels (zéro invention)
-  const hasRealHT = homeStats.halfTimeMatchesCount >= 2 && awayStats.halfTimeMatchesCount >= 2;
-  let lambdaHTHome: number | null = null;
-  let lambdaHTAway: number | null = null;
+  // Unifié sur v2Engine.halfTimeDixonColes (même règle de grille adaptative que le FT)
+  const htDc = v2Engine.halfTimeDixonColes;
+  const hasRealHT = Boolean(v2Engine.hasRealHT && htDc && homeStats.halfTimeMatchesCount >= 2 && awayStats.halfTimeMatchesCount >= 2);
+  const lambdaHTHome: number | null = hasRealHT ? v2Engine.lambdaHTHome : null;
+  const lambdaHTAway: number | null = hasRealHT ? v2Engine.lambdaHTAway : null;
   let halfTimePredictionPayload: {
     available: boolean;
     prediction: string;
     expectedGoalsTotal?: number | null;
+    gridDimensions?: string | null;
     teamAverages?: {
       home: { avgFor: number; avgAgainst: number; matchesCount: number };
       away: { avgFor: number; avgAgainst: number; matchesCount: number };
@@ -5176,18 +5313,15 @@ export function generateStatisticalAnalysis(
     sourceNote: string;
   };
 
-  if (hasRealHT) {
+  if (hasRealHT && htDc) {
     const hHtForAvg = homeStats.halfTimeGoalsFor / homeStats.halfTimeMatchesCount;
     const hHtAgAvg = homeStats.halfTimeGoalsAgainst / homeStats.halfTimeMatchesCount;
     const aHtForAvg = awayStats.halfTimeGoalsFor / awayStats.halfTimeMatchesCount;
     const aHtAgAvg = awayStats.halfTimeGoalsAgainst / awayStats.halfTimeMatchesCount;
-    const lambdaHTHomeRaw = Math.min(2.5, Math.max(0.1, (hHtForAvg + aHtAgAvg) / 2));
-    const lambdaHTAwayRaw = Math.min(2.5, Math.max(0.1, (aHtForAvg + hHtAgAvg) / 2));
-    lambdaHTHome = Number(lambdaHTHomeRaw.toFixed(4));
-    lambdaHTAway = Number(lambdaHTAwayRaw.toFixed(4));
-    const htPoisson = computePoissonDistribution(lambdaHTHomeRaw, lambdaHTAwayRaw);
-    const htUnder05Pct = Number((100 - htPoisson.over0_5Pct).toFixed(1));
-    const htUnder15Pct = Number((100 - htPoisson.over1_5Pct).toFixed(1));
+    const htOver05Pct = htDc.overUnderLines[0].overPct;
+    const htUnder05Pct = htDc.overUnderLines[0].underPct;
+    const htOver15Pct = htDc.overUnderLines[1].overPct;
+    const htUnder15Pct = htDc.overUnderLines[1].underPct;
 
     const buildHtTeamProfile = (teamName: string, matchesCount: number, avgForRaw: number, avgAgRaw: number) => {
       const avgGoalsFor = Number(avgForRaw.toFixed(2));
@@ -5203,25 +5337,26 @@ export function generateStatisticalAnalysis(
     };
 
     let halfTimePick = `Moins de 1,5 but 1ère MT (${htUnder15Pct}%)`;
-    if (htPoisson.over0_5Pct >= 70) {
-      halfTimePick = `Plus de 0,5 but 1ère MT (${htPoisson.over0_5Pct}%)`;
-    } else if (htPoisson.p1X >= 75 && htPoisson.p1Raw >= htPoisson.p2Raw) {
-      halfTimePick = `${homeShort} ou Nul 1ère MT (${htPoisson.p1X}%)`;
-    } else if (htPoisson.pX2 >= 75 && htPoisson.p2Raw > htPoisson.p1Raw) {
-      halfTimePick = `Nul ou ${awayShort} 1ère MT (${htPoisson.pX2}%)`;
+    if (htOver05Pct >= 70) {
+      halfTimePick = `Plus de 0,5 but 1ère MT (${htOver05Pct}%)`;
+    } else if (htDc.p1X >= 75 && htDc.p1Raw >= htDc.p2Raw) {
+      halfTimePick = `${homeShort} ou Nul 1ère MT (${htDc.p1X}%)`;
+    } else if (htDc.pX2 >= 75 && htDc.p2Raw > htDc.p1Raw) {
+      halfTimePick = `Nul ou ${awayShort} 1ère MT (${htDc.pX2}%)`;
     }
 
-    const htExactScores = htPoisson.top3Scores.map((s, idx) => ({
+    const htExactScores = htDc.top3Scores.map((s, idx) => ({
       score: `${s.home} - ${s.away}`,
       probability: `${(s.prob * 100).toFixed(2)}%`,
       rawProbability: Number((s.prob * 100).toFixed(4)),
-      label: `Score 1ère MT #${idx + 1}`
+      label: `Score 1ère MT #${idx + 1} (Dixon-Coles ${htDc.gridDimensions})`
     }));
 
     halfTimePredictionPayload = {
       available: true,
       prediction: halfTimePick,
-      expectedGoalsTotal: htPoisson.expectedTotalGoals,
+      expectedGoalsTotal: htDc.expectedTotalGoals,
+      gridDimensions: htDc.gridDimensions,
       teamAverages: {
         home: {
           avgFor: Number(hHtForAvg.toFixed(2)),
@@ -5237,26 +5372,26 @@ export function generateStatisticalAnalysis(
       doubleChance: {
         choice1X: {
           label: `1X (${homeShort} ou Nul 1ère MT)`,
-          estimatedProbability: `${htPoisson.p1X}%`,
-          probabilityPct: htPoisson.p1X
+          estimatedProbability: `${htDc.p1X}%`,
+          probabilityPct: htDc.p1X
         },
         choiceX2: {
           label: `X2 (Nul ou ${awayShort} 1ère MT)`,
-          estimatedProbability: `${htPoisson.pX2}%`,
-          probabilityPct: htPoisson.pX2
+          estimatedProbability: `${htDc.pX2}%`,
+          probabilityPct: htDc.pX2
         },
         choice12: {
           label: `12 (${homeShort} ou ${awayShort} 1ère MT)`,
-          estimatedProbability: `${htPoisson.p12}%`,
-          probabilityPct: htPoisson.p12
+          estimatedProbability: `${htDc.p12}%`,
+          probabilityPct: htDc.p12
         }
       },
       goalInFirstHalf: {
-        yes: `${htPoisson.over0_5Pct}%`,
+        yes: `${htOver05Pct}%`,
         no: `${htUnder05Pct}%`,
-        yesPct: htPoisson.over0_5Pct,
+        yesPct: htOver05Pct,
         noPct: htUnder05Pct,
-        sumCheckPct: Number((htPoisson.over0_5Pct + htUnder05Pct).toFixed(1))
+        sumCheckPct: Number((htOver05Pct + htUnder05Pct).toFixed(1))
       },
       teamAnalysis: {
         home: buildHtTeamProfile(homeName, homeStats.halfTimeMatchesCount, hHtForAvg, hHtAgAvg),
@@ -5267,26 +5402,27 @@ export function generateStatisticalAnalysis(
         away: awayStats.recentHalfTimeMatches
       },
       probabilities: {
-        home: `${htPoisson.p1}%`,
-        draw: `${htPoisson.px}%`,
-        away: `${htPoisson.p2}%`,
-        over0_5: `${htPoisson.over0_5Pct}%`,
+        home: `${htDc.p1}%`,
+        draw: `${htDc.px}%`,
+        away: `${htDc.p2}%`,
+        over0_5: `${htOver05Pct}%`,
         under0_5: `${htUnder05Pct}%`,
-        over1_5: `${htPoisson.over1_5Pct}%`,
+        over1_5: `${htOver15Pct}%`,
         under1_5: `${htUnder15Pct}%`,
-        bttsYes: `${htPoisson.bttsPct}%`,
-        bttsNo: `${htPoisson.bttsNoPct}%`,
-        bttsSumCheckPct: Number((htPoisson.bttsPct + htPoisson.bttsNoPct).toFixed(1)),
-        totalCheckPct: htPoisson.probabilitySumCheck
+        bttsYes: `${htDc.bttsPct}%`,
+        bttsNo: `${htDc.bttsNoPct}%`,
+        bttsSumCheckPct: Number((htDc.bttsPct + htDc.bttsNoPct).toFixed(1)),
+        totalCheckPct: htDc.probabilitySumCheck
       },
       exactScores: htExactScores,
-      sourceNote: `Calculé uniquement sur les scores officiels de 1ère mi-temps (score.halfTime football-data.org V4 : ${homeStats.halfTimeMatchesCount}M Dom / ${awayStats.halfTimeMatchesCount}M Ext) — jamais à partir des scores finaux.`
+      sourceNote: `Moteur unifié Dixon-Coles (${htDc.gridDimensions}) calculé uniquement sur les scores officiels de 1ère mi-temps (score.halfTime football-data.org V4 : ${homeStats.halfTimeMatchesCount}M Dom / ${awayStats.halfTimeMatchesCount}M Ext) — jamais à partir des scores finaux.`
     };
   } else {
     halfTimePredictionPayload = {
       available: false,
       prediction: 'Données insuffisantes',
       expectedGoalsTotal: null,
+      gridDimensions: null,
       teamAverages: null,
       doubleChance: null,
       goalInFirstHalf: null,
@@ -5305,18 +5441,30 @@ export function generateStatisticalAnalysis(
   const awayAttack = Math.min(96, Math.max(35, Math.round(44 + awayStats.avgGoalsForRaw * 18)));
   const awayDefense = Math.min(96, Math.max(35, Math.round(92 - awayStats.avgGoalsAgainstRaw * 17)));
 
-  const exactScores = poisson.top3Scores.map((s, idx) => ({
+  const exactScoresTop10 = dc.top10Scores.map((s, idx) => ({
     score: `${s.home} - ${s.away}`,
     probability: `${(s.prob * 100).toFixed(2)}%`,
     rawProbability: Number((s.prob * 100).toFixed(4)),
-    label: idx === 0 ? 'Score Poisson #1' : idx === 1 ? 'Score Poisson #2' : 'Score Poisson #3'
+    label: `Score #${idx + 1} (Dixon-Coles ${dc.gridDimensions})`
   }));
+  const exactScoresTop5 = exactScoresTop10.slice(0, 5);
+  const exactScores = exactScoresTop10.slice(0, 3);
 
   const confidenceIndex = computeDataConfidenceIndex(homeStats, awayStats, hasRealHT, hasValidTeamIds);
+  const top1X2Pct = Math.max(dc.p1, dc.px, dc.p2);
+  const top1X2Outcome = top1X2Pct === dc.p1 ? '1' : top1X2Pct === dc.p2 ? '2' : 'N';
+  const forecastConfidence = computeForecastConfidenceScore({
+    dataQualityScore: confidenceIndex.score,
+    homeStats,
+    awayStats,
+    hasRealHT,
+    top1X2Pct,
+    maxAgeDays: confidenceIndex.maxAgeDays
+  });
 
   const dataCompletenessNote = hasComplete5History
     ? 'Historique complet validé : 5/5 derniers matchs terminés officiels par équipe.'
-    : `Historique partiel : ${homeStats.matchesCount}/5 matchs terminés (${homeShort}) et ${awayStats.matchesCount}/5 matchs terminés (${awayShort}). Aucun match inventé.`;
+    : `Historique partiel : ${homeStats.matchesCount}/5 matchs terminés (${homeShort}) et ${awayStats.matchesCount}/5 matchs terminés (${awayShort}). Aucun match inventé — fiabilité ajustée.`;
 
   const strictHistory = perfCtx?.strictHistory ?? filterStrictFinishedMatchesV3(finishedHistory, refMs);
   const compKey = String(match?.competition?.code || '').trim().toUpperCase();
@@ -5329,7 +5477,6 @@ export function generateStatisticalAnalysis(
     perfCtx.ratingsByComp.set(compKey, cachedRatings);
   }
 
-  const v2Engine = computeV2MatchParameters(match, finishedHistory, { referenceTimeMs: refMs });
   const engineV3 = computeV3MatchPrediction(match, finishedHistory, {
     referenceTimeMs: refMs,
     learnedParams: latestLearnedV3Params ?? FALLBACK_V3_PARAMS,
@@ -5349,19 +5496,26 @@ export function generateStatisticalAnalysis(
     cachedRatings,
     precomputed: { v2: v2Engine, v3: engineV3, v4: engineV4 }
   });
-  const exactScoresTop10 = v2Engine.dixonColes.top10Scores.map((s, idx) => ({
-    score: `${s.home} - ${s.away}`,
-    probability: `${(s.prob * 100).toFixed(2)}%`,
-    rawProbability: Number((s.prob * 100).toFixed(4)),
-    label: `Score #${idx + 1} (Dixon-Coles ${v2Engine.dixonColes.gridDimensions})`
-  }));
-  const exactScoresTop5 = exactScoresTop10.slice(0, 5);
-  const top1X2Pct = Math.max(v2Engine.dixonColes.p1, v2Engine.dixonColes.px, v2Engine.dixonColes.p2);
-  const top1X2Outcome =
-    top1X2Pct === v2Engine.dixonColes.p1 ? '1' : top1X2Pct === v2Engine.dixonColes.p2 ? '2' : 'N';
+
+  const requestedGoalMarkets = [
+    { key: 'over_0_5', label: 'Plus de 0.5 but', line: 0.5, side: 'OVER' as const, probabilityPct: dc.overUnderLines[0].overPct },
+    { key: 'over_1_5', label: 'Plus de 1.5 buts', line: 1.5, side: 'OVER' as const, probabilityPct: dc.overUnderLines[1].overPct },
+    { key: 'over_2_5', label: 'Plus de 2.5 buts', line: 2.5, side: 'OVER' as const, probabilityPct: dc.overUnderLines[2].overPct },
+    { key: 'over_3_5', label: 'Plus de 3.5 buts', line: 3.5, side: 'OVER' as const, probabilityPct: dc.overUnderLines[3].overPct },
+    { key: 'under_1_5', label: 'Moins de 1.5 buts', line: 1.5, side: 'UNDER' as const, probabilityPct: dc.overUnderLines[1].underPct },
+    { key: 'under_2_5', label: 'Moins de 2.5 buts', line: 2.5, side: 'UNDER' as const, probabilityPct: dc.overUnderLines[2].underPct },
+    { key: 'under_3_5', label: 'Moins de 3.5 buts', line: 3.5, side: 'UNDER' as const, probabilityPct: dc.overUnderLines[3].underPct },
+    { key: 'under_4_5', label: 'Moins de 4.5 buts', line: 4.5, side: 'UNDER' as const, probabilityPct: dc.overUnderLines[4].underPct }
+  ];
+
+  const effectiveTier = forecastConfidence.decision === 'PASSER' ? 'PASSER' : engineV4.confidence.tier;
+  const effectiveTierV5 = forecastConfidence.decision === 'PASSER' ? 'PASSER' : engineV5.confidence.tier;
+
   const qualityIndicators = {
     dataQuality: {
       score: confidenceIndex.score,
+      rawScoreBeforeCap: confidenceIndex.rawScoreBeforeCap,
+      capApplied: confidenceIndex.capApplied,
       label: confidenceIndex.label,
       isProbability: false,
       homeMatches: homeStats.matchesCount,
@@ -5371,21 +5525,33 @@ export function generateStatisticalAnalysis(
       hasOfficialHalfTime: hasRealHT,
       explanation: 'Mesure uniquement la disponibilité, le volume et la fraîcheur des données officielles (jamais une probabilité de victoire).'
     },
+    forecastConfidence: {
+      score: forecastConfidence.score,
+      label: forecastConfidence.label,
+      decision: forecastConfidence.decision,
+      reasons: forecastConfidence.reasons,
+      isProbability: false,
+      explanation: 'Solidité estimée du pronostic selon le volume historique, la dispersion des buts, la netteté 1N2 et les données manquantes (distinct de la qualité des données).'
+    },
     statisticalProbability: {
       topOutcome1N2: top1X2Outcome,
       topOutcome1N2Pct: top1X2Pct,
       topScore: exactScoresTop10[0]?.score || '-',
       topScorePct: exactScoresTop10[0]?.rawProbability ?? 0,
-      gridDimensions: v2Engine.dixonColes.gridDimensions,
-      normalizedSumCheckPct: v2Engine.dixonColes.normalizedSumCheckPct,
-      explanation: 'Probabilités mathématiques exactes issues de la grille Poisson + Dixon-Coles normalisée à 100%.'
+      gridDimensions: dc.gridDimensions,
+      normalizedSumCheckPct: dc.normalizedSumCheckPct,
+      probabilitySumCheck1N2: dc.probabilitySumCheck,
+      explanation: `Probabilités mathématiques exactes unifiées issues de la grille Poisson + Dixon-Coles ${dc.gridDimensions} normalisée à 100,0%.`
     },
     modelConfidence: {
-      tier: engineV4.confidence.tier,
-      tierV5: engineV5.confidence.tier,
+      tier: effectiveTier,
+      tierV5: effectiveTierV5,
+      decision: forecastConfidence.decision,
       sampleWarning: !hasComplete5History
-        ? `Historique partiel (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext) : confiance abaissée.`
-        : null,
+        ? `Historique partiel (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext) : confiance abaissée${forecastConfidence.decision === 'PASSER' ? ' — verdict PASSER' : ''}.`
+        : forecastConfidence.decision === 'PASSER'
+          ? `Signal trop incertain — verdict PASSER.`
+          : null,
       explanation: 'Niveau de fiabilité structurelle du modèle selon le volume historique et la cohérence statistique.'
     }
   };
@@ -5398,18 +5564,26 @@ export function generateStatisticalAnalysis(
     utcDate: match.utcDate,
     source: 'football-data.org V4',
     updatedAtUtc,
+    decision: forecastConfidence.decision,
     engineVersion: ENGINE_V2_VERSION,
     engineV3Version: ENGINE_V3_VERSION,
     engineV4Version: ENGINE_V4_VERSION,
     engineV5Version: ENGINE_V5_VERSION,
-    confidenceTier: engineV4.confidence.tier,
-    confidenceTierV5: engineV5.confidence.tier,
+    confidenceTier: effectiveTier,
+    confidenceTierV5: effectiveTierV5,
     contextAudit: engineV5.contextAudit,
     simulationAudit: v2Engine.simulationAudit,
     qualityIndicators,
     exactScoresTop10,
     exactScoresTop5,
     v2Engine,
+    legacyV1Baseline: {
+      homeWinPct: legacyPoisson.p1,
+      drawPct: legacyPoisson.px,
+      awayWinPct: legacyPoisson.p2,
+      expectedTotalGoals: legacyPoisson.expectedTotalGoals,
+      note: 'Référence V1 archivée uniquement pour audit comparatif (jamais utilisée pour les cartes principales).'
+    },
     engineV3,
     engineV4,
     engineV5,
@@ -5417,8 +5591,8 @@ export function generateStatisticalAnalysis(
     smartFilter: engineV3.smartFilter,
     bonusStats: engineV3.bonusStats,
     model: hasComplete5History
-      ? 'Modèle Statistique Poisson (5/5 derniers matchs terminés validés)'
-      : `Modèle Statistique Poisson (${homeStats.matchesCount}/5 + ${awayStats.matchesCount}/5 matchs terminés)`,
+      ? `Modèle Unifié Poisson + Dixon-Coles ${dc.gridDimensions} (5–10M pondérés)`
+      : `Modèle Unifié Poisson + Dixon-Coles ${dc.gridDimensions} (${homeStats.matchesCount}/5 + ${awayStats.matchesCount}/5M)`,
     insufficientData: false,
     hasComplete5History,
     dataCompletenessNote,
@@ -5427,45 +5601,47 @@ export function generateStatisticalAnalysis(
       awayFinishedMatches: awayStats.matchesCount
     },
     poissonParameters: {
-      lambdaHome: Number(lambdaHomeRaw.toFixed(4)),
-      lambdaAway: Number(lambdaAwayRaw.toFixed(4)),
+      lambdaHome: v2Engine.lambdaHome,
+      lambdaAway: v2Engine.lambdaAway,
       lambdaHomeRaw,
       lambdaAwayRaw,
       lambdaHalfTimeHome: lambdaHTHome,
       lambdaHalfTimeAway: lambdaHTAway,
       halfTimeRealDataUsed: hasRealHT,
-      maxGoalsGrid: poisson.maxGoalsUsed,
-      probabilityMassCapturedPct: poisson.probabilityMassCapturedPct,
-      numericalTolerancePct: poisson.numericalTolerancePct
+      maxGoalsGrid: dc.maxGoalsUsed,
+      gridDimensions: dc.gridDimensions,
+      dixonColesRho: dc.rho,
+      probabilityMassCapturedPct: dc.probabilityMassCapturedPct,
+      numericalTolerancePct: 0.2
     },
     homeForm: homeStats,
     awayForm: awayStats,
     probabilities: {
-      homeWin: `${poisson.p1}%`,
-      draw: `${poisson.px}%`,
-      awayWin: `${poisson.p2}%`,
-      homeWinRaw: Number(poisson.p1Raw.toFixed(4)),
-      drawRaw: Number(poisson.pxRaw.toFixed(4)),
-      awayWinRaw: Number(poisson.p2Raw.toFixed(4)),
-      totalCheckPct: poisson.probabilitySumCheck,
-      rawTotalCheckPct: poisson.rawProbabilitySumCheck,
-      numericalTolerancePct: poisson.numericalTolerancePct
+      homeWin: `${dc.p1}%`,
+      draw: `${dc.px}%`,
+      awayWin: `${dc.p2}%`,
+      homeWinRaw: Number(dc.p1Raw.toFixed(4)),
+      drawRaw: Number(dc.pxRaw.toFixed(4)),
+      awayWinRaw: Number(dc.p2Raw.toFixed(4)),
+      totalCheckPct: dc.probabilitySumCheck,
+      rawTotalCheckPct: dc.rawProbabilitySumCheck,
+      numericalTolerancePct: 0.2
     },
     doubleChance: {
       choice1X: {
         label: `1X (${homeShort} ou Nul)`,
-        estimatedProbability: `${poisson.p1X}%`,
-        status: poisson.p1X >= 70 ? 'Conseillé' : 'Neutre'
+        estimatedProbability: `${dc.p1X}%`,
+        status: dc.p1X >= 70 ? 'Conseillé' : 'Neutre'
       },
       choiceX2: {
         label: `X2 (Nul ou ${awayShort})`,
-        estimatedProbability: `${poisson.pX2}%`,
-        status: poisson.pX2 >= 70 ? 'Conseillé' : 'Neutre'
+        estimatedProbability: `${dc.pX2}%`,
+        status: dc.pX2 >= 70 ? 'Conseillé' : 'Neutre'
       },
       choice12: {
         label: `12 (${homeShort} ou ${awayShort})`,
-        estimatedProbability: `${poisson.p12}%`,
-        status: poisson.p12 >= 74 ? 'Conseillé' : 'Neutre'
+        estimatedProbability: `${dc.p12}%`,
+        status: dc.p12 >= 74 ? 'Conseillé' : 'Neutre'
       }
     },
     halfTimePrediction: halfTimePredictionPayload,
@@ -5480,32 +5656,36 @@ export function generateStatisticalAnalysis(
     },
     exactScoresEstimated: exactScores,
     goalsEstimation: {
-      over0_5: `${poisson.over0_5Pct}%`,
-      under0_5: `${poisson.under0_5Pct}%`,
-      over1_5: `${poisson.over1_5Pct}%`,
-      under1_5: `${poisson.under1_5Pct}%`,
-      over2_5: `${poisson.over2_5Pct}%`,
-      under2_5: `${poisson.under2_5Pct}%`,
-      over3_5: `${poisson.over3_5Pct}%`,
-      under3_5: `${poisson.under3_5Pct}%`,
-      over4_5: `${poisson.over4_5Pct}%`,
-      under4_5: `${poisson.under4_5Pct}%`,
-      bothTeamsScore: `${poisson.bttsPct}%`,
-      bttsYes: `${poisson.bttsPct}%`,
-      bttsNo: `${poisson.bttsNoPct}%`,
-      bttsYesPct: poisson.bttsPct,
-      bttsNoPct: poisson.bttsNoPct,
-      bttsSumCheckPct: Number((poisson.bttsPct + poisson.bttsNoPct).toFixed(1)),
-      expectedTotalGoals: poisson.expectedTotalGoals,
-      expectedTotalGoalsRaw: poisson.expectedTotalGoalsRaw,
-      mostLikelyGoalsRange: poisson.mostLikelyGoalsRange,
-      mostLikelyGoalsRangePct: `${poisson.mostLikelyGoalsRangePct}%`,
-      overUnderLines: poisson.overUnderLines,
-      requestedMarkets: poisson.requestedGoalMarkets
+      over0_5: `${dc.overUnderLines[0].overPct}%`,
+      under0_5: `${dc.overUnderLines[0].underPct}%`,
+      over1_5: `${dc.overUnderLines[1].overPct}%`,
+      under1_5: `${dc.overUnderLines[1].underPct}%`,
+      over2_5: `${dc.overUnderLines[2].overPct}%`,
+      under2_5: `${dc.overUnderLines[2].underPct}%`,
+      over3_5: `${dc.overUnderLines[3].overPct}%`,
+      under3_5: `${dc.overUnderLines[3].underPct}%`,
+      over4_5: `${dc.overUnderLines[4].overPct}%`,
+      under4_5: `${dc.overUnderLines[4].underPct}%`,
+      bothTeamsScore: `${dc.bttsPct}%`,
+      bttsYes: `${dc.bttsPct}%`,
+      bttsNo: `${dc.bttsNoPct}%`,
+      bttsYesPct: dc.bttsPct,
+      bttsNoPct: dc.bttsNoPct,
+      bttsSumCheckPct: Number((dc.bttsPct + dc.bttsNoPct).toFixed(1)),
+      expectedTotalGoals: dc.expectedTotalGoals,
+      expectedTotalGoalsRaw: dc.expectedTotalGoalsRaw,
+      mostLikelyGoalsRange: dc.mostLikelyGoalsRange,
+      mostLikelyGoalsRangePct: `${dc.mostLikelyGoalsRangePct}%`,
+      overUnderLines: dc.overUnderLines,
+      requestedMarkets: requestedGoalMarkets
     },
     cornersData: computeCornersAnalysis([], [], 'football-data.org API V4'),
     confidence: {
       percentage: confidenceIndex.score,
+      rawPercentageBeforeCap: confidenceIndex.rawScoreBeforeCap,
+      capApplied: confidenceIndex.capApplied,
+      forecastPercentage: forecastConfidence.score,
+      decision: forecastConfidence.decision,
       stars: `${(confidenceIndex.score / 20).toFixed(1)}/5`,
       isProbability: false,
       label: confidenceIndex.label,
@@ -5513,7 +5693,7 @@ export function generateStatisticalAnalysis(
       breakdown: confidenceIndex.breakdown,
       formula: confidenceIndex.formula,
       motto: 'LA CONFIANCE RESTE',
-      disclaimer: `Indice de qualité des données (${confidenceIndex.score}/100 — ${confidenceIndex.label}), jamais une probabilité de victoire. Modèle Poisson exact (grille ${poisson.maxGoalsUsed}×${poisson.maxGoalsUsed}, masse ${poisson.probabilityMassCapturedPct}%, 1+N+2 = ${poisson.probabilitySumCheck}%).`
+      disclaimer: `Qualité données ${confidenceIndex.score}/100 (${confidenceIndex.label}) • Confiance pronostic ${forecastConfidence.score}/100 (${forecastConfidence.decision}) — jamais une probabilité de victoire. Source unique Poisson + Dixon-Coles (grille ${dc.gridDimensions}, masse ${dc.probabilityMassCapturedPct}%, ρ=${dc.rho}, 1+N+2 = ${dc.probabilitySumCheck}%).`
     }
   };
   baseResult.vipPicks = buildVipMarketPicksForAnalysis(baseResult);
@@ -5525,7 +5705,7 @@ export function generateStatisticalAnalysis(
 export type ReliabilityTier = 'HAUTE' | 'MODEREE' | 'LIMITEE' | 'INSUFFISANTE';
 
 /**
- * Classe chaque analyse Poisson selon la qualité réelle de ses données (jamais une promesse de gain).
+ * Classe chaque analyse selon la qualité réelle de ses données et le verdict PASSER/PRUDENT/JOUABLE.
  */
 export function classifyAnalysisReliability(analysis: any): {
   reliabilityTier: ReliabilityTier;
@@ -5537,20 +5717,35 @@ export function classifyAnalysisReliability(analysis: any): {
     return {
       reliabilityTier: 'INSUFFISANTE',
       reliabilityRank: 4,
-      reliabilityLabel: 'Données insuffisantes',
+      reliabilityLabel: 'Données insuffisantes (PASSER)',
       reliabilityReason: analysis?.reason || 'Moins de 2 matchs réels terminés par équipe.'
     };
   }
-  const hCount = Number(analysis?.sampleSizes?.homeFinishedMatches ?? analysis?.homeForm?.matchesCount ?? 0);
-  const aCount = Number(analysis?.sampleSizes?.awayFinishedMatches ?? analysis?.awayForm?.matchesCount ?? 0);
-  const complete5 = Boolean(analysis?.hasComplete5History || (hCount >= 5 && aCount >= 5));
+  const hasSampleSizes = Boolean(
+    analysis?.sampleSizes?.homeFinishedMatches !== undefined ||
+    analysis?.sampleSizes?.awayFinishedMatches !== undefined ||
+    analysis?.homeForm?.matchesCount !== undefined ||
+    analysis?.awayForm?.matchesCount !== undefined
+  );
+  const hCount = Number(analysis?.sampleSizes?.homeFinishedMatches ?? analysis?.homeForm?.matchesCount ?? (analysis?.hasComplete5History ? 5 : 0));
+  const aCount = Number(analysis?.sampleSizes?.awayFinishedMatches ?? analysis?.awayForm?.matchesCount ?? (analysis?.hasComplete5History ? 5 : 0));
+  const complete5 = Boolean(analysis?.hasComplete5History || (hasSampleSizes && hCount >= 5 && aCount >= 5));
   const score = Number(analysis?.confidence?.percentage ?? 0);
-  if (complete5 && score >= 75) {
+  const decision = String(analysis?.decision ?? analysis?.confidence?.decision ?? '');
+  if (decision === 'PASSER' || (hasSampleSizes && Math.min(hCount, aCount) < 3) || score < 50) {
+    return {
+      reliabilityTier: 'LIMITEE',
+      reliabilityRank: 3,
+      reliabilityLabel: 'Fiabilité limitée (PASSER)',
+      reliabilityReason: `Historique partiel (${hCount}/5 & ${aCount}/5) • qualité données ${score}/100 — pronostic à passer.`
+    };
+  }
+  if (complete5 && score >= 75 && decision !== 'PRUDENT') {
     return {
       reliabilityTier: 'HAUTE',
       reliabilityRank: 1,
       reliabilityLabel: 'Fiabilité haute',
-      reliabilityReason: `5/5 matchs officiels par équipe • indice qualité ${score}/100`
+      reliabilityReason: `5/5 matchs officiels par équipe • qualité ${score}/100 • confiance ${analysis?.confidence?.forecastPercentage ?? score}/100`
     };
   }
   if (complete5 || score >= 55) {
@@ -5558,7 +5753,7 @@ export function classifyAnalysisReliability(analysis: any): {
       reliabilityTier: 'MODEREE',
       reliabilityRank: 2,
       reliabilityLabel: 'Fiabilité modérée',
-      reliabilityReason: `${hCount}/5 & ${aCount}/5 matchs officiels • indice qualité ${score}/100`
+      reliabilityReason: `${hCount}/5 & ${aCount}/5 matchs officiels • qualité ${score}/100${decision ? ` (${decision})` : ''}`
     };
   }
   return {

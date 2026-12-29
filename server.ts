@@ -748,7 +748,7 @@ app.get('/api/status', async (req, res) => {
       app: 'DRABO73 VIP PRONOS',
       application: 'DRABO73 VIP PRONOS',
       slogan: 'LA CONFIANCE RESTE',
-      version: '4.0.5',
+      version: '4.0.6',
       server: 'server.ts',
       backendEntry: 'server.ts',
       entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
@@ -845,7 +845,7 @@ app.get('/api/health', (_req, res) => {
     app: 'DRABO73 VIP PRONOS',
     application: 'DRABO73 VIP PRONOS',
     slogan: 'LA CONFIANCE RESTE',
-    version: '4.0.5',
+    version: '4.0.6',
     backendEntry: 'server.ts',
     entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
     server: 'server.ts',
@@ -3849,8 +3849,8 @@ app.post('/api/github/sync', async (req, res) => {
     typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
       ? req.body.commitMessage.trim().slice(0, 200)
       : isAndroidRepo
-        ? 'DRABO73-ANDROID V4.0.5 — 69 fichiers (versionCode 15), grille Poisson ≥ 12×12 & Top 10 scores exacts, SOS, groupe WhatsApp'
-        : 'DRABO73 V4.0.5 — Moteur Poisson/Dixon-Coles ≥ 12×12, Top 10 scores exacts, force adversaires (SOS) & qualité 3 niveaux';
+        ? 'DRABO73-ANDROID V4.0.6 — 69 fichiers (versionCode 16), moteur unifié Dixon-Coles 100%, verdict PASSER'
+        : 'DRABO73 V4.0.6 — Moteur unifié Poisson/Dixon-Coles (1+N+2 = 100,0%), grille adaptative unifiée & verdict PASSER';
   try {
     const result = await syncProjectToGitHub(session.accessToken, {
       owner: DEFAULT_GITHUB_OWNER,
@@ -3927,6 +3927,9 @@ app.get('/DRABO73_V4_SERVER_WEB_COMPLET.zip', (_req, res) =>
 );
 app.get('/DRABO73_Render_Full_Deploy_FINAL.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
+);
+app.get('/DRABO73-ANDROID-V4.0.6.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.6.zip', ['DRABO73-ANDROID-V4.0.5.zip', 'DRABO73-ANDROID-V4.0.4.zip', 'DRABO73-ANDROID-V4.0.3.zip'])
 );
 app.get('/DRABO73-ANDROID-V4.0.5.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-ANDROID-V4.0.5.zip', ['DRABO73-ANDROID-V4.0.4.zip', 'DRABO73-ANDROID-V4.0.3.zip'])
@@ -4038,7 +4041,7 @@ async function startServer() {
   }
 
   app.listen(PORT, () => {
-    console.log(`[DRABO73 VIP PRONOS V4.0.5] Serveur actif sur le port ${PORT}`);
+    console.log(`[DRABO73 VIP PRONOS V4.0.6] Serveur actif sur le port ${PORT}`);
     console.log(`[DRABO73 VIP PRONOS] Slogan : LA CONFIANCE RESTE`);
     console.log(`[DRABO73 VIP PRONOS] Serveur Render : https://drabo73-we6c.onrender.com`);
   });

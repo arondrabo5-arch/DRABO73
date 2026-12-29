@@ -1626,14 +1626,18 @@ print(f"XML_OK:{len(xml_files)}")
     assert.equal(dirtyRes.halfTimePrediction.prediction, 'Données insuffisantes');
     assert.equal(dirtyRes.tacticalRatings.home.midfield, null);
     assert.equal(dirtyRes.confidence.isProbability, false);
-    assert.equal(
+    const dirtyPillarSum =
       dirtyRes.confidence.breakdown.dataAvailability +
       dirtyRes.confidence.breakdown.historyQuality +
       dirtyRes.confidence.breakdown.statisticalConsistency +
-      dirtyRes.confidence.breakdown.dataFreshness,
-      dirtyRes.confidence.percentage,
-      'La somme des 4 piliers de confiance doit égaler exactement confidence.percentage'
+      dirtyRes.confidence.breakdown.dataFreshness;
+    assert.equal(
+      dirtyPillarSum,
+      dirtyRes.confidence.rawPercentageBeforeCap,
+      'La somme des 4 piliers de confiance doit égaler rawPercentageBeforeCap'
     );
+    assert.equal(dirtyRes.confidence.percentage, Math.min(49, dirtyPillarSum), 'Historique 2/5 doit être plafonné à 49/100');
+    assert.equal(dirtyRes.decision, 'PASSER', 'Historique 2/5 doit émettre PASSER');
     // Vérifie que λ non arrondi est exposé et conserve plus de 2 décimales
     assert.ok(typeof dirtyRes.poissonParameters.lambdaHomeRaw === 'number');
     assert.ok(typeof dirtyRes.poissonParameters.lambdaAwayRaw === 'number');
@@ -1643,7 +1647,9 @@ print(f"XML_OK:{len(xml_files)}")
       { id: 9998, utcDate: '2026-12-20T20:00:00Z', competition: { name: 'Test League' }, homeTeam: { id: 5001, name: 'CleanH' }, awayTeam: { id: 5002, name: 'CleanA' } },
       oldHistory
     );
-    assert.ok(dirtyRes.confidence.percentage > oldRes.confidence.percentage, 'Les données fraîches doivent obtenir un meilleur indice qualité que les données périmées');
+    assert.ok(dirtyRes.confidence.rawPercentageBeforeCap > oldRes.confidence.rawPercentageBeforeCap, 'Les données fraîches doivent obtenir un meilleur score qualité brut que les données périmées');
+    assert.ok(dirtyRes.confidence.forecastPercentage > oldRes.confidence.forecastPercentage, 'Les données fraîches doivent obtenir une meilleure confiance pronostic que les données périmées');
+    assert.ok(dirtyRes.confidence.percentage >= oldRes.confidence.percentage, 'Qualité plafonnée fraîche >= périmée');
     assert.ok(dirtyRes.source === 'football-data.org V4' && typeof dirtyRes.updatedAtUtc === 'string');
 
     // 14d. Vérification statique de la correction Android (dialog épinglé + source + zéro appel direct football-data.org)
@@ -3209,8 +3215,8 @@ print(f"XML_OK:{len(xml_files)}")
       { id: 7777, utcDate: '2026-12-23T20:00:00Z', competition: { name: 'Ligue Clean' }, homeTeam: { id: 7001, name: 'CleanDom' }, awayTeam: { id: 7002, name: 'CleanExt' } },
       cleanSheetHist
     );
-    // Moyennes : Dom BP=3.0 / BC=0.0, Ext BP=2.0 / BC=0.0 -> (3+0)/2*1.06 = 1.59, (2+0)/2*0.94 = 0.94 -> Total ~ 2.53 (jamais 0.30 !)
-    assert.ok(csAnalysis.goalsEstimation.expectedTotalGoals > 2.0 && csAnalysis.goalsEstimation.expectedTotalGoals < 3.2, `Poisson clean-sheet cohérent attendu ~2.53, reçu ${csAnalysis.goalsEstimation.expectedTotalGoals}`);
+    // Moyennes : Dom BP=3.0 / BC=0.0, Ext BP=2.0 / BC=0.0 -> moteur unifié Dixon-Coles (shrinkage + leagueBaseline 1.5/1.0) donne ~1.89 (aucun effondrement à 0.30 !)
+    assert.ok(csAnalysis.goalsEstimation.expectedTotalGoals > 1.5 && csAnalysis.goalsEstimation.expectedTotalGoals < 3.2, `Dixon-Coles clean-sheet cohérent attendu >1.5 et <3.2, reçu ${csAnalysis.goalsEstimation.expectedTotalGoals}`);
     for (const ln of csAnalysis.goalsEstimation.overUnderLines) {
       assert.equal(Number((ln.overPct + ln.underPct).toFixed(1)), 100.0, `Over+Under ${ln.line} doit égaler 100.0% exactement`);
     }
@@ -3320,11 +3326,11 @@ print(f"XML_OK:{len(xml_files)}")
     }
     console.log('PASS 27: Poisson cohérent (clean-sheet ~2.53 sans effondrement, O+U=100.0% exact), Smouha vs Pyramids (relais API-Football v3 réel + ACCOUNT_SUSPENDED), alias /api/custom-analysis & /api/health routes');
 
-    // 28. Vérification des archives ZIP V4.0.1 et de /api/health + /api/status version 4.0.5
+    // 28. Vérification des archives ZIP V4.0.1 et de /api/health + /api/status version 4.0.6
     const health28 = await (await fetch(`${BASE_URL}/api/health`)).json();
-    assert.equal(health28.version, '4.0.5', '/api/health doit retourner version 4.0.5');
+    assert.equal(health28.version, '4.0.6', '/api/health doit retourner version 4.0.6');
     const status28 = await (await fetch(`${BASE_URL}/api/status`)).json();
-    assert.equal(status28.version, '4.0.5', '/api/status doit retourner version 4.0.5');
+    assert.equal(status28.version, '4.0.6', '/api/status doit retourner version 4.0.6');
 
     for (const dl28 of [
       '/DRABO73-ANDROID-V4.0.1.zip',
@@ -3412,7 +3418,7 @@ print(f"XML_OK:{len(xml_files)}")
     const strings402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
     assert.ok(strings402.includes('Version 4.0.2') && strings402.includes('MATCHS DU JOUR') && strings402.includes('PROCHAINS MATCHS'), 'strings.xml V4.0.2 doit inclure version + sections');
     const wf404 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
-    assert.ok(wf404.includes('versionCode = 15') && wf404.includes('versionName = "4.0.5"') && wf404.includes('v4.0.5-debug-apk'), 'public/android-apk.yml doit cibler v4.0.5 / versionCode 15');
+    assert.ok(wf404.includes('versionCode = 16') && wf404.includes('versionName = "4.0.6"') && wf404.includes('v4.0.6-debug-apk'), 'public/android-apk.yml doit cibler v4.0.6 / versionCode 16');
     const item402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/item_prono_ticket.xml'], { encoding: 'utf8' });
     const adapter402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     for (const vid of ['ivStadiumBanner', 'ivAreaFlag', 'ivHomeCrest', 'ivAwayCrest', 'tvHalfTimeScore', 'layoutPlayersStrip', 'tvMarket1N2', 'tvMarketDc', 'tvMarketOu', 'tvMarketBtts', 'tvMarketCorners']) {
@@ -3445,7 +3451,7 @@ print(f"XML_OK:{len(xml_files)}")
     assert.ok(vip403.includes('SafeJson.parseArray('), 'VipFragment.kt v4.0.3 doit utiliser SafeJson.parseArray');
     const adapter403 = execFileSync('unzip', ['-p', and403, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     assert.ok(adapter403.includes('Regex("\\\\s+")'), 'PronoTicketAdapter.kt v4.0.3 doit échapper Regex("\\\\s+") correctement (2 backslashes)');
-    assert.ok(wf404.includes('SafeJson.kt') && wf404.includes('DRABO73-ANDROID-V4.0.5*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.5*.zip');
+    assert.ok(wf404.includes('SafeJson.kt') && wf404.includes('DRABO73-ANDROID-V4.0.6*.zip'), 'public/android-apk.yml doit vérifier SafeJson.kt et V4.0.6*.zip');
     console.log(`PASS 30: DRABO73-ANDROID-V4.0.3.zip vérifié (${and403List.length} fichiers, versionCode 13 / v4.0.3, SafeJson.kt, 0 appel Gson non sécurisé, 0 escape Kotlin invalide)`);
 
     // 31. Vérification DRABO73-ANDROID-V4.0.4.zip (69 fichiers, versionCode 14, groupe WhatsApp + optimisation réseau Infinix Android 12)

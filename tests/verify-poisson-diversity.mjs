@@ -148,8 +148,8 @@ assert.ok(appSrc.includes('Top 10 Scores Exacts Estimés'), 'Web UI must label T
 assert.ok(appSrc.includes('selectedAnalysis.exactScoresTop10'), 'Web UI must render exactScoresTop10');
 assert.ok(appSrc.includes('selectedAnalysis.v2Engine?.scoreProfile'), 'Web UI must render scoreProfile');
 
-const zip1 = 'public/DRABO73-ANDROID-V4.0.5.zip';
-const zip2 = 'DRABO73_LIVRAISON_FINALE/DRABO73-ANDROID-V4.0.5.zip';
+const zip1 = 'public/DRABO73-ANDROID-V4.0.6.zip';
+const zip2 = 'DRABO73_LIVRAISON_FINALE/DRABO73-ANDROID-V4.0.6.zip';
 const h1 = crypto.createHash('sha256').update(fs.readFileSync(zip1)).digest('hex');
 const h2 = crypto.createHash('sha256').update(fs.readFileSync(zip2)).digest('hex');
 assert.equal(h1, h2, 'Android ZIP mirrors must be identical');
@@ -171,7 +171,7 @@ print("ANDROID_OK")`,
   { encoding: 'utf8' },
 ).trim();
 assert.equal(zipCheck, 'ANDROID_OK');
-console.log(`PASS 3: Câblage serveur (10M), Web (Top 10 + profil) et Android V4.0.5 (69 fichiers, SHA-256 ${h1.slice(0, 12)}…) vérifié.\n`);
+console.log(`PASS 3: Câblage serveur (10M), Web (Top 10 + profil) et Android V4.0.6 (69 fichiers, SHA-256 ${h1.slice(0, 12)}…) vérifié.\n`);
 
 // Honest walk-forward backtest on real Render finished history if present
 const livePath = '/tmp/drabo_live_hist.json';

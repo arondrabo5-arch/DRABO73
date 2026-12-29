@@ -285,14 +285,17 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
     else entries.push({ relPath: '.github/workflows/android-apk.yml', buffer: wfBuf });
   }
 
-  // 3. Archive ZIP v4.0.5 (versionCode 15) en complément (avec fallback v4.0.4 / v4.0.3 / v4.0.2 / v4.0.1 / v4.0.0)
+  // 3. Archive ZIP v4.0.6 (versionCode 16) en complément (avec fallback v4.0.5 / v4.0.4 / v4.0.3 / v4.0.2 / v4.0.1 / v4.0.0)
+  const zipV406 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.6.zip');
   const zipV405 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.5.zip');
   const zipV404 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.4.zip');
   const zipV403 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.3.zip');
   const zipV402 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.2.zip');
   const zipV401 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.1.zip');
   const zipLegacy = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.0-REPARE.zip');
-  if (zipV405.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV405) && fs.statSync(zipV405).isFile()) {
+  if (zipV406.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV406) && fs.statSync(zipV406).isFile()) {
+    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.6.zip', buffer: fs.readFileSync(zipV406) });
+  } else if (zipV405.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV405) && fs.statSync(zipV405).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.5.zip', buffer: fs.readFileSync(zipV405) });
   } else if (zipV404.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV404) && fs.statSync(zipV404).isFile()) {
     entries.push({ relPath: 'DRABO73-ANDROID-V4.0.4.zip', buffer: fs.readFileSync(zipV404) });
@@ -329,8 +332,8 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.5 — Top 10 scores exacts (grille Poisson ≥ 12×12), SOS, versionCode 15, Groupe WhatsApp'
-      : 'DRABO73 V4.0.5 — Moteur Poisson/Dixon-Coles ≥ 12×12, Top 10 scores exacts, force adversaires (SOS) & qualité 3 niveaux';
+      ? 'DRABO73-ANDROID V4.0.6 — Moteur unifié Dixon-Coles 100%, verdict PASSER, versionCode 16, Groupe WhatsApp'
+      : 'DRABO73 V4.0.6 — Source unique Poisson/Dixon-Coles (1+N+2 = 100,0%), grille adaptative unifiée & verdict PASSER';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 
   // 1. Vérifie que le dépôt EXISTE et que l'utilisateur a les droits d'écriture (ne crée JAMAIS de nouveau dépôt)

@@ -356,9 +356,18 @@ export function computeDixonColesDistribution(
   const p1XRaw = p1Raw + pxRaw;
   const pX2Raw = pxRaw + p2Raw;
   const p12Raw = p1Raw + p2Raw;
-  const p1 = round1(p1Raw);
-  const px = round1(pxRaw);
-  const p2 = round1(p2Raw);
+  let p1 = round1(p1Raw);
+  let px = round1(pxRaw);
+  let p2 = round1(p2Raw);
+  const diff1N2 = round1(100 - (p1 + px + p2));
+  if (diff1N2 !== 0) {
+    if (p1 >= px && p1 >= p2) p1 = round1(p1 + diff1N2);
+    else if (px >= p1 && px >= p2) px = round1(px + diff1N2);
+    else p2 = round1(p2 + diff1N2);
+  }
+  const p1X = round1(p1 + px);
+  const pX2 = round1(px + p2);
+  const p12 = round1(p1 + p2);
   const bttsPct = round1(clamp(bttsProb, 0, 1) * 100);
   const lambdaTotal = lambdaHome + lambdaAway;
 
@@ -377,9 +386,9 @@ export function computeDixonColesDistribution(
     p1,
     px,
     p2,
-    p1X: round1(p1XRaw),
-    pX2: round1(pX2Raw),
-    p12: round1(p12Raw),
+    p1X,
+    pX2,
+    p12,
     probabilitySumCheck: round1(p1 + px + p2),
     rawProbabilitySumCheck: round4(p1Raw + pxRaw + p2Raw),
     over0_5Raw: overUnderLines[0].overRaw,
@@ -936,7 +945,7 @@ export function computeV2MatchParameters(
     const aHtDef = shrink(awayExt.weightedHtGoalsAgainst, awayExt.htMatchesCount10, htPriorH, 2.2);
     lambdaHTHome = round4(clamp((hHtAtt + aHtDef) / 2, 0.1, 2.4));
     lambdaHTAway = round4(clamp((aHtAtt + hHtDef) / 2, 0.08, 2.2));
-    halfTimeDixonColes = computeDixonColesDistribution(lambdaHTHome, lambdaHTAway, effectiveRho * 0.6, 8);
+    halfTimeDixonColes = computeDixonColesDistribution(lambdaHTHome, lambdaHTAway, effectiveRho * 0.6);
   }
 
   return {
@@ -993,7 +1002,7 @@ export function computeV2MatchParameters(
       lambdaHomeGap: dixonColes.lambdaHomeGap,
       lambdaAwayGap: dixonColes.lambdaAwayGap,
       dixonColesRho: dixonColes.rho,
-      note: 'Transparence V4.0.5 : grille Poisson ≥ 12×12 normalisée à 100%, zéro simulation fictive, zéro biais artificiel sur 1-1 / 2-1 / 0-1.',
+      note: `Transparence V4.0.6 : grille unifiée Poisson + Dixon-Coles ${dixonColes.gridDimensions} normalisée à 100,0%, somme 1+N+2 exactement égale à 100,0%, zéro simulation fictive, zéro biais artificiel sur 1-1 / 2-1 / 0-1.`,
     },
   };
 }

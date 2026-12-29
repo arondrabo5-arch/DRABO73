@@ -272,9 +272,12 @@ interface MatchAnalysis {
   exactScoresEstimated?: Array<{ score: string; probability: string; rawProbability?: number; label: string }>;
   exactScoresTop5?: Array<{ score: string; probability: string; rawProbability?: number; label: string }>;
   exactScoresTop10?: Array<{ score: string; probability: string; rawProbability?: number; label: string }>;
+  decision?: 'JOUABLE' | 'PRUDENT' | 'PASSER';
   qualityIndicators?: {
     dataQuality: {
       score: number;
+      rawScoreBeforeCap?: number;
+      capApplied?: string | null;
       label: string;
       isProbability: boolean;
       homeMatches: number;
@@ -284,6 +287,14 @@ interface MatchAnalysis {
       hasOfficialHalfTime: boolean;
       explanation: string;
     };
+    forecastConfidence?: {
+      score: number;
+      label: string;
+      decision: 'JOUABLE' | 'PRUDENT' | 'PASSER';
+      reasons: string[];
+      isProbability: boolean;
+      explanation: string;
+    };
     statisticalProbability: {
       topOutcome1N2: string;
       topOutcome1N2Pct: number;
@@ -291,11 +302,13 @@ interface MatchAnalysis {
       topScorePct: number;
       gridDimensions: string;
       normalizedSumCheckPct: number;
+      probabilitySumCheck1N2?: number;
       explanation: string;
-    };
+    } | null;
     modelConfidence: {
       tier: string;
       tierV5?: string;
+      decision?: 'JOUABLE' | 'PRUDENT' | 'PASSER';
       sampleWarning: string | null;
       explanation: string;
     };
@@ -3565,7 +3578,7 @@ export default function App() {
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
                   ? `Route /api/analyses/${match.id} absente sur ce déploiement (HTTP 404) : calcul Poisson effectué uniquement sur les matchs terminés réels déjà chargés.`
-                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.5 pour corriger le fetch IPv4).`
+                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.6 pour corriger le fetch IPv4).`
               );
             } else {
               const hCount = localFallback.sampleSizes?.homeFinishedMatches ?? 0;
@@ -3579,7 +3592,7 @@ export default function App() {
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
                   ? `Render exécute encore l'ancienne version sans /api/analyses/:matchId (HTTP 404 Route introuvable). Déployez DRABO73-SERVEUR-V4.0.1.zip pour charger les 5 derniers matchs réels de ${match.homeTeam.name} (ID ${match.homeTeam.id}) et ${match.awayTeam.name} (ID ${match.awayTeam.id}).`
-                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.5 (repli HTTPS IPv4) sur Render puis réessayez.`
+                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.6 (repli HTTPS IPv4) sur Render puis réessayez.`
               );
             }
           } else {
@@ -4373,9 +4386,9 @@ export default function App() {
     document.body.removeChild(a);
   };
 
-  // Téléchargement ZIP Android V4.0.5 (versionCode 15)
+  // Téléchargement ZIP Android V4.0.6 (versionCode 16)
   const handleDownloadZip = async () =>
-    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.5.zip', 'DRABO73-ANDROID-V4.0.5.zip', true);
+    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.6.zip', 'DRABO73-ANDROID-V4.0.6.zip', true);
 
   const handleDownloadBackendFixZip = async () =>
     triggerArchiveDownload('/DRABO73-SERVEUR-V4.0.1.zip', 'DRABO73-SERVEUR-V4.0.1.zip', false);
@@ -4499,7 +4512,7 @@ export default function App() {
             </button>
           </div>
 
-          {/* Actions APK V4.0.5 (versionCode 15), GitHub OAuth & ZIP Android */}
+          {/* Actions APK V4.0.6 (versionCode 16), GitHub OAuth & ZIP Android */}
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
@@ -4521,18 +4534,18 @@ export default function App() {
               href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions"
               target="_blank"
               rel="noopener noreferrer"
-              title="Builds GitHub Actions pour DRABO73 VIP PRONOS V4.0.5 (versionCode 15)"
+              title="Builds GitHub Actions pour DRABO73 VIP PRONOS V4.0.6 (versionCode 16)"
               className="flex items-center gap-1.5 bg-[#1b1810] hover:bg-[#2a2414] text-[#f5d77f] px-3.5 py-2 rounded-xl text-xs font-bold border border-[#d4af37]/50 transition-all"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>APK V4.0.5 (v15)</span>
+              <span>APK V4.0.6 (v16)</span>
             </a>
             <button
               onClick={handleDownloadZip}
               className="flex items-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 text-black px-4 py-2 rounded-xl text-xs font-bold shadow-lg shadow-[#d4af37]/20 transition-all border border-[#fff2be]/40"
             >
               <Download className="w-4 h-4 text-black" />
-              <span>DRABO73-ANDROID-V4.0.5.zip</span>
+              <span>DRABO73-ANDROID-V4.0.6.zip</span>
             </button>
           </div>
         </div>
@@ -4785,7 +4798,7 @@ export default function App() {
                     <div className="absolute inset-x-0 top-[53px] bottom-[58px] bg-[#0a0a0e]/98 backdrop-blur-md z-40 overflow-y-auto p-3.5 space-y-3 border-b border-[#d4af37]/30">
                       <div className="flex items-center justify-between bg-[#15151c] border border-[#2f2716] rounded-2xl p-3">
                         <div className="min-w-0">
-                          <div className="text-xs font-black text-[#f3cf55]">MENU DRABO73 VIP V4.0.5</div>
+                          <div className="text-xs font-black text-[#f3cf55]">MENU DRABO73 VIP V4.0.6</div>
                           <div className="text-[10px] text-gray-400 truncate">
                             {isOwnerAdmin
                               ? '👑 ADMIN • VIP ILLIMITÉ (ARON73 / DRABO ARON)'
@@ -4837,7 +4850,7 @@ export default function App() {
 
                       <div className="bg-[#14141b] border border-[#2a2417] rounded-xl p-3 flex items-center justify-between gap-2 text-[10px]">
                         <div className="min-w-0">
-                          <div className="font-bold text-white">Source : {effectiveTarget === 'local' ? 'Local (/api)' : 'Render V4.0.5'}</div>
+                          <div className="font-bold text-white">Source : {effectiveTarget === 'local' ? 'Local (/api)' : 'Render (dist.)'}</div>
                           <div className="text-gray-400 truncate">football-data.org v4 exclusif</div>
                         </div>
                         <button
@@ -6979,7 +6992,7 @@ export default function App() {
                                       <div className="flex flex-wrap items-center justify-between gap-1">
                                         <span className="font-bold text-[#f5d77f]">
                                           {isTop10
-                                            ? `Top 10 Scores Exacts Estimés (Grille ${audit?.gridDimensions || '12×12'} normalisée) :`
+                                            ? `Top 10 Scores Exacts Estimés (Grille unifiée ${audit?.gridDimensions || selectedAnalysis.qualityIndicators?.statisticalProbability?.gridDimensions || 'Dixon-Coles'}) :`
                                             : isTop5
                                               ? 'Top 5 Scores Exacts Estimés (Poisson + Dixon-Coles) :'
                                               : '3 Scores Exacts Estimés (Poisson) :'}
@@ -7200,37 +7213,65 @@ export default function App() {
                               ℹ️ {selectedAnalysis.cornersData.note}
                             </div>
 
-                            {selectedAnalysis.qualityIndicators && (
-                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[9px] pt-1">
-                                <div className="bg-[#111116] p-2 rounded-lg border border-[#2b2719]">
-                                  <div className="text-[7px] text-gray-400 uppercase font-bold">Qualité des données</div>
-                                  <div className="text-[#f5d77f] font-mono font-bold">
-                                    {selectedAnalysis.qualityIndicators.dataQuality.score}/100 ({selectedAnalysis.qualityIndicators.dataQuality.label})
-                                  </div>
-                                  <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
-                                    Jamais une probabilité de victoire ({selectedAnalysis.qualityIndicators.dataQuality.homeMatches}/5 Dom, {selectedAnalysis.qualityIndicators.dataQuality.awayMatches}/5 Ext).
+                            {selectedAnalysis.qualityIndicators && (() => {
+                              const qi = selectedAnalysis.qualityIndicators;
+                              const fc = qi.forecastConfidence;
+                              const decision = fc?.decision || selectedAnalysis.decision || qi.modelConfidence.decision || 'PRUDENT';
+                              const decisionColor =
+                                decision === 'PASSER'
+                                  ? 'border-rose-500/50 bg-[#221216]'
+                                  : decision === 'PRUDENT'
+                                    ? 'border-amber-500/45 bg-[#1e1910]'
+                                    : 'border-emerald-500/45 bg-[#101e17]';
+                              const decisionTextColor =
+                                decision === 'PASSER'
+                                  ? 'text-rose-300'
+                                  : decision === 'PRUDENT'
+                                    ? 'text-amber-300'
+                                    : 'text-emerald-300';
+                              return (
+                                <div className="space-y-1.5 pt-1">
+                                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[9px]">
+                                    <div className="bg-[#111116] p-2 rounded-lg border border-[#2b2719]">
+                                      <div className="text-[7px] text-gray-400 uppercase font-bold">Qualité des données</div>
+                                      <div className="text-[#f5d77f] font-mono font-bold">
+                                        {qi.dataQuality.score}/100 ({qi.dataQuality.label})
+                                      </div>
+                                      <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
+                                        {qi.dataQuality.capApplied || `Jamais une proba de victoire (${qi.dataQuality.homeMatches}/5 Dom, ${qi.dataQuality.awayMatches}/5 Ext).`}
+                                      </div>
+                                    </div>
+                                    <div className={`p-2 rounded-lg border ${decisionColor}`}>
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="text-[7px] text-gray-300 uppercase font-bold">Confiance pronostic</span>
+                                        <span className={`text-[7px] font-black px-1 py-0.5 rounded bg-black/40 ${decisionTextColor}`}>
+                                          {decision}
+                                        </span>
+                                      </div>
+                                      <div className={`font-mono font-bold ${decisionTextColor}`}>
+                                        {fc ? `${fc.score}/100` : (qi.modelConfidence.tierV5 || qi.modelConfidence.tier)}
+                                      </div>
+                                      <div className="text-[7px] text-gray-300 leading-tight mt-0.5">
+                                        {fc?.reasons?.[0] || qi.modelConfidence.sampleWarning || 'Volume historique complet validé.'}
+                                      </div>
+                                    </div>
+                                    <div className="bg-[#111116] p-2 rounded-lg border border-[#d4af37]/35">
+                                      <div className="text-[7px] text-gray-400 uppercase font-bold">Probabilité unifiée 1N2</div>
+                                      <div className="text-emerald-300 font-mono font-bold">
+                                        {qi.statisticalProbability
+                                          ? `${qi.statisticalProbability.topOutcome1N2} : ${qi.statisticalProbability.topOutcome1N2Pct}%`
+                                          : 'Indisponible'}
+                                      </div>
+                                      <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
+                                        {qi.statisticalProbability
+                                          ? `Grille ${qi.statisticalProbability.gridDimensions} • 1+N+2=${qi.statisticalProbability.probabilitySumCheck1N2 ?? 100}%`
+                                          : 'Aucune grille générée'}
+                                      </div>
+                                    </div>
                                   </div>
                                 </div>
-                                <div className="bg-[#111116] p-2 rounded-lg border border-[#d4af37]/35">
-                                  <div className="text-[7px] text-gray-400 uppercase font-bold">Probabilité statistique</div>
-                                  <div className="text-emerald-300 font-mono font-bold">
-                                    {selectedAnalysis.qualityIndicators.statisticalProbability.topOutcome1N2} : {selectedAnalysis.qualityIndicators.statisticalProbability.topOutcome1N2Pct}%
-                                  </div>
-                                  <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
-                                    Grille {selectedAnalysis.qualityIndicators.statisticalProbability.gridDimensions} • Σ={selectedAnalysis.qualityIndicators.statisticalProbability.normalizedSumCheckPct}%
-                                  </div>
-                                </div>
-                                <div className="bg-[#111116] p-2 rounded-lg border border-[#2b2719]">
-                                  <div className="text-[7px] text-gray-400 uppercase font-bold">Confiance du modèle</div>
-                                  <div className="text-white font-mono font-bold">
-                                    {selectedAnalysis.qualityIndicators.modelConfidence.tierV5 || selectedAnalysis.qualityIndicators.modelConfidence.tier}
-                                  </div>
-                                  <div className="text-[7px] text-gray-400 leading-tight mt-0.5">
-                                    {selectedAnalysis.qualityIndicators.modelConfidence.sampleWarning || 'Volume historique complet validé.'}
-                                  </div>
-                                </div>
-                              </div>
-                            )}
+                              );
+                            })()}
 
                             <div className="text-[9px] text-center text-[#d4af37] font-semibold pt-1 border-t border-[#231e13]">
                               « LA CONFIANCE RESTE » — Estimations statistiques, jamais des garanties. {selectedAnalysis.confidence.disclaimer}
@@ -7627,7 +7668,7 @@ export default function App() {
                                   <a
                                     href={`https://wa.me/?text=${encodeURIComponent(
                                       [
-                                        '👑 DRABO73 VIP PRONOS V4.0.5 — « LA CONFIANCE RESTE »',
+                                        '👑 DRABO73 VIP PRONOS V4.0.6 — « LA CONFIANCE RESTE »',
                                         '⚠ Probabilités statistiques calibrées (jamais garanties) • Max 3 matchs / coupon.',
                                         securiteItems.length > 0 ? `\n🛡️ Coupon Sécurité:\n${securiteItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (prob. ${c.probabilityPct ?? c.confidence}%)`).join('\n')}` : '',
                                         hasVipAccess && duoItems.length > 0 ? `\n⭐ Coupon Duo:\n${duoItems.map((c: any) => `• ${c.matchName} -> ${c.pick} (prob. ${c.probabilityPct ?? c.confidence}%)`).join('\n')}` : '',
@@ -8744,7 +8785,7 @@ export default function App() {
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Version :</span>
-                            <span className="text-white">4.0.5 VIP (Poisson ≥ 12×12 • Zéro Démo)</span>
+                            <span className="text-white">4.0.6 VIP (Dixon-Coles Unifié • 1+N+2=100,0% • PASSER)</span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Package Android :</span>
@@ -9383,24 +9424,24 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-base font-black text-white">
-                    APK V4.0.5 (versionCode 15) &amp; Sources Android (69 fichiers)
+                    APK V4.0.6 (versionCode 16) &amp; Sources Android (69 fichiers)
                   </h3>
                   <p className="text-xs text-[#d4af37]">
-                    Workflow GitHub Actions V4.0.5 (Gradle 8.4 + JDK 17 + Android SDK 34)
+                    Workflow GitHub Actions V4.0.6 (Gradle 8.4 + JDK 17 + Android SDK 34)
                   </p>
                 </div>
               </div>
 
-              <div className="bg-[#0e1f15] border border-[#10b981]/50 p-4 rounded-xl text-xs text-emerald-100 space-y-2 mb-4 leading-relaxed">
-                <p className="font-bold text-[#34d399] flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-[#34d399]" />
-                  <span>APK V4.0.5 (versionCode 15) compilé sur GitHub Actions — DRABO73-VIP-PRONOS-v4.0.5-debug-apk</span>
+              <div className="bg-[#14140e] border border-[#d4af37]/50 p-4 rounded-xl text-xs text-amber-100 space-y-2 mb-4 leading-relaxed">
+                <p className="font-bold text-[#f5d77f] flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-[#f5d77f]" />
+                  <span>Package local V4.0.6 (versionCode 16) prêt — dernier APK compilé en ligne : V4.0.5 (run 52542477366)</span>
                 </p>
                 <p>
-                  Sources complètes (<strong>69 fichiers</strong> dont <code className="text-white">SafeJson.kt</code>, Top 10 scores exacts, cache disque 6&nbsp;h, gzip/keep-alive, requêtes parallèles et Coil SVG) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.5.zip</code> : <code className="text-white">versionCode = 15</code>, <code className="text-white">versionName = 4.0.5</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
+                  Sources complètes (<strong>69 fichiers</strong> dont <code className="text-white">SafeJson.kt</code>, moteur unifié Dixon-Coles 100,0%, verdict <code className="text-white">PASSER</code>, Top 10 scores exacts, cache disque 6&nbsp;h, gzip/keep-alive, requêtes parallèles et Coil SVG) dans <code className="text-[#f5d77f]">DRABO73-ANDROID-V4.0.6.zip</code> : <code className="text-white">versionCode = 16</code>, <code className="text-white">versionName = 4.0.6</code>, <code className="text-white">minSdk = 24</code>, <code className="text-white">targetSdk = 34</code>, pointant exclusivement vers <code className="text-[#f5d77f]">https://drabo73-we6c.onrender.com</code>.
                 </p>
-                <p className="text-emerald-200/90">
-                  Run GitHub Actions V4.0.5 : <code className="text-white">52542477366</code> (commit <code className="text-white">308b960</code>, artifact <code className="text-white">18152403406</code>, 6,64&nbsp;Mo). Le téléchargement nécessite d&apos;être connecté à GitHub (APK debug — pour un APK release signé, ajouter les secrets keystore dans <code className="text-white">DRABO73-ANDROID</code>).
+                <p className="text-amber-200/90">
+                  Dernier build GitHub Actions vert vérifié : V4.0.5 run <code className="text-white">52542477366</code> (commit <code className="text-white">308b960</code>, artifact <code className="text-white">18152403406</code>, 6,64&nbsp;Mo debug APK). Poussez V4.0.6 vers GitHub pour déclencher automatiquement la compilation APK V4.0.6 (pour un APK release signé, ajouter les secrets keystore dans <code className="text-white">DRABO73-ANDROID</code>).
                 </p>
               </div>
 
@@ -9409,9 +9450,9 @@ export default function App() {
                   <div className="w-6 h-6 rounded-full bg-[#10b981] text-black font-bold text-xs flex items-center justify-center mb-2">
                     1
                   </div>
-                  <h5 className="text-xs font-bold text-white mb-1">APK V4.0.5 (GitHub Actions)</h5>
+                  <h5 className="text-xs font-bold text-white mb-1">APK V4.0.6 (après push GitHub)</h5>
                   <p className="text-[11px] text-gray-400">
-                    Téléchargez l&apos;artefact <code className="text-[#f5d77f]">DRABO73-VIP-PRONOS-v4.0.5-debug-apk</code> depuis GitHub Actions, décompressez le ZIP et installez l&apos;APK sur Android.
+                    Après le push de V4.0.6, téléchargez l&apos;artefact <code className="text-[#f5d77f]">DRABO73-VIP-PRONOS-v4.0.6-debug-apk</code> depuis GitHub Actions et installez l&apos;APK sur Android.
                   </p>
                 </div>
 
@@ -9448,7 +9489,7 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#252014] pt-4">
-                <div className="text-xs text-gray-400">APK V4.0.5 (versionCode 15) • 69 fichiers sources Android vérifiés • Grille Poisson ≥ 12×12 &amp; Top 10</div>
+                <div className="text-xs text-gray-400">APK V4.0.6 (versionCode 16) • 69 fichiers sources Android vérifiés • Dixon-Coles unifié 100% &amp; PASSER</div>
                 <div className="flex flex-wrap items-center gap-2">
                   <a
                     href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions/runs/52542477366"
@@ -9457,14 +9498,14 @@ export default function App() {
                     className="bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger APK V4.0.5 (v15 — GitHub Actions)</span>
+                    <span>Dernier APK vert V4.0.5 (run 52542477366)</span>
                   </a>
                   <button
                     onClick={handleDownloadZip}
                     className="bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger DRABO73-ANDROID-V4.0.5.zip</span>
+                    <span>Télécharger DRABO73-ANDROID-V4.0.6.zip</span>
                   </button>
                   <button
                     onClick={handleDownloadBackendFixZip}
