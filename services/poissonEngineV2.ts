@@ -21,6 +21,87 @@ export const DEFAULT_LEAGUE_AWAY_MEAN = 1.21;
 
 export type RiskLevel = 'FAIBLE' | 'MODERE' | 'ELEVE';
 
+export const ASIAN_HANDICAP_LINES = [
+  0, -0.25, 0.25, -0.5, 0.5, -0.75, 0.75, -1, 1, -1.25, 1.25, -1.5, 1.5, -2, 2,
+] as const;
+
+export const EUROPEAN_HANDICAP_LINES = [-1, -2, 1, 2] as const;
+
+export interface AsianHandicapLineResult {
+  line: number;
+  label: string;
+  side: 'home' | 'away';
+  isQuarterLine: boolean;
+  winPct: number;
+  halfWinPct: number;
+  pushPct: number;
+  halfLossPct: number;
+  lossPct: number;
+  sumCheckPct: number;
+  nonLossPct: number;
+  effectiveWinPct: number;
+  expectedSettlementUnit: number;
+  raw: {
+    win: number;
+    halfWin: number;
+    push: number;
+    halfLoss: number;
+    loss: number;
+  };
+  summary: string;
+}
+
+export interface EuropeanHandicapLineResult {
+  line: number;
+  label: string;
+  displayLabel: string;
+  homePct: number;
+  drawPct: number;
+  awayPct: number;
+  sumCheckPct: number;
+  topOutcome: '1' | 'N' | '2';
+  topOutcomePct: number;
+  raw: {
+    home: number;
+    draw: number;
+    away: number;
+  };
+}
+
+export interface RecommendedHandicapPick {
+  type: 'ASIAN' | 'EUROPEAN';
+  side: 'home' | 'away' | 'match';
+  line: number;
+  lineLabel: string;
+  marketLabel: string;
+  primaryProbabilityPct: number;
+  winPct: number;
+  halfWinPct?: number;
+  pushPct?: number;
+  halfLossPct?: number;
+  lossPct?: number;
+  justification: string;
+}
+
+export interface HandicapAnalysisResult {
+  available: boolean;
+  model: string;
+  gridDimensions: string;
+  gridCellsUsed: number;
+  dixonColesRho: number;
+  homeTeamName: string;
+  awayTeamName: string;
+  asian: {
+    lines: number[];
+    home: AsianHandicapLineResult[];
+    away: AsianHandicapLineResult[];
+  };
+  european: EuropeanHandicapLineResult[];
+  recommendedPicks: RecommendedHandicapPick[];
+  methodologyNote: string;
+  disclaimer: string;
+}
+
 export interface StrictFinishedMatch {
   id: number | null;
   utcDate: string;
@@ -156,7 +237,7 @@ export interface VipMarketPick {
   matchName: string;
   competition: string;
   utcDate: string;
-  marketGroup: '1N2' | 'DOUBLE_CHANCE' | 'BUTS' | 'BTTS' | 'PREMIERE_MT' | 'CORNERS';
+  marketGroup: '1N2' | 'DOUBLE_CHANCE' | 'BUTS' | 'BTTS' | 'PREMIERE_MT' | 'CORNERS' | 'HANDICAP';
   marketKey: string;
   marketLabel: string;
   probabilityPct: number;
@@ -181,6 +262,7 @@ export interface V2ParameterResult {
   strengths: TeamStrengthMetrics;
   dixonColes: DixonColesDistribution;
   halfTimeDixonColes: DixonColesDistribution | null;
+  handicapAnalysis: HandicapAnalysisResult;
   opponentStrength?: {
     homeOpponentsAnalyzed: number;
     awayOpponentsAnalyzed: number;
@@ -198,6 +280,9 @@ export interface V2ParameterResult {
     top5CumulativePct: number;
     top10CumulativePct: number;
     expectedTotalGoals: number;
+    topScoreEntropyBits: number;
+    isLowScoreClusterDominant: boolean;
+    antiRepetitionNote: string;
   };
   simulationAudit: {
     monteCarloExecuted: false;
@@ -413,6 +498,287 @@ export function computeDixonColesDistribution(
     top5Scores: cells.slice(0, 5),
     top3Scores: cells.slice(0, 3),
   };
+}
+
+/**
+ * Arrondit un vecteur de probabilités (en %) à 1 décimale tout en garantissant
+ * une somme EXACTEMENT égale à 100.0 % (ajustement sur la plus grande composante non nulle).
+ */
+function roundPctGroupExact100(rawPcts: number[]): number[] {
+  const rounded = rawPcts.map((v) => round1(Math.max(0, v)));
+  let sum = rounded.reduce((a, b) => a + b, 0);
+  const diff = round1(100 - sum);
+  if (diff !== 0) {
+    let bestIdx = 0;
+    for (let i = 1; i < rawPcts.length; i++) {
+      if (rawPcts[i] > rawPcts[bestIdx]) bestIdx = i;
+    }
+    rounded[bestIdx] = round1(Math.max(0, rounded[bestIdx] + diff));
+    sum = rounded.reduce((a, b) => a + b, 0);
+  }
+  return rounded;
+}
+
+function formatHandicapLineLabel(line: number): string {
+  if (line === 0) return '0';
+  return line > 0 ? `+${line}` : `${line}`;
+}
+
+/**
+ * Construit la grille analytique exacte normalisée (Poisson + Dixon-Coles) afin de calculer
+ * toutes les lignes de Handicap Asiatique et Européen sur 100 % de la distribution.
+ */
+function buildNormalizedScoreCells(
+  lambdaHome: number,
+  lambdaAway: number,
+  rho: number,
+  maxGoalsOverride?: number,
+): { cells: Array<{ home: number; away: number; prob: number }>; maxGoals: number; gridDimensions: string; safeRho: number } {
+  const safeRho = Number.isFinite(rho) ? clamp(rho, -0.25, 0.25) : 0;
+  const maxLambda = Math.max(lambdaHome, lambdaAway, 1);
+  const maxGoals =
+    maxGoalsOverride !== undefined
+      ? Math.max(4, Math.floor(maxGoalsOverride))
+      : Math.max(12, Math.ceil(maxLambda + 6 * Math.sqrt(maxLambda)));
+
+  const cells: Array<{ home: number; away: number; prob: number }> = [];
+  let rawSum = 0;
+  for (let i = 0; i <= maxGoals; i++) {
+    const pH = pmf(i, lambdaHome);
+    for (let j = 0; j <= maxGoals; j++) {
+      const pA = pmf(j, lambdaAway);
+      const tau = safeRho !== 0 ? dixonColesTau(i, j, lambdaHome, lambdaAway, safeRho) : 1;
+      const p = Math.max(0, pH * pA * tau);
+      cells.push({ home: i, away: j, prob: p });
+      rawSum += p;
+    }
+  }
+  const invSum = rawSum > 0 ? 1 / rawSum : 1;
+  for (const c of cells) c.prob *= invSum;
+  return { cells, maxGoals, gridDimensions: `${maxGoals + 1}x${maxGoals + 1}`, safeRho };
+}
+
+/**
+ * Calcule intégralement les Handicaps Asiatiques (0, ±0.25, ±0.5, ±0.75, ±1, ±1.25, ±1.5, ±2)
+ * et Européens (-1, -2, +1, +2 en 1/N/2) sur toute la distribution exacte des scores.
+ */
+export function computeHandicapAnalysisFromCells(
+  cells: Array<{ home: number; away: number; prob: number }>,
+  options: {
+    homeTeamName?: string;
+    awayTeamName?: string;
+    gridDimensions: string;
+    rho: number;
+  },
+): HandicapAnalysisResult {
+  const homeTeamName = String(options.homeTeamName || 'Domicile').trim();
+  const awayTeamName = String(options.awayTeamName || 'Extérieur').trim();
+
+  const settleSingle = (teamGoals: number, oppGoals: number, line: number): 1 | 0 | -1 => {
+    const diff = teamGoals + line - oppGoals;
+    if (diff > 1e-9) return 1;
+    if (Math.abs(diff) <= 1e-9) return 0;
+    return -1;
+  };
+
+  const evalAsianLine = (line: number, side: 'home' | 'away'): AsianHandicapLineResult => {
+    const isQuarterLine = Math.abs(line * 2 - Math.round(line * 2)) > 1e-9;
+    let win = 0;
+    let halfWin = 0;
+    let push = 0;
+    let halfLoss = 0;
+    let loss = 0;
+
+    for (const c of cells) {
+      const tg = side === 'home' ? c.home : c.away;
+      const og = side === 'home' ? c.away : c.home;
+      if (!isQuarterLine) {
+        const s = settleSingle(tg, og, line);
+        if (s === 1) win += c.prob;
+        else if (s === 0) push += c.prob;
+        else loss += c.prob;
+      } else {
+        const s1 = settleSingle(tg, og, line - 0.25);
+        const s2 = settleSingle(tg, og, line + 0.25);
+        const sum = s1 + s2;
+        if (sum === 2) win += c.prob;
+        else if (sum === 1) halfWin += c.prob;
+        else if (sum === 0) push += c.prob;
+        else if (sum === -1) halfLoss += c.prob;
+        else loss += c.prob;
+      }
+    }
+
+    const rWin = win * 100;
+    const rHalfWin = halfWin * 100;
+    const rPush = push * 100;
+    const rHalfLoss = halfLoss * 100;
+    const rLoss = loss * 100;
+    const [winPct, halfWinPct, pushPct, halfLossPct, lossPct] = roundPctGroupExact100([
+      rWin, rHalfWin, rPush, rHalfLoss, rLoss,
+    ]);
+    const nonLossPct = round1(winPct + halfWinPct + pushPct);
+    const effectiveWinPct = round1(rWin + 0.5 * rHalfWin);
+    const expectedSettlementUnit = Number(((rWin + 0.5 * rHalfWin - 0.5 * rHalfLoss - rLoss) / 100).toFixed(4));
+    const label = formatHandicapLineLabel(line);
+    const parts: string[] = [`Gain ${winPct}%`];
+    if (isQuarterLine || halfWinPct > 0) parts.push(`½G ${halfWinPct}%`);
+    if (pushPct > 0 || !isQuarterLine) parts.push(`Remb. ${pushPct}%`);
+    if (isQuarterLine || halfLossPct > 0) parts.push(`½P ${halfLossPct}%`);
+    parts.push(`Perte ${lossPct}%`);
+
+    return {
+      line,
+      label,
+      side,
+      isQuarterLine,
+      winPct,
+      halfWinPct,
+      pushPct,
+      halfLossPct,
+      lossPct,
+      sumCheckPct: round1(winPct + halfWinPct + pushPct + halfLossPct + lossPct),
+      nonLossPct,
+      effectiveWinPct,
+      expectedSettlementUnit,
+      raw: {
+        win: round4(rWin),
+        halfWin: round4(rHalfWin),
+        push: round4(rPush),
+        halfLoss: round4(rHalfLoss),
+        loss: round4(rLoss),
+      },
+      summary: parts.join(' • '),
+    };
+  };
+
+  const asianHome = ASIAN_HANDICAP_LINES.map((line) => evalAsianLine(line, 'home'));
+  const asianAway = ASIAN_HANDICAP_LINES.map((line) => evalAsianLine(line, 'away'));
+
+  const european: EuropeanHandicapLineResult[] = EUROPEAN_HANDICAP_LINES.map((line) => {
+    let h = 0;
+    let d = 0;
+    let a = 0;
+    for (const c of cells) {
+      const adjH = c.home + line;
+      if (adjH > c.away) h += c.prob;
+      else if (adjH === c.away) d += c.prob;
+      else a += c.prob;
+    }
+    const rH = h * 100;
+    const rD = d * 100;
+    const rA = a * 100;
+    const [homePct, drawPct, awayPct] = roundPctGroupExact100([rH, rD, rA]);
+    const label = formatHandicapLineLabel(line);
+    const maxPct = Math.max(homePct, drawPct, awayPct);
+    const topOutcome: '1' | 'N' | '2' =
+      maxPct === homePct ? '1' : maxPct === awayPct ? '2' : 'N';
+    return {
+      line,
+      label,
+      displayLabel: `EH ${label} (1 / N / 2)`,
+      homePct,
+      drawPct,
+      awayPct,
+      sumCheckPct: round1(homePct + drawPct + awayPct),
+      topOutcome,
+      topOutcomePct: maxPct,
+      raw: {
+        home: round4(rH),
+        draw: round4(rD),
+        away: round4(rA),
+      },
+    };
+  });
+
+  // Top sélections équilibrées (informatives, ni triviales >92% ni trop risquées <55%)
+  const recommendedCandidates: Array<RecommendedHandicapPick & { score: number }> = [];
+  for (const row of [...asianHome, ...asianAway]) {
+    if (Math.abs(row.line) > 1.5) continue;
+    if (row.winPct >= 42 && row.nonLossPct >= 62 && row.nonLossPct <= 92) {
+      const teamLabel = row.side === 'home' ? homeTeamName : awayTeamName;
+      recommendedCandidates.push({
+        type: 'ASIAN',
+        side: row.side,
+        line: row.line,
+        lineLabel: row.label,
+        marketLabel: `AH ${teamLabel} ${row.label}`,
+        primaryProbabilityPct: row.effectiveWinPct,
+        winPct: row.winPct,
+        halfWinPct: row.halfWinPct,
+        pushPct: row.pushPct,
+        halfLossPct: row.halfLossPct,
+        lossPct: row.lossPct,
+        justification: `Gain ${row.winPct}%${row.halfWinPct > 0 ? ` • ½G ${row.halfWinPct}%` : ''}${row.pushPct > 0 ? ` • Remb. ${row.pushPct}%` : ''} • Non-perte ${row.nonLossPct}%`,
+        score: row.effectiveWinPct * 0.65 + row.nonLossPct * 0.35 - Math.abs(row.line) * 2.5,
+      });
+    }
+  }
+  for (const er of european) {
+    if (er.topOutcomePct >= 58 && er.topOutcomePct <= 90) {
+      const outcomeLabel =
+        er.topOutcome === '1'
+          ? `${homeTeamName} (1)`
+          : er.topOutcome === '2'
+            ? `${awayTeamName} (2)`
+            : 'Nul (N)';
+      recommendedCandidates.push({
+        type: 'EUROPEAN',
+        side: 'match',
+        line: er.line,
+        lineLabel: er.label,
+        marketLabel: `EH ${er.label} : ${outcomeLabel}`,
+        primaryProbabilityPct: er.topOutcomePct,
+        winPct: er.topOutcomePct,
+        justification: `1: ${er.homePct}% • N: ${er.drawPct}% • 2: ${er.awayPct}% (somme 100,0%)`,
+        score: er.topOutcomePct * 0.9 - Math.abs(er.line) * 2.0,
+      });
+    }
+  }
+  recommendedCandidates.sort((a, b) => b.score - a.score);
+  const recommendedPicks: RecommendedHandicapPick[] = recommendedCandidates
+    .slice(0, 4)
+    .map(({ score: _s, ...rest }) => rest);
+
+  return {
+    available: true,
+    model: `Grille analytique exacte Poisson + Dixon-Coles (${options.gridDimensions})`,
+    gridDimensions: options.gridDimensions,
+    gridCellsUsed: cells.length,
+    dixonColesRho: options.rho,
+    homeTeamName,
+    awayTeamName,
+    asian: {
+      lines: [...ASIAN_HANDICAP_LINES],
+      home: asianHome,
+      away: asianAway,
+    },
+    european,
+    recommendedPicks,
+    methodologyNote:
+      'Calculé sur 100 % des cellules normalisées de la distribution exacte des scores. Lignes quart de but (±0.25, ±0.75, ±1.25) décomposées à 50/50 en demi-gain, remboursement et demi-perte.',
+    disclaimer:
+      'Probabilités mathématiques estimées — aucune cote inventée, aucune promesse de gain.',
+  };
+}
+
+/**
+ * Helper direct pour calculer le module Handicap à partir de (λHome, λAway, ρ).
+ */
+export function computeHandicapAnalysis(
+  lambdaHome: number,
+  lambdaAway: number,
+  rho = DEFAULT_DIXON_COLES_RHO,
+  homeTeamName?: string,
+  awayTeamName?: string,
+): HandicapAnalysisResult {
+  const { cells, gridDimensions, safeRho } = buildNormalizedScoreCells(lambdaHome, lambdaAway, rho);
+  return computeHandicapAnalysisFromCells(cells, {
+    homeTeamName,
+    awayTeamName,
+    gridDimensions,
+    rho: safeRho,
+  });
 }
 
 /**
@@ -907,15 +1273,24 @@ export function computeV2MatchParameters(
   const totalExpected = lambdaHome + lambdaAway;
 
   // ρ adaptatif de Dixon-Coles : atténue la correction scores bas sur les matchs ouverts/prolifiques
-  // pour éviter de sur-favoriser artificiellement le 1-1 quand λH + λA est élevé.
+  // OU nettement déséquilibrés (|λH - λA| > 1.25), pour éviter tout biais artificiel sur 1-1 / 2-1 / 1-0.
+  const lamDiffAbs = Math.abs(lambdaHome - lambdaAway);
+  const openAttenuation = totalExpected <= 2.6 ? 1 : clamp(1 - (totalExpected - 2.6) / 1.0, 0, 1);
+  const asymAttenuation = lamDiffAbs <= 1.25 ? 1 : clamp(1 - (lamDiffAbs - 1.25) / 1.0, 0, 1);
   const effectiveRho =
     options.rho !== undefined
       ? clamp(options.rho, -0.25, 0.25)
-      : totalExpected <= 2.6
-        ? rho
-        : Number((rho * clamp(1 - (totalExpected - 2.6) / 1.0, 0, 1)).toFixed(4));
+      : Number((rho * openAttenuation * asymAttenuation).toFixed(4));
 
   const dixonColes = computeDixonColesDistribution(lambdaHome, lambdaAway, effectiveRho);
+  const { cells: fullNormalizedCells } = buildNormalizedScoreCells(lambdaHome, lambdaAway, effectiveRho, dixonColes.maxGoalsUsed);
+  const handicapAnalysis = computeHandicapAnalysisFromCells(fullNormalizedCells, {
+    homeTeamName: homeName,
+    awayTeamName: awayName,
+    gridDimensions: dixonColes.gridDimensions,
+    rho: dixonColes.rho,
+  });
+
   const top1 = dixonColes.top10Scores[0];
   const top5CumulativePct = round1(dixonColes.top5Scores.reduce((acc, s) => acc + s.prob, 0) * 100);
   const top10CumulativePct = round1(dixonColes.top10Scores.reduce((acc, s) => acc + s.prob, 0) * 100);
@@ -930,6 +1305,20 @@ export function computeV2MatchParameters(
           : totalExpected >= 3.25
             ? 'Ouvert / Offensif'
             : 'Équilibré';
+  const top1ScoreStr = top1 ? `${top1.home} - ${top1.away}` : '-';
+  const top10NormSum = dixonColes.top10Scores.reduce((acc, s) => acc + s.prob, 0);
+  let topScoreEntropyBits = 0;
+  if (top10NormSum > 0) {
+    for (const s of dixonColes.top10Scores) {
+      const pn = s.prob / top10NormSum;
+      if (pn > 0) topScoreEntropyBits -= pn * Math.log2(pn);
+    }
+  }
+  topScoreEntropyBits = Number(topScoreEntropyBits.toFixed(2));
+  const isLowScoreClusterDominant = top1ScoreStr === '1 - 1' || top1ScoreStr === '2 - 1';
+  const antiRepetitionNote = isLowScoreClusterDominant
+    ? `Score ${top1ScoreStr} issu des forces réelles (λ=${lambdaHome.toFixed(2)}/${lambdaAway.toFixed(2)}, ρ=${effectiveRho}) — aucun score forcé.`
+    : `Profil ${profileLabel} différencié : #1=${top1ScoreStr} (λ=${lambdaHome.toFixed(2)}/${lambdaAway.toFixed(2)}, ρ=${effectiveRho}, entropie Top10=${topScoreEntropyBits} bits).`;
 
   // Première mi-temps pondérée (strictement depuis score.halfTime officiel)
   const hasRealHT = homeExt.htMatchesCount10 >= 2 && awayExt.htMatchesCount10 >= 2;
@@ -971,6 +1360,7 @@ export function computeV2MatchParameters(
     },
     dixonColes,
     halfTimeDixonColes,
+    handicapAnalysis,
     opponentStrength: {
       homeOpponentsAnalyzed: homeSos.opponentsAnalyzed,
       awayOpponentsAnalyzed: awaySos.opponentsAnalyzed,
@@ -983,15 +1373,18 @@ export function computeV2MatchParameters(
     scoreProfile: {
       label: profileLabel,
       rhoApplied: effectiveRho,
-      top1Score: top1 ? `${top1.home} - ${top1.away}` : '-',
+      top1Score: top1ScoreStr,
       top1ProbPct: top1 ? round1(top1.prob * 100) : 0,
       top5CumulativePct,
       top10CumulativePct,
       expectedTotalGoals: dixonColes.expectedTotalGoals,
+      topScoreEntropyBits,
+      isLowScoreClusterDominant,
+      antiRepetitionNote,
     },
     simulationAudit: {
       monteCarloExecuted: false,
-      method: `Grille analytique exacte Poisson + Dixon-Coles adaptatif (${dixonColes.gridDimensions}, 5–10M pondérés, splits dom/ext & force adversaires)`,
+      method: `Grille analytique exacte Poisson + Dixon-Coles adaptatif (${dixonColes.gridDimensions}, 5–10M pondérés, splits dom/ext, force adversaires & Handicaps)`,
       gridMaxGoals: dixonColes.maxGoalsUsed,
       gridDimensions: dixonColes.gridDimensions,
       gridCellsCount: dixonColes.gridCellsCount,
@@ -1002,7 +1395,7 @@ export function computeV2MatchParameters(
       lambdaHomeGap: dixonColes.lambdaHomeGap,
       lambdaAwayGap: dixonColes.lambdaAwayGap,
       dixonColesRho: dixonColes.rho,
-      note: `Transparence V4.0.6 : grille unifiée Poisson + Dixon-Coles ${dixonColes.gridDimensions} normalisée à 100,0%, somme 1+N+2 exactement égale à 100,0%, zéro simulation fictive, zéro biais artificiel sur 1-1 / 2-1 / 0-1.`,
+      note: `Transparence V4.0.6 : grille unifiée Poisson + Dixon-Coles ${dixonColes.gridDimensions} normalisée à 100,0%, somme 1+N+2 exactement égale à 100,0%, Handicaps Asiatiques/Européens exacts, zéro simulation fictive.`,
     },
   };
 }
@@ -1095,6 +1488,20 @@ export function buildVipMarketPicksForAnalysis(analysis: any): VipMarketPick[] {
       { group: 'PREMIERE_MT', key: 'ht_over_0_5', label: '1ère MT : Plus de 0,5 but', pct: htDc.overUnderLines[0].overPct, extra: `λHT total ${htDc.expectedTotalGoals}` },
       { group: 'PREMIERE_MT', key: 'ht_under_1_5', label: '1ère MT : Moins de 1,5 but', pct: htDc.overUnderLines[1].underPct, extra: `λHT total ${htDc.expectedTotalGoals}` },
     );
+  }
+
+  // Handicaps Asiatiques et Européens (uniquement depuis la grille exacte Poisson + Dixon-Coles)
+  const hc: HandicapAnalysisResult | undefined = analysis?.handicapAnalysis ?? analysis?.v2Engine?.handicapAnalysis;
+  if (hc?.available && Array.isArray(hc.recommendedPicks)) {
+    for (const rp of hc.recommendedPicks.slice(0, 3)) {
+      candidates.push({
+        group: 'HANDICAP',
+        key: `hc_${rp.type.toLowerCase()}_${rp.side}_${String(rp.line).replace('-', 'm').replace('+', 'p').replace('.', '_')}`,
+        label: rp.marketLabel,
+        pct: rp.primaryProbabilityPct,
+        extra: rp.justification,
+      });
+    }
   }
 
   // Corners uniquement si source réelle API-Football v3 disponible

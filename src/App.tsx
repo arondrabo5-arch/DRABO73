@@ -335,6 +335,9 @@ interface MatchAnalysis {
       top5CumulativePct: number;
       top10CumulativePct?: number;
       expectedTotalGoals: number;
+      topScoreEntropyBits?: number;
+      isLowScoreClusterDominant?: boolean;
+      antiRepetitionNote?: string;
     };
     simulationAudit?: {
       gridDimensions?: string;
@@ -342,6 +345,78 @@ interface MatchAnalysis {
       normalizedSumCheckPct?: number;
       massCapturedPct?: number;
     };
+  };
+  handicapAnalysis?: {
+    available: boolean;
+    reason?: string;
+    model: string;
+    gridDimensions: string;
+    gridCellsUsed: number;
+    dixonColesRho: number;
+    homeTeamName: string;
+    awayTeamName: string;
+    asian: {
+      lines: number[];
+      home: Array<{
+        line: number;
+        label: string;
+        side: 'home' | 'away';
+        isQuarterLine: boolean;
+        winPct: number;
+        halfWinPct: number;
+        pushPct: number;
+        halfLossPct: number;
+        lossPct: number;
+        sumCheckPct: number;
+        nonLossPct: number;
+        effectiveWinPct: number;
+        expectedSettlementUnit: number;
+        summary: string;
+      }>;
+      away: Array<{
+        line: number;
+        label: string;
+        side: 'home' | 'away';
+        isQuarterLine: boolean;
+        winPct: number;
+        halfWinPct: number;
+        pushPct: number;
+        halfLossPct: number;
+        lossPct: number;
+        sumCheckPct: number;
+        nonLossPct: number;
+        effectiveWinPct: number;
+        expectedSettlementUnit: number;
+        summary: string;
+      }>;
+    };
+    european: Array<{
+      line: number;
+      label: string;
+      displayLabel: string;
+      homePct: number;
+      drawPct: number;
+      awayPct: number;
+      sumCheckPct: number;
+      topOutcome: '1' | 'N' | '2';
+      topOutcomePct: number;
+    }>;
+    recommendedPicks: Array<{
+      type: 'ASIAN' | 'EUROPEAN';
+      side: 'home' | 'away' | 'match';
+      line: number;
+      lineLabel: string;
+      marketLabel: string;
+      primaryProbabilityPct: number;
+      winPct: number;
+      halfWinPct?: number;
+      pushPct?: number;
+      halfLossPct?: number;
+      lossPct?: number;
+      justification: string;
+    }>;
+    methodologyNote: string;
+    disclaimer: string;
   };
   goalsEstimation?: {
     over0_5?: string;
@@ -2006,6 +2081,7 @@ export default function App() {
   const [analyses, setAnalyses] = useState<MatchAnalysis[]>([]);
   const [selectedAnalysisMatchId, setSelectedAnalysisMatchId] = useState<number | null>(null);
   const [selectedAnalysis, setSelectedAnalysis] = useState<MatchAnalysis | null>(null);
+  const [handicapSide, setHandicapSide] = useState<'home' | 'away'>('home');
   const [isLoadingSelectedAnalysis, setIsLoadingSelectedAnalysis] = useState<boolean>(false);
   const [selectedAnalysisError, setSelectedAnalysisError] = useState<string | null>(null);
   const [reliabilityFilter, setReliabilityFilter] = useState<'ALL' | 'HAUTE' | 'MODEREE' | 'LIMITEE'>('ALL');
@@ -7024,6 +7100,11 @@ export default function App() {
                                           </span>
                                         </div>
                                       )}
+                                      {profile?.antiRepetitionNote && (
+                                        <div className="text-[8px] text-amber-200/80 leading-tight">
+                                          {profile.antiRepetitionNote}
+                                        </div>
+                                      )}
                                       {sos && (sos.homeOpponentsAnalyzed > 0 || sos.awayOpponentsAnalyzed > 0) && (
                                         <div className="text-[8px] text-gray-400 font-mono">
                                           Force adversaires (SOS) : Dom ({sos.homeOpponentsAnalyzed} adv.) Att×{sos.homeAttackSosFactor} Déf×{sos.homeDefenseSosFactor} • Ext ({sos.awayOpponentsAnalyzed} adv.) Att×{sos.awayAttackSosFactor} Déf×{sos.awayDefenseSosFactor}
@@ -7032,6 +7113,118 @@ export default function App() {
                                     </div>
                                   );
                                 })() : null}
+
+                                {/* MODULE HANDICAP : ASIATIQUE (15 lignes) & EUROPÉEN (4 lignes 1/N/2) */}
+                                {selectedAnalysis.handicapAnalysis?.available && (() => {
+                                  const hc = selectedAnalysis.handicapAnalysis;
+                                  const activeRows = handicapSide === 'home' ? hc.asian.home : hc.asian.away;
+                                  const activeTeamLabel = handicapSide === 'home' ? hc.homeTeamName : hc.awayTeamName;
+                                  return (
+                                    <>
+                                      <div className="flex items-center gap-2 pt-1">
+                                        <span className="h-px flex-1 bg-[#d4af37]/30" />
+                                        <span className="text-[9px] font-black tracking-[0.18em] text-[#f5d77f] uppercase">HANDICAP ASIATIQUE &amp; EUROPÉEN</span>
+                                        <span className="h-px flex-1 bg-[#d4af37]/30" />
+                                      </div>
+                                      <div className="bg-[#111116] p-2.5 rounded-lg border border-[#d4af37]/40 text-[10px] space-y-2.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div>
+                                            <div className="font-bold text-[#f5d77f]">Handicap Asiatique (15 lignes)</div>
+                                            <div className="text-[8px] text-gray-400 font-mono">
+                                              Grille {hc.gridDimensions} ({hc.gridCellsUsed} scores) • ρ={hc.dixonColesRho} • Σ=100,0%
+                                            </div>
+                                          </div>
+                                          <div className="flex items-center gap-1 bg-[#181820] p-0.5 rounded-md border border-[#2b2719]">
+                                            <button
+                                              type="button"
+                                              onClick={() => setHandicapSide('home')}
+                                              className={`px-2 py-0.5 rounded text-[8.5px] font-bold transition-colors ${
+                                                handicapSide === 'home'
+                                                  ? 'bg-[#d4af37] text-black'
+                                                  : 'text-gray-300 hover:text-white'
+                                              }`}
+                                            >
+                                              Dom ({hc.homeTeamName.slice(0, 12)})
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setHandicapSide('away')}
+                                              className={`px-2 py-0.5 rounded text-[8.5px] font-bold transition-colors ${
+                                                handicapSide === 'away'
+                                                  ? 'bg-[#d4af37] text-black'
+                                                  : 'text-gray-300 hover:text-white'
+                                              }`}
+                                            >
+                                              Ext ({hc.awayTeamName.slice(0, 12)})
+                                            </button>
+                                          </div>
+                                        </div>
+
+                                        <div className="overflow-x-auto rounded border border-[#252015]">
+                                          <table className="w-full text-[8.5px] font-mono border-collapse">
+                                            <thead>
+                                              <tr className="bg-[#1a1710] text-[#f5d77f] border-b border-[#2b2719]">
+                                                <th className="py-1 px-1.5 text-left font-bold">AH {activeTeamLabel.slice(0, 10)}</th>
+                                                <th className="py-1 px-1 text-right text-emerald-300">Gain</th>
+                                                <th className="py-1 px-1 text-right text-amber-200">½Gain</th>
+                                                <th className="py-1 px-1 text-right text-gray-300">Remb.</th>
+                                                <th className="py-1 px-1 text-right text-orange-300">½Perte</th>
+                                                <th className="py-1 px-1.5 text-right text-rose-300">Perte</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody>
+                                              {activeRows.map((row) => (
+                                                <tr
+                                                  key={`ah_${handicapSide}_${row.line}`}
+                                                  className="border-b border-[#1d1c24] last:border-b-0 hover:bg-[#17161f]"
+                                                >
+                                                  <td className="py-1 px-1.5 font-bold text-white whitespace-nowrap">{row.label}</td>
+                                                  <td className="py-1 px-1 text-right text-emerald-300 font-semibold">{row.winPct.toFixed(1)}%</td>
+                                                  <td className="py-1 px-1 text-right text-amber-200">{row.halfWinPct.toFixed(1)}%</td>
+                                                  <td className="py-1 px-1 text-right text-gray-300">{row.pushPct.toFixed(1)}%</td>
+                                                  <td className="py-1 px-1 text-right text-orange-300">{row.halfLossPct.toFixed(1)}%</td>
+                                                  <td className="py-1 px-1.5 text-right text-rose-300">{row.lossPct.toFixed(1)}%</td>
+                                                </tr>
+                                              ))}
+                                            </tbody>
+                                          </table>
+                                        </div>
+
+                                        <div className="space-y-1.5 pt-1 border-t border-[#242016]">
+                                          <div className="font-bold text-[#f5d77f]">Handicap Européen (-1, -2, +1, +2 • 1 / N / 2)</div>
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                            {hc.european.map((er) => (
+                                              <div
+                                                key={`eh_${er.line}`}
+                                                className="bg-[#16161d] border border-[#2b2719] rounded-md p-1.5 space-y-1"
+                                              >
+                                                <div className="flex items-center justify-between text-[8.5px]">
+                                                  <span className="font-bold text-white">{er.displayLabel}</span>
+                                                  <span className="text-[#f5d77f] font-mono font-bold">Σ={er.sumCheckPct.toFixed(1)}%</span>
+                                                </div>
+                                                <div className="grid grid-cols-3 gap-1 text-center font-mono text-[8.5px]">
+                                                  <div className={`py-0.5 rounded border ${er.topOutcome === '1' ? 'bg-[#221d10] border-[#d4af37]/60 text-[#f5d77f] font-bold' : 'bg-[#111116] border-[#242016] text-gray-300'}`}>
+                                                    1: {er.homePct.toFixed(1)}%
+                                                  </div>
+                                                  <div className={`py-0.5 rounded border ${er.topOutcome === 'N' ? 'bg-[#221d10] border-[#d4af37]/60 text-[#f5d77f] font-bold' : 'bg-[#111116] border-[#242016] text-gray-300'}`}>
+                                                    N: {er.drawPct.toFixed(1)}%
+                                                  </div>
+                                                  <div className={`py-0.5 rounded border ${er.topOutcome === '2' ? 'bg-[#221d10] border-[#d4af37]/60 text-[#f5d77f] font-bold' : 'bg-[#111116] border-[#242016] text-gray-300'}`}>
+                                                    2: {er.awayPct.toFixed(1)}%
+                                                  </div>
+                                                </div>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        </div>
+
+                                        <div className="text-[7.5px] text-gray-400 leading-tight">
+                                          {hc.methodologyNote} {hc.disclaimer}
+                                        </div>
+                                      </div>
+                                    </>
+                                  );
+                                })()}
 
                                 {/* SECTION 3 : PREMIÈRE MI-TEMPS (données officielles score.halfTime uniquement) */}
                                 {selectedAnalysis.halfTimePrediction && (
@@ -7606,6 +7799,52 @@ export default function App() {
                                   ) : (
                                     <div className="text-[9px] text-amber-300/90 leading-snug">
                                       {serverCoupons?.cornersVip?.reason || 'DONNÉES INDISPONIBLES : aucune statistique réelle API-Football v3 disponible pour les matchs actuels. Zéro pick corners inventé.'}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Module Handicap VIP (Asiatique & Européen — basé sur la distribution exacte Dixon-Coles) */}
+                                <div className="bg-[#101015] border border-[#d4af37]/35 rounded-lg p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] font-bold text-[#f5d77f] flex items-center gap-1">
+                                      ⚖️ Handicap VIP (Asiatique &amp; Européen)
+                                      {!hasVipAccess && <Lock className="w-3 h-3 text-[#f5d77f]" />}
+                                    </span>
+                                    {selectedAnalysis?.handicapAnalysis?.available && (
+                                      <span className="text-[8.5px] font-mono text-gray-400">
+                                        {selectedAnalysis.handicapAnalysis.gridDimensions} • 100,0%
+                                      </span>
+                                    )}
+                                  </div>
+                                  {selectedAnalysis?.handicapAnalysis?.available && selectedAnalysis.handicapAnalysis.recommendedPicks.length > 0 ? (
+                                    hasVipAccess ? (
+                                      <div className="space-y-1">
+                                        <div className="text-[8.5px] text-gray-400">
+                                          {selectedAnalysis.matchName} — sélections équilibrées (aucune cote inventée) :
+                                        </div>
+                                        {selectedAnalysis.handicapAnalysis.recommendedPicks.map((hp, i) => (
+                                          <div
+                                            key={`vip_hc_${hp.type}_${hp.side}_${hp.line}_${i}`}
+                                            className="flex items-center justify-between gap-2 bg-[#16151d] border border-[#2b2719] rounded px-2 py-1 text-[9px]"
+                                          >
+                                            <div className="min-w-0">
+                                              <div className="font-bold text-white truncate">{hp.marketLabel}</div>
+                                              <div className="text-[8px] text-gray-400 truncate">{hp.justification}</div>
+                                            </div>
+                                            <span className="shrink-0 font-mono font-black text-[#f5d77f]">
+                                              {hp.primaryProbabilityPct.toFixed(1)}%
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <div className="text-[10px] text-gray-400">
+                                        {selectedAnalysis.handicapAnalysis.recommendedPicks.length} sélection(s) Handicap calculée(s) — Réservé VIP &amp; Propriétaire ARON73
+                                      </div>
+                                    )
+                                  ) : (
+                                    <div className="text-[9px] text-amber-300/90 leading-snug">
+                                      Sélectionnez un match officiel analysé dans l&apos;onglet Matchs pour afficher les lignes Handicap Asiatique (15) &amp; Européen (4).
                                     </div>
                                   )}
                                 </div>

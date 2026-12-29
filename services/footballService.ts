@@ -5115,6 +5115,21 @@ export function generateStatisticalAnalysis(
       },
       reason: `Données insuffisantes pour cette analyse (${homeStats.matchesCount}/5 match(s) terminé(s) pour ${homeName}, ${awayStats.matchesCount}/5 pour ${awayName}). Aucune statistique ni pronostic inventé.`,
       cornersData: computeCornersAnalysis([], [], 'football-data.org API V4'),
+      handicapAnalysis: {
+        available: false,
+        reason: `Données insuffisantes pour calculer les Handicaps (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext).`,
+        model: 'Non exécuté (données insuffisantes)',
+        gridDimensions: '',
+        gridCellsUsed: 0,
+        dixonColesRho: 0,
+        homeTeamName: homeName,
+        awayTeamName: awayName,
+        asian: { lines: [], home: [], away: [] },
+        european: [],
+        recommendedPicks: [],
+        methodologyNote: 'Aucun Handicap généré sans au moins 2 matchs officiels terminés par équipe.',
+        disclaimer: 'Probabilités mathématiques estimées — aucune donnée inventée.'
+      },
       confidence: {
         percentage: null,
         isProbability: false,
@@ -5576,6 +5591,7 @@ export function generateStatisticalAnalysis(
     qualityIndicators,
     exactScoresTop10,
     exactScoresTop5,
+    handicapAnalysis: v2Engine.handicapAnalysis,
     v2Engine,
     legacyV1Baseline: {
       homeWinPct: legacyPoisson.p1,
