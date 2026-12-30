@@ -10,14 +10,15 @@
 
 export const ENGINE_V2_VERSION = 'v2-dixon-coles';
 export const DEFAULT_HALF_LIFE_DAYS = 35;
-export const DEFAULT_SHRINKAGE_K = 2.6;
-export const DEFAULT_VENUE_SHRINKAGE_K = 3.0;
-export const DEFAULT_DIXON_COLES_RHO = -0.04;
+export const DEFAULT_SHRINKAGE_K = 3.2;
+export const DEFAULT_VENUE_SHRINKAGE_K = 3.8;
+export const DEFAULT_DIXON_COLES_RHO = -0.03;
 export const DEFAULT_H2H_MAX_WEIGHT = 0.14;
 export const DEFAULT_HOME_ADV_FACTOR = 1.07;
 export const DEFAULT_AWAY_ADV_FACTOR = 0.93;
 export const DEFAULT_LEAGUE_HOME_MEAN = 1.48;
 export const DEFAULT_LEAGUE_AWAY_MEAN = 1.21;
+export const DIXON_COLES_MLE_MIN_MATCHES = 40;
 
 export type RiskLevel = 'FAIBLE' | 'MODERE' | 'ELEVE';
 
@@ -289,6 +290,7 @@ export interface V2ParameterResult {
   handicapAnalysis: HandicapAnalysisResult;
   halfTimeHandicapAnalysis: HandicapAnalysisResult | null;
   teamTotals: TeamGoalTotalsDistribution;
+  rhoCalibration?: RhoCalibrationSummary;
   opponentStrength?: {
     homeOpponentsAnalyzed: number;
     awayOpponentsAnalyzed: number;
@@ -325,6 +327,15 @@ export interface V2ParameterResult {
     dixonColesRho: number;
     note: string;
   };
+}
+
+export interface RhoCalibrationSummary {
+  rhoBase: number;
+  rhoApplied: number;
+  method: 'MLE_PAST_ONLY' | 'REGULARIZED_DEFAULT' | 'EXPLICIT_OVERRIDE';
+  sampleSize: number;
+  lowScoreMatchesCount: number;
+  note: string;
 }
 
 function parseStrictNonNegInt(val: unknown): number | null {
@@ -1249,6 +1260,116 @@ export function computeHeadToHeadSummary(
 }
 
 /**
+ * Estime ρ de Dixon-Coles par maximum de vraisemblance régularisé (MLE)
+ * STRICTEMENT sur des matchs terminés antérieurs (zéro fuite future).
+ * Utilise un prior gaussien centré sur priorRho pour éviter tout sur-apprentissage sur petits échantillons.
+ */
+export function fitDixonColesRhoMle(
+  strictHistory: StrictFinishedMatch[],
+  options: {
+    maxAbsRho?: number;
+    minMatches?: number;
+    priorRho?: number;
+    priorStrength?: number;
+  } = {},
+): {
+  rho: number;
+  sampleSize: number;
+  lowScoreMatchesCount: number;
+  calibrated: boolean;
+  method: 'MLE_PAST_ONLY' | 'REGULARIZED_DEFAULT';
+  note: string;
+} {
+  const maxAbs = clamp(options.maxAbsRho ?? 0.11, 0.04, 0.22);
+  const minMatches = Math.max(20, options.minMatches ?? DIXON_COLES_MLE_MIN_MATCHES);
+  const priorRho = clamp(options.priorRho ?? DEFAULT_DIXON_COLES_RHO, -maxAbs, maxAbs);
+  const priorStrength = Math.max(10, options.priorStrength ?? 220);
+
+  const n = strictHistory.length;
+  const lowScoreMatchesCount = strictHistory.filter((m) => m.ftHome <= 1 && m.ftAway <= 1).length;
+  if (n < minMatches || lowScoreMatchesCount < 8) {
+    return {
+      rho: priorRho,
+      sampleSize: n,
+      lowScoreMatchesCount,
+      calibrated: false,
+      method: 'REGULARIZED_DEFAULT',
+      note: `Historique antérieur insuffisant (${n}/${minMatches} matchs requis) — prior régularisé ρ=${priorRho} appliqué.`,
+    };
+  }
+
+  let sumH = 0;
+  let sumA = 0;
+  const teamTotals = new Map<string, { gf: number; ga: number; n: number }>();
+  for (const m of strictHistory) {
+    sumH += m.ftHome;
+    sumA += m.ftAway;
+    const hKey = m.homeTeamId ? `id:${m.homeTeamId}` : `nm:${m.homeTeamName.toLowerCase()}`;
+    const aKey = m.awayTeamId ? `id:${m.awayTeamId}` : `nm:${m.awayTeamName.toLowerCase()}`;
+    const hr = teamTotals.get(hKey) || { gf: 0, ga: 0, n: 0 };
+    hr.gf += m.ftHome; hr.ga += m.ftAway; hr.n += 1;
+    teamTotals.set(hKey, hr);
+    const ar = teamTotals.get(aKey) || { gf: 0, ga: 0, n: 0 };
+    ar.gf += m.ftAway; ar.ga += m.ftHome; ar.n += 1;
+    teamTotals.set(aKey, ar);
+  }
+  const meanH = Math.max(0.5, sumH / n);
+  const meanA = Math.max(0.5, sumA / n);
+  const meanAll = (meanH + meanA) / 2;
+
+  // Pré-calculer (x, y, lam, mu) uniquement pour les scores bas {0,1}x{0,1} avec lissage fort
+  const lowRows: Array<{ x: number; y: number; lam: number; mu: number }> = [];
+  for (const m of strictHistory) {
+    if (m.ftHome > 1 || m.ftAway > 1) continue;
+    const hKey = m.homeTeamId ? `id:${m.homeTeamId}` : `nm:${m.homeTeamName.toLowerCase()}`;
+    const aKey = m.awayTeamId ? `id:${m.awayTeamId}` : `nm:${m.awayTeamName.toLowerCase()}`;
+    const hr = teamTotals.get(hKey)!;
+    const ar = teamTotals.get(aKey)!;
+    const hAtt = ((hr.gf + 4 * meanAll) / (hr.n + 4)) / meanAll;
+    const hDef = ((hr.ga + 4 * meanAll) / (hr.n + 4)) / meanAll;
+    const aAtt = ((ar.gf + 4 * meanAll) / (ar.n + 4)) / meanAll;
+    const aDef = ((ar.ga + 4 * meanAll) / (ar.n + 4)) / meanAll;
+    const lam = clamp(meanH * hAtt * aDef, 0.25, 3.8);
+    const mu = clamp(meanA * aAtt * hDef, 0.2, 3.4);
+    lowRows.push({ x: m.ftHome, y: m.ftAway, lam, mu });
+  }
+
+  let bestRho = priorRho;
+  let bestObj = -Infinity;
+  const step = 0.005;
+  for (let cand = -maxAbs; cand <= maxAbs + 1e-9; cand += step) {
+    const r = Number(cand.toFixed(3));
+    let ll = 0;
+    let valid = true;
+    for (const row of lowRows) {
+      const t = dixonColesTau(row.x, row.y, row.lam, row.mu, r);
+      if (t <= 1e-4) {
+        valid = false;
+        break;
+      }
+      ll += Math.log(t);
+    }
+    if (!valid) continue;
+    // Prior gaussien régularisé centré sur priorRho
+    const penalty = 0.5 * priorStrength * (r - priorRho) * (r - priorRho);
+    const obj = ll - penalty;
+    if (obj > bestObj) {
+      bestObj = obj;
+      bestRho = r;
+    }
+  }
+
+  return {
+    rho: bestRho,
+    sampleSize: n,
+    lowScoreMatchesCount,
+    calibrated: true,
+    method: 'MLE_PAST_ONLY',
+    note: `ρ=${bestRho} calibré par MLE régularisé sur ${n} matchs passés (${lowScoreMatchesCount} scores bas, zéro fuite future).`,
+  };
+}
+
+/**
  * Calcule les paramètres λ V2 (forme 5M/10M pondérée, splits dom/ext, forces atk/def,
  * shrinkage bayésien empirique, H2H borné et distribution Dixon-Coles calibrée).
  */
@@ -1261,6 +1382,7 @@ export function computeV2MatchParameters(
     halfLifeDays?: number;
     shrinkageK?: number;
     venueShrinkageK?: number;
+    skipRhoMle?: boolean;
   } = {},
 ): V2ParameterResult {
   const matchTs = match?.utcDate ? new Date(match.utcDate).getTime() : NaN;
@@ -1270,12 +1392,32 @@ export function computeV2MatchParameters(
       ? Math.min(Date.now(), matchTs)
       : Date.now();
 
-  const rho = options.rho ?? DEFAULT_DIXON_COLES_RHO;
   const halfLifeDays = options.halfLifeDays ?? DEFAULT_HALF_LIFE_DAYS;
   const shrinkageK = options.shrinkageK ?? DEFAULT_SHRINKAGE_K;
   const venueShrinkageK = options.venueShrinkageK ?? DEFAULT_VENUE_SHRINKAGE_K;
 
   const strictHistory = filterStrictFinishedMatches(rawHistory, refMs);
+  const rhoFit =
+    options.rho !== undefined
+      ? {
+          rho: clamp(options.rho, -0.25, 0.25),
+          sampleSize: strictHistory.length,
+          lowScoreMatchesCount: strictHistory.filter((m) => m.ftHome <= 1 && m.ftAway <= 1).length,
+          calibrated: false,
+          method: 'EXPLICIT_OVERRIDE' as const,
+          note: `ρ=${clamp(options.rho, -0.25, 0.25)} fourni explicitement.`,
+        }
+      : options.skipRhoMle
+        ? {
+            rho: DEFAULT_DIXON_COLES_RHO,
+            sampleSize: strictHistory.length,
+            lowScoreMatchesCount: strictHistory.filter((m) => m.ftHome <= 1 && m.ftAway <= 1).length,
+            calibrated: false,
+            method: 'REGULARIZED_DEFAULT' as const,
+            note: `Prior régularisé ρ=${DEFAULT_DIXON_COLES_RHO}.`,
+          }
+        : fitDixonColesRhoMle(strictHistory);
+  const rho = rhoFit.rho;
   const homeName = match?.homeTeam?.name || 'Équipe Domicile';
   const awayName = match?.awayTeam?.name || 'Équipe Extérieur';
   const homeExt = computeExtendedTeamFormStats(match?.homeTeam?.id, homeName, strictHistory, refMs, halfLifeDays);
@@ -1345,21 +1487,21 @@ export function computeV2MatchParameters(
         : (m.homeTeamId ? `id:${m.homeTeamId}` : `nm:${m.homeTeamName.toLowerCase()}`);
       const opp = oppStats.get(oppKey);
       if (!opp || opp.n < 2) continue;
-      // Si l'adversaire encaisse moins que la moyenne, marquer contre lui vaut plus (attFactor > 1)
-      const oppGaShrunk = (opp.ga + 2 * avgLeagueGoal) / (opp.n + 2);
-      const oppGfShrunk = (opp.gf + 2 * avgLeagueGoal) / (opp.n + 2);
-      attSum += avgLeagueGoal / Math.max(0.45, oppGaShrunk);
-      defSum += avgLeagueGoal / Math.max(0.45, oppGfShrunk);
+      // Lissage empirique renforcé (n+4) pour éviter d'amplifier la variance sur petits échantillons
+      const oppGaShrunk = (opp.ga + 4 * avgLeagueGoal) / (opp.n + 4);
+      const oppGfShrunk = (opp.gf + 4 * avgLeagueGoal) / (opp.n + 4);
+      attSum += avgLeagueGoal / Math.max(0.5, oppGaShrunk);
+      defSum += avgLeagueGoal / Math.max(0.5, oppGfShrunk);
       count++;
     }
     if (count === 0) return { opponentsAnalyzed: 0, attackFactor: 1, defenseFactor: 1 };
-    const weight = clamp(count / 8, 0, 0.35);
+    const weight = clamp(count / 10, 0, 0.25);
     const rawAtt = attSum / count;
     const rawDef = defSum / count;
     return {
       opponentsAnalyzed: count,
-      attackFactor: clamp(1 + weight * (rawAtt - 1), 0.80, 1.25),
-      defenseFactor: clamp(1 + weight * (rawDef - 1), 0.80, 1.25),
+      attackFactor: clamp(1 + weight * (rawAtt - 1), 0.84, 1.20),
+      defenseFactor: clamp(1 + weight * (rawDef - 1), 0.84, 1.20),
     };
   };
 
@@ -1367,18 +1509,18 @@ export function computeV2MatchParameters(
   const awaySos = computeSosFactors(match?.awayTeam?.id ? Number(match.awayTeam.id) : null, awayName);
 
   // Forces relatives attaque / défense normalisées autour de la moyenne de ligue (+ SOS réel)
-  const homeAttackIndex = clamp((hVenueAtt / Math.max(0.4, avgLeagueGoal)) * homeSos.attackFactor, 0.28, 2.75);
-  const homeDefenseIndex = clamp((hVenueDef / Math.max(0.4, avgLeagueGoal)) * homeSos.defenseFactor, 0.28, 2.75);
-  const awayAttackIndex = clamp((aVenueAtt / Math.max(0.4, avgLeagueGoal)) * awaySos.attackFactor, 0.28, 2.75);
-  const awayDefenseIndex = clamp((aVenueDef / Math.max(0.4, avgLeagueGoal)) * awaySos.defenseFactor, 0.28, 2.75);
+  const homeAttackIndex = clamp((hVenueAtt / Math.max(0.4, avgLeagueGoal)) * homeSos.attackFactor, 0.30, 2.55);
+  const homeDefenseIndex = clamp((hVenueDef / Math.max(0.4, avgLeagueGoal)) * homeSos.defenseFactor, 0.30, 2.55);
+  const awayAttackIndex = clamp((aVenueAtt / Math.max(0.4, avgLeagueGoal)) * awaySos.attackFactor, 0.30, 2.55);
+  const awayDefenseIndex = clamp((aVenueDef / Math.max(0.4, avgLeagueGoal)) * awaySos.defenseFactor, 0.30, 2.55);
 
-  // Interaction attaque × défense amortie uniquement sur petits échantillons (0.40 -> 0.85 à 10/10M)
+  // Interaction attaque × défense amortie sur petits échantillons (0.35 -> 0.80 à 10/10M) pour éviter la sur-confiance
   const multH = leagueBaseline.homeGoalsMean * homeAttackIndex * awayDefenseIndex;
   const addH = leagueBaseline.homeGoalsMean * ((homeAttackIndex + awayDefenseIndex) / 2);
   const multA = leagueBaseline.awayGoalsMean * awayAttackIndex * homeDefenseIndex;
   const addA = leagueBaseline.awayGoalsMean * ((awayAttackIndex + homeDefenseIndex) / 2);
   const sampleBalance = clamp((Math.min(homeExt.matchesCount10, awayExt.matchesCount10) - 2) / 8, 0, 1);
-  const multWeight = 0.40 + 0.45 * sampleBalance;
+  const multWeight = 0.35 + 0.45 * sampleBalance;
   let lambdaHomeRaw = multWeight * multH + (1 - multWeight) * addH;
   let lambdaAwayRaw = multWeight * multA + (1 - multWeight) * addA;
 
@@ -1497,6 +1639,14 @@ export function computeV2MatchParameters(
     handicapAnalysis,
     halfTimeHandicapAnalysis,
     teamTotals,
+    rhoCalibration: {
+      rhoBase: rhoFit.rho,
+      rhoApplied: effectiveRho,
+      method: rhoFit.method,
+      sampleSize: rhoFit.sampleSize,
+      lowScoreMatchesCount: rhoFit.lowScoreMatchesCount,
+      note: rhoFit.note,
+    },
     opponentStrength: {
       homeOpponentsAnalyzed: homeSos.opponentsAnalyzed,
       awayOpponentsAnalyzed: awaySos.opponentsAnalyzed,
@@ -1716,6 +1866,30 @@ export interface CalibrationBin {
   absGapPct: number | null;
 }
 
+export interface ExactScoreDiversitySummary {
+  uniqueTop1Scores: number;
+  top1Share11Pct: number;
+  top1Share21Pct: number;
+  top1Share10Pct: number;
+  top1ExactHitRatePct: number | null;
+  top5ExactHitRatePct: number | null;
+  top1ExactLogLoss: number | null;
+  mostFrequentTop1: Array<{ score: string; count: number; sharePct: number }>;
+}
+
+export interface HandicapBacktestSummary {
+  asianHandicap0: {
+    settledCount: number;
+    pushCount: number;
+    pushRatePct: number | null;
+    hitRatePct: number | null;
+    brierScore: number | null;
+    logLoss: number | null;
+  };
+  asianHandicapMinus05: MarketMetricSummary;
+  europeanHandicapMinus1: MarketMetricSummary;
+}
+
 export interface EngineBacktestReport {
   engineName: string;
   matchesEvaluated: number;
@@ -1729,6 +1903,9 @@ export interface EngineBacktestReport {
     firstHalfOver0_5: MarketMetricSummary;
     exactScoreTop3: MarketMetricSummary;
   };
+  handicapMarkets?: HandicapBacktestSummary;
+  exactScoreDiversity?: ExactScoreDiversitySummary;
+  avgCalibrationGapPct?: number | null;
   calibrationBinary: CalibrationBin[];
   byCompetition: Array<{
     code: string;
@@ -1738,6 +1915,24 @@ export interface EngineBacktestReport {
     outcome1N2Brier: number | null;
     overUnder2_5HitRatePct: number | null;
   }>;
+}
+
+export interface EngineReplacementDecision {
+  replaceLegacy: boolean;
+  recommendation: 'REPLACE_V1_WITH_V2' | 'KEEP_V1_INSUFFICIENT_GAIN' | 'INSUFFICIENT_SAMPLE';
+  evaluatedMatches: number;
+  minRecommendedMatches: number;
+  improvedMetricsCount: number;
+  totalMetricsCompared: number;
+  checks: {
+    brier1N2Better: boolean;
+    logLoss1N2Better: boolean;
+    overUnder25BrierBetter: boolean;
+    bttsBrierBetter: boolean;
+    calibrationGapBetter: boolean;
+    exactLogLossBetter: boolean;
+  };
+  summary: string;
 }
 
 export interface BacktestComparisonResult {
@@ -1756,7 +1951,16 @@ export interface BacktestComparisonResult {
     overUnder2_5BrierDelta: number | null;
     bttsBrierDelta: number | null;
     firstHalfOver0_5BrierDelta: number | null;
+    avgCalibrationGapDeltaPct?: number | null;
+    exactScoreLogLossDelta?: number | null;
     interpretation: string;
+  };
+  replacementDecision?: EngineReplacementDecision;
+  rhoCalibrationSummary?: {
+    mleActivatedCount: number;
+    defaultFallbackCount: number;
+    latestRhoApplied: number;
+    latestMethod: 'MLE_PAST_ONLY' | 'REGULARIZED_DEFAULT' | 'EXPLICIT_OVERRIDE';
   };
   disclaimer: string;
 }
@@ -1878,6 +2082,15 @@ function createReportAccumulator(engineName: string) {
   const btts = new MetricAccumulator();
   const ht05 = new MetricAccumulator();
   const exact3 = new MetricAccumulator();
+  const exact5 = new MetricAccumulator();
+  const exact1 = new MetricAccumulator();
+  const ah0Settled = new MetricAccumulator();
+  const ahMinus05 = new MetricAccumulator();
+  const ehMinus1 = new MetricAccumulator();
+  let ah0PushCount = 0;
+  let exactLogLossSum = 0;
+  let exactLogLossCount = 0;
+  const top1Counts = new Map<string, number>();
   const calSamples: Array<{ prob: number; actual: 0 | 1 }> = [];
   const compMap = new Map<string, { name: string; m1n2: MetricAccumulator; o25: MetricAccumulator }>();
   let matchesEvaluated = 0;
@@ -1887,6 +2100,7 @@ function createReportAccumulator(engineName: string) {
       m: StrictFinishedMatch,
       dc: DixonColesDistribution,
       htDc: DixonColesDistribution | null,
+      fullCells?: Array<{ home: number; away: number; prob: number }>,
     ) {
       matchesEvaluated++;
       const actual1n2: 0 | 1 | 2 = m.ftHome > m.ftAway ? 0 : m.ftHome === m.ftAway ? 1 : 2;
@@ -1911,6 +2125,36 @@ function createReportAccumulator(engineName: string) {
       o35.addBinary(dc.over3_5Raw / 100, actO35);
       btts.addBinary(dc.bttsRaw / 100, actBtts);
 
+      // Handicaps depuis la grille complète (AH 0 DNB, AH -0.5, EH -1)
+      const pHomeWin = dc.p1Raw / 100;
+      const pAwayWin = dc.p2Raw / 100;
+      const nonDrawMass = Math.max(1e-6, pHomeWin + pAwayWin);
+      if (m.ftHome === m.ftAway) {
+        ah0PushCount++;
+      } else {
+        ah0Settled.addBinary(pHomeWin / nonDrawMass, m.ftHome > m.ftAway ? 1 : 0);
+      }
+      ahMinus05.addBinary(pHomeWin, m.ftHome > m.ftAway ? 1 : 0);
+
+      if (fullCells && fullCells.length > 0) {
+        let ehH = 0;
+        let ehD = 0;
+        let ehA = 0;
+        let actualCellProb = 0;
+        for (const c of fullCells) {
+          const adj = c.home - 1 - c.away;
+          if (adj > 0) ehH += c.prob;
+          else if (adj === 0) ehD += c.prob;
+          else ehA += c.prob;
+          if (c.home === m.ftHome && c.away === m.ftAway) actualCellProb = c.prob;
+        }
+        const adjActual = m.ftHome - 1 - m.ftAway;
+        const ehActIdx: 0 | 1 | 2 = adjActual > 0 ? 0 : adjActual === 0 ? 1 : 2;
+        ehMinus1.addMulti3([ehH, ehD, ehA], ehActIdx);
+        exactLogLossSum += safeLogLossProb(actualCellProb);
+        exactLogLossCount++;
+      }
+
       calSamples.push(
         { prob: dc.over1_5Raw / 100, actual: actO15 },
         { prob: dc.over2_5Raw / 100, actual: actO25 },
@@ -1926,8 +2170,17 @@ function createReportAccumulator(engineName: string) {
         ht05.addBinary(htDc.over0_5Raw / 100, actHt05);
       }
 
+      const top1 = dc.top3Scores[0];
+      if (top1) {
+        const key = `${top1.home}-${top1.away}`;
+        top1Counts.set(key, (top1Counts.get(key) || 0) + 1);
+      }
+      const top1Hit = Boolean(top1 && top1.home === m.ftHome && top1.away === m.ftAway);
       const top3Hit = dc.top3Scores.some((s) => s.home === m.ftHome && s.away === m.ftAway);
+      const top5Hit = dc.top5Scores.some((s) => s.home === m.ftHome && s.away === m.ftAway);
+      exact1.addHitOnly(top1Hit);
       exact3.addHitOnly(top3Hit);
+      exact5.addHitOnly(top5Hit);
 
       const code = m.competitionCode || m.competitionName || 'AUTRE';
       let comp = compMap.get(code);
@@ -1974,6 +2227,16 @@ function createReportAccumulator(engineName: string) {
         };
       });
 
+      let calWeightSum = 0;
+      let calGapWeighted = 0;
+      for (const b of bins) {
+        if (b.count > 0 && b.absGapPct !== null) {
+          calWeightSum += b.count;
+          calGapWeighted += b.count * b.absGapPct;
+        }
+      }
+      const avgCalibrationGapPct = calWeightSum > 0 ? round1(calGapWeighted / calWeightSum) : null;
+
       const byCompetition = Array.from(compMap.entries())
         .map(([code, c]) => {
           const m1 = c.m1n2.summarize();
@@ -1989,6 +2252,19 @@ function createReportAccumulator(engineName: string) {
         })
         .sort((a, b) => b.matches - a.matches);
 
+      const denom = Math.max(1, matchesEvaluated);
+      const shareOf = (sc: string) =>
+        matchesEvaluated > 0 ? round1(((top1Counts.get(sc) || 0) / denom) * 100) : 0;
+      const mostFrequentTop1 = Array.from(top1Counts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 6)
+        .map(([score, count]) => ({
+          score,
+          count,
+          sharePct: round1((count / denom) * 100),
+        }));
+
+      const ah0Sum = ah0Settled.summarize();
       return {
         engineName,
         matchesEvaluated,
@@ -2002,6 +2278,29 @@ function createReportAccumulator(engineName: string) {
           firstHalfOver0_5: ht05.summarize(),
           exactScoreTop3: exact3.summarize(),
         },
+        handicapMarkets: {
+          asianHandicap0: {
+            settledCount: ah0Sum.count,
+            pushCount: ah0PushCount,
+            pushRatePct: matchesEvaluated > 0 ? round1((ah0PushCount / matchesEvaluated) * 100) : null,
+            hitRatePct: ah0Sum.hitRatePct,
+            brierScore: ah0Sum.brierScore,
+            logLoss: ah0Sum.logLoss,
+          },
+          asianHandicapMinus05: ahMinus05.summarize(),
+          europeanHandicapMinus1: ehMinus1.summarize(),
+        },
+        exactScoreDiversity: {
+          uniqueTop1Scores: top1Counts.size,
+          top1Share11Pct: shareOf('1-1'),
+          top1Share21Pct: shareOf('2-1'),
+          top1Share10Pct: shareOf('1-0'),
+          top1ExactHitRatePct: exact1.summarize().hitRatePct,
+          top5ExactHitRatePct: exact5.summarize().hitRatePct,
+          top1ExactLogLoss: exactLogLossCount > 0 ? round4(exactLogLossSum / exactLogLossCount) : null,
+          mostFrequentTop1,
+        },
+        avgCalibrationGapPct,
         calibrationBinary: bins,
         byCompetition,
       };
@@ -2011,11 +2310,11 @@ function createReportAccumulator(engineName: string) {
 
 /**
  * Exécute un backtest chronologique strictement sans fuite future comparant
- * l'ancien moteur V1 (5M brut × 1.06/0.94) au moteur V2 (10M pondéré + Dom/Ext + H2H + Shrinkage + Dixon-Coles).
+ * l'ancien moteur V1 (5M brut × 1.06/0.94) au moteur V2 (10M pondéré + Dom/Ext + H2H + Shrinkage + Dixon-Coles MLE).
  */
 export function runHistoricalBacktest(
   rawFinishedMatches: any[],
-  options: { rho?: number; halfLifeDays?: number; shrinkageK?: number } = {},
+  options: { rho?: number; halfLifeDays?: number; shrinkageK?: number; venueShrinkageK?: number } = {},
 ): BacktestComparisonResult {
   // Trier chronologiquement (du plus ancien au plus récent) après filtrage strict
   const allClean = filterStrictFinishedMatches(rawFinishedMatches, Date.now() + 1000).sort(
@@ -2023,10 +2322,16 @@ export function runHistoricalBacktest(
   );
 
   const accV1 = createReportAccumulator('Ancien moteur V1 (Poisson 5M brut × 1.06/0.94)');
-  const accV2 = createReportAccumulator('Moteur V2 (10M pondéré + Dom/Ext + H2H + Shrinkage + Dixon-Coles)');
+  const accV2 = createReportAccumulator('Moteur V2 (10M pondéré + Dom/Ext + H2H + Shrinkage + Dixon-Coles MLE)');
 
   let skipped = 0;
   let evaluated = 0;
+  let mleActivatedCount = 0;
+  let defaultFallbackCount = 0;
+  let latestRhoApplied = DEFAULT_DIXON_COLES_RHO;
+  let latestMethod: 'MLE_PAST_ONLY' | 'REGULARIZED_DEFAULT' | 'EXPLICIT_OVERRIDE' = 'REGULARIZED_DEFAULT';
+  let cachedRhoFit: ReturnType<typeof fitDixonColesRhoMle> | null = null;
+  let cachedRhoPriorLen = -1;
 
   for (let i = 0; i < allClean.length; i++) {
     const target = allClean[i];
@@ -2042,6 +2347,25 @@ export function runHistoricalBacktest(
       skipped++;
       continue;
     }
+
+    // Recalcul MLE régularisé strictement sur le passé (par palier de 12 matchs pour garder un walk-forward déterministe rapide)
+    let rhoToUse: number;
+    let rhoMethod: 'MLE_PAST_ONLY' | 'REGULARIZED_DEFAULT' | 'EXPLICIT_OVERRIDE';
+    if (options.rho !== undefined) {
+      rhoToUse = clamp(options.rho, -0.25, 0.25);
+      rhoMethod = 'EXPLICIT_OVERRIDE';
+    } else {
+      if (!cachedRhoFit || prior.length - cachedRhoPriorLen >= 12 || (cachedRhoPriorLen < DIXON_COLES_MLE_MIN_MATCHES && prior.length >= DIXON_COLES_MLE_MIN_MATCHES)) {
+        cachedRhoFit = fitDixonColesRhoMle(prior);
+        cachedRhoPriorLen = prior.length;
+      }
+      rhoToUse = cachedRhoFit.rho;
+      rhoMethod = cachedRhoFit.method;
+      if (cachedRhoFit.calibrated) mleActivatedCount++;
+      else defaultFallbackCount++;
+    }
+    latestRhoApplied = rhoToUse;
+    latestMethod = rhoMethod;
 
     const rawPrior = prior.map((p) => ({
       id: p.id,
@@ -2067,21 +2391,27 @@ export function runHistoricalBacktest(
       rawPrior,
       {
         referenceTimeMs: target.tsMs,
-        rho: options.rho ?? DEFAULT_DIXON_COLES_RHO,
+        rho: rhoToUse,
         halfLifeDays: options.halfLifeDays ?? DEFAULT_HALF_LIFE_DAYS,
         shrinkageK: options.shrinkageK ?? DEFAULT_SHRINKAGE_K,
+        venueShrinkageK: options.venueShrinkageK ?? DEFAULT_VENUE_SHRINKAGE_K,
       },
     );
 
-    accV1.record(target, v1.dc, v1.htDc);
-    accV2.record(target, v2.dixonColes, v2.halfTimeDixonColes);
+    const v1LamH = clamp(v1.dc.gridExpectedHome, 0.15, 4.5);
+    const v1LamA = clamp(v1.dc.gridExpectedAway, 0.15, 4.5);
+    const { cells: v1Cells } = buildNormalizedScoreCells(v1LamH, v1LamA, 0, v1.dc.maxGoalsUsed);
+    const { cells: v2Cells } = buildNormalizedScoreCells(v2.lambdaHome, v2.lambdaAway, v2.dixonColes.rho, v2.dixonColes.maxGoalsUsed);
+
+    accV1.record(target, v1.dc, v1.htDc, v1Cells);
+    accV2.record(target, v2.dixonColes, v2.halfTimeDixonColes, v2Cells);
     evaluated++;
   }
 
   const r1 = accV1.build();
   const r2 = accV2.build();
-  const diff = (a: number | null, b: number | null, d = 4) =>
-    a !== null && b !== null ? Number((a - b).toFixed(d)) : null;
+  const diff = (a: number | null | undefined, b: number | null | undefined, d = 4) =>
+    a !== null && a !== undefined && b !== null && b !== undefined ? Number((a - b).toFixed(d)) : null;
 
   const brier1n2Delta = diff(r2.markets.outcome1N2.brierScore, r1.markets.outcome1N2.brierScore, 4);
   const logLoss1n2Delta = diff(r2.markets.outcome1N2.logLoss, r1.markets.outcome1N2.logLoss, 4);
@@ -2089,18 +2419,51 @@ export function runHistoricalBacktest(
   const brierO25Delta = diff(r2.markets.overUnder2_5.brierScore, r1.markets.overUnder2_5.brierScore, 4);
   const brierBttsDelta = diff(r2.markets.btts.brierScore, r1.markets.btts.brierScore, 4);
   const brierHt05Delta = diff(r2.markets.firstHalfOver0_5.brierScore, r1.markets.firstHalfOver0_5.brierScore, 4);
+  const calGapDelta = diff(r2.avgCalibrationGapPct, r1.avgCalibrationGapPct, 1);
+  const exactLLDelta = diff(r2.exactScoreDiversity?.top1ExactLogLoss, r1.exactScoreDiversity?.top1ExactLogLoss, 4);
 
-  const improvedCount = [brier1n2Delta, logLoss1n2Delta, brierO25Delta, brierBttsDelta].filter(
+  const checks = {
+    brier1N2Better: brier1n2Delta !== null && brier1n2Delta < 0,
+    logLoss1N2Better: logLoss1n2Delta !== null && logLoss1n2Delta < 0,
+    overUnder25BrierBetter: brierO25Delta !== null && brierO25Delta < 0,
+    bttsBrierBetter: brierBttsDelta !== null && brierBttsDelta < 0,
+    calibrationGapBetter: calGapDelta !== null && calGapDelta < 0,
+    exactLogLossBetter: exactLLDelta !== null && exactLLDelta < 0,
+  };
+  const improvedMetricsCount = Object.values(checks).filter(Boolean).length;
+  const totalMetricsCompared = 6;
+  const minRecommendedMatches = 40;
+  const replaceLegacy =
+    evaluated >= minRecommendedMatches &&
+    checks.brier1N2Better &&
+    checks.logLoss1N2Better &&
+    improvedMetricsCount >= 4;
+
+  const recommendation: EngineReplacementDecision['recommendation'] =
+    evaluated < minRecommendedMatches
+      ? 'INSUFFICIENT_SAMPLE'
+      : replaceLegacy
+        ? 'REPLACE_V1_WITH_V2'
+        : 'KEEP_V1_INSUFFICIENT_GAIN';
+
+  const replacementSummary =
+    evaluated < minRecommendedMatches
+      ? `Échantillon insuffisant (${evaluated}/${minRecommendedMatches} matchs évalués) — aucune substitution automatique de l’ancien moteur autorisée.`
+      : replaceLegacy
+        ? `Remplacement validé : V2 (Dixon-Coles MLE) améliore ${improvedMetricsCount}/${totalMetricsCompared} métriques clés dont Brier 1N2 (${brier1n2Delta}) et Log Loss 1N2 (${logLoss1n2Delta}) sur ${evaluated} matchs réels.`
+        : `Prudence : V2 améliore ${improvedMetricsCount}/${totalMetricsCompared} métriques clés sur ${evaluated} matchs réels — maintien de la comparaison continue / sélection par marché (V1 conservé en référence).`;
+
+  const improvedCore4 = [brier1n2Delta, logLoss1n2Delta, brierO25Delta, brierBttsDelta].filter(
     (v) => v !== null && v < 0,
   ).length;
   const interpretation =
     evaluated === 0
       ? 'Échantillon historique insuffisant (< 2 matchs antérieurs par équipe) pour calculer un backtest fiable.'
-      : improvedCount >= 3
-        ? `Le moteur V2 améliore ${improvedCount}/4 indicateurs probabilistes clés (Brier Score / Log Loss plus bas = meilleure calibration) sur ${evaluated} matchs réels.`
-        : improvedCount >= 1
-          ? `Résultat mixte sur ${evaluated} matchs réels : V2 améliore ${improvedCount}/4 métriques probabilistes clés (augmenter la profondeur historique multi-journées pour stabiliser la comparaison).`
-          : `Sur ce petit échantillon (${evaluated} matchs), l’ancien moteur reste proche de V2 : un historique plus profond (saison complète) est recommandé.`;
+      : improvedCore4 >= 3
+        ? `Le moteur V2 (Dixon-Coles MLE) améliore ${improvedCore4}/4 indicateurs probabilistes clés (Brier Score / Log Loss plus bas = meilleure calibration) sur ${evaluated} matchs réels.`
+        : improvedCore4 >= 1
+          ? `Résultat mixte sur ${evaluated} matchs réels : V2 améliore ${improvedCore4}/4 métriques probabilistes clés (augmenter la profondeur historique multi-journées pour stabiliser la comparaison).`
+          : `Sur ce petit échantillon (${evaluated} matchs), l’ancien moteur reste proche ou meilleur que V2 : aucune substitution non prouvée.`;
 
   return {
     status: 'OK',
@@ -2118,7 +2481,25 @@ export function runHistoricalBacktest(
       overUnder2_5BrierDelta: brierO25Delta,
       bttsBrierDelta: brierBttsDelta,
       firstHalfOver0_5BrierDelta: brierHt05Delta,
+      avgCalibrationGapDeltaPct: calGapDelta,
+      exactScoreLogLossDelta: exactLLDelta,
       interpretation,
+    },
+    replacementDecision: {
+      replaceLegacy,
+      recommendation,
+      evaluatedMatches: evaluated,
+      minRecommendedMatches,
+      improvedMetricsCount,
+      totalMetricsCompared,
+      checks,
+      summary: replacementSummary,
+    },
+    rhoCalibrationSummary: {
+      mleActivatedCount,
+      defaultFallbackCount,
+      latestRhoApplied,
+      latestMethod,
     },
     disclaimer:
       'Backtest walk-forward sans fuite future sur matchs officiels réellement terminés. Un meilleur Brier Score / Log Loss mesure la qualité de calibration statistique, jamais une garantie de gains.',

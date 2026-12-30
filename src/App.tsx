@@ -9,6 +9,7 @@ import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat 
 import { PromoCodesBar } from './components/PromoCodesBar';
 import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
 import { FifaEsportsPanel } from './components/FifaEsportsPanel';
+import { BacktestComparisonPanel } from './components/BacktestComparisonPanel';
 import {
   Download,
   Smartphone,
@@ -8104,6 +8105,11 @@ export default function App() {
                                     </div>
                                   </div>
                                 )}
+
+                                {/* Audit Backtest Comparatif & Calibration (V1 vs V2 Dixon-Coles MLE) */}
+                                <BacktestComparisonPanel
+                                  apiBaseUrl={IS_HOSTED_ON_RENDER ? '' : (apiTargetRef.current === 'render' ? activeRenderUrlRef.current : '')}
+                                />
 
                                 {/* Sélections écartées par transparence */}
                                 {rej?.counts && (
