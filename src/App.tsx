@@ -3772,7 +3772,7 @@ export default function App() {
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
                   ? `Route /api/analyses/${match.id} absente sur ce déploiement (HTTP 404) : calcul Poisson effectué uniquement sur les matchs terminés réels déjà chargés.`
-                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.6 pour corriger le fetch IPv4).`
+                  : `Le serveur distant a renvoyé « ${apiMsg} » (HTTP ${res.status}) : calcul Poisson affiché uniquement à partir des matchs terminés réels déjà reçus (déployez la mise à jour serveur V4.0.7 pour corriger le fetch IPv4).`
               );
             } else {
               const hCount = localFallback.sampleSizes?.homeFinishedMatches ?? 0;
@@ -3786,7 +3786,7 @@ export default function App() {
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
                   ? `Render exécute encore l'ancienne version sans /api/analyses/:matchId (HTTP 404 Route introuvable). Déployez DRABO73-SERVEUR-V4.0.1.zip pour charger les 5 derniers matchs réels de ${match.homeTeam.name} (ID ${match.homeTeam.id}) et ${match.awayTeam.name} (ID ${match.awayTeam.id}).`
-                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.6 (repli HTTPS IPv4) sur Render puis réessayez.`
+                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.7 (repli HTTPS IPv4) sur Render puis réessayez.`
               );
             }
           } else {
@@ -9978,7 +9978,7 @@ export default function App() {
                     className="bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 text-black font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Télécharger DRABO73-ANDROID-V4.0.6.zip</span>
+                    <span>Télécharger DRABO73-ANDROID-V4.0.7.zip</span>
                   </button>
                   <button
                     onClick={handleDownloadBackendFixZip}
