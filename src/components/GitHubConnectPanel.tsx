@@ -85,7 +85,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
   const [permissions, setPermissions] = useState<GitHubAuthPermissions | null>(null);
   const [syncResult, setSyncResult] = useState<GitHubSyncResult | null>(null);
   const [commitMessage, setCommitMessage] = useState(
-    'DRABO73 V4.0.4 — Cooldown API-Football, cache 30m, protection Render Free, displayMessage, diagnostic ACCOUNT_SUSPENDED & version 4.0.4'
+    'DRABO73 V4.0.7 — Réveil Render Free, préchauffage cache, délais progressifs, Handicap & 13 compétitions'
   );
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [connecting, setConnecting] = useState(false);
@@ -255,7 +255,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
           repo: targetRepo,
           commitMessage:
             targetRepo === 'DRABO73-ANDROID'
-              ? 'DRABO73-ANDROID V4.0.4 — 68 fichiers (versionCode 14), optimisation réseau Infinix Android 12 (cache disque, gzip/keep-alive, requêtes parallèles, délais 10s/18s, diagnostic DNS/SSL) & SafeJson'
+              ? 'DRABO73-ANDROID V4.0.7 — 69 fichiers (versionCode 17), réveil Render Free, délais 20s/45s, Handicap & SafeJson'
               : commitMessage.trim(),
         }),
       });

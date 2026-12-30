@@ -168,4 +168,77 @@ with zipfile.ZipFile("${zip1}") as z:
 assert.equal(pyOut, 'OK');
 console.log(`TEST 4 PASS: Web + Android V4.0.6 (69 fichiers, SafeJson, SHA-256 ${h1.slice(0, 12)}…) vérifiés.\n`);
 
+// 5. Mission Prioritaire V4 : Totaux par équipe, Handicap 1ère MT officiel, explications Handicap,
+//    indicateurs statistiques sourcés, cohérence bloquante et parsing strict de la possession.
+const { parseStrictPercentage, computeCornersAnalysis } = await import('../services/footballService.ts');
+const ge = full.goalsEstimation;
+assert.ok(ge.homeTeamTotal && ge.awayTeamTotal, 'homeTeamTotal/awayTeamTotal présents');
+assert.equal(ge.homeTeamTotal.overUnderLines.length, 4);
+assert.equal(ge.awayTeamTotal.overUnderLines.length, 4);
+for (const side of [ge.homeTeamTotal, ge.awayTeamTotal]) {
+  assert.ok(side.expectedGoals > 0);
+  for (const tl of side.overUnderLines) {
+    assert.equal(tl.sumCheckPct, 100, `teamTotal ${tl.line} sum === 100`);
+  }
+}
+
+// Handicap explications gagnant / remboursé / perdant
+for (const row of full.handicapAnalysis.asian.home) {
+  assert.ok(row.explanation && row.explanation.includes('Gagnant') && row.explanation.includes('Remboursé') && row.explanation.includes('Perdant'));
+}
+for (const er of full.handicapAnalysis.european) {
+  assert.ok(er.explanation && er.explanation.length > 20);
+}
+
+// Handicap 1ère MT basé STRICTEMENT sur score.halfTime officiel
+assert.equal(full.halfTimePrediction.available, true);
+assert.ok(full.halfTimePrediction.handicapAnalysis?.available, '1H handicap available when score.halfTime present');
+for (const row of full.halfTimePrediction.handicapAnalysis.asian.home) {
+  assert.equal(row.sumCheckPct, 100, `1H AH ${row.label} sum === 100`);
+}
+
+// Cohérence mathématique
+assert.equal(full.consistencyCheck.isConsistent, true);
+assert.equal(full.consistencyCheck.isBlocked, false);
+assert.ok(Array.isArray(full.consistencyCheck.checksPerformed) && full.consistencyCheck.checksPerformed.length >= 5);
+
+// 9 indicateurs statistiques sourcés + HONNÊTETÉ DONNÉES INDISPONIBLES
+const expectedIndKeys = ['attack', 'defense', 'recentForm', 'opponentStrength', 'shots', 'shotsOnTarget', 'yellowCards', 'possession', 'historyQuality'];
+for (const k of expectedIndKeys) {
+  const ind = full.statisticalIndicators[k];
+  assert.ok(ind && ind.label && ind.source && ind.statusLabel, `Indicator ${k} complete`);
+}
+assert.equal(full.statisticalIndicators.possession.statusLabel, 'DONNÉES INDISPONIBLES');
+assert.equal(full.statisticalIndicators.shots.statusLabel, 'DONNÉES INDISPONIBLES');
+assert.equal(full.statisticalIndicators.yellowCards.statusLabel, 'DONNÉES INDISPONIBLES');
+
+// Parsing strict de la possession & computeCornersAnalysis
+assert.equal(parseStrictPercentage('54%'), 54);
+assert.equal(parseStrictPercentage('61.5 %'), 61.5);
+assert.equal(parseStrictPercentage('120%'), null);
+assert.equal(parseStrictPercentage('N/A'), null);
+const makePossSample = (cFor, cAg, poss) => ({ cornersFor: cFor, cornersAgainst: cAg, possessionPctFor: poss, possessionPctAgainst: 100 - poss, isHome: true });
+const cornersWithPoss = computeCornersAnalysis(
+  [makePossSample(6, 4, 58), makePossSample(7, 3, 62), makePossSample(5, 5, 55)],
+  [makePossSample(4, 6, 44), makePossSample(3, 7, 41), makePossSample(5, 4, 48)],
+  'API-Football V3',
+);
+assert.equal(cornersWithPoss.available, true);
+assert.equal(cornersWithPoss.extraStats?.possession?.available, true);
+assert.ok(cornersWithPoss.extraStats.possession.homeAvgPct > 55 && cornersWithPoss.extraStats.possession.awayAvgPct < 48);
+
+// Vérification Android V4.0.6 étendue
+const pyOut5 = execFileSync('python3', [
+  '-c',
+  `import zipfile
+with zipfile.ZipFile("${zip1}") as z:
+    pr = z.read("app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt").decode()
+    assert "teamTotalsSummaryText" in pr and "halfTimeHandicapText" in pr and "indicatorsSummaryText" in pr and "isBlockedInconsistent" in pr
+    pf = z.read("app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronosFragment.kt").decode()
+    assert "TOTAUX DE BUTS PAR ÉQUIPE" in pf and "Handicap 1ère MT" in pf and "INDICATEURS STATISTIQUES" in pf
+    print("OK")`,
+], { encoding: 'utf8' }).trim();
+assert.equal(pyOut5, 'OK');
+console.log('TEST 5 PASS: Totaux Dom/Ext, Handicap 1ère MT officiel, explications, 9 indicateurs sourcés, cohérence & possession stricte vérifiés.\n');
+
 console.log('ALL_HANDICAP_MODULE_TESTS_PASSED');

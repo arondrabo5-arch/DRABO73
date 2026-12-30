@@ -1282,6 +1282,14 @@ async function fetchMatchesSingleWindow(
           matches: []
         };
       } else {
+        const stale = getStaleCached(cacheKey);
+        if (stale && res.status >= 500) {
+          return {
+            ...stale,
+            source: 'cache',
+            staleWarning: `Matchs réels en cache servis temporairement (HTTP ${res.status} football-data.org).`
+          };
+        }
         return {
           status: 'ERROR',
           success: false,
@@ -1293,6 +1301,14 @@ async function fetchMatchesSingleWindow(
         };
       }
     } catch (err: any) {
+      const stale = getStaleCached(cacheKey);
+      if (stale) {
+        return {
+          ...stale,
+          source: 'cache',
+          staleWarning: `Matchs réels en cache servis temporairement (reconnexion à football-data.org en cours : ${err?.message || 'réseau'}).`
+        };
+      }
       return {
         status: 'ERROR',
         success: false,
@@ -2456,6 +2472,7 @@ export async function analyzeMatchById(matchId: string | number, options: { bypa
           teamResolution: cornersSamplesOverride.teamResolution
         }
       );
+      syncStatisticalIndicatorsFromCorners(analysis);
     }
     const payload = {
       status: 'OK',
@@ -3069,6 +3086,8 @@ export interface CornerSample {
   shotsOnTargetAgainst?: number;
   yellowCardsFor?: number;
   yellowCardsAgainst?: number;
+  possessionPctFor?: number;
+  possessionPctAgainst?: number;
 }
 
 export interface MostOutcomePoisson {
@@ -3209,6 +3228,14 @@ export interface CornersAnalysisResult {
     shots: SecondaryPoissonStatResult | null;
     shotsOnTarget: SecondaryPoissonStatResult | null;
     yellowCards: SecondaryPoissonStatResult | null;
+    possession?: {
+      available: boolean;
+      homeAvgPct: number | null;
+      awayAvgPct: number | null;
+      sampleHome: number;
+      sampleAway: number;
+      source: string;
+    } | null;
   } | null;
   note: string;
   disclaimer: string;
@@ -3611,6 +3638,30 @@ function readApiFootballStatByNames(statsList: any, names: string[]): number | n
   return entry ? parseStrictCornerCount(entry.value) : null;
 }
 
+export function parseStrictPercentage(val: any): number | null {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val >= 0 && val <= 100 ? Number(val.toFixed(1)) : null;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim().replace('%', '').replace(',', '.').trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) && n >= 0 && n <= 100 ? Number(n.toFixed(1)) : null;
+    }
+  }
+  return null;
+}
+
+function readApiFootballPctByNames(statsList: any, names: string[]): number | null {
+  if (!Array.isArray(statsList)) return null;
+  const targets = names.map((n) => n.trim().toLowerCase().replace(/\s+/g, ' '));
+  const entry = statsList.find((st: any) => {
+    const t = String(st?.type || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return targets.includes(t);
+  });
+  return entry ? parseStrictPercentage(entry.value) : null;
+}
+
 /**
  * Extrait strictement les corners (« Corner Kicks ») et statistiques secondaires d'une réponse
  * API-Football v3 /fixtures/statistics. Détecte les écarts d'ID équipe et lit les corners HT uniquement
@@ -3631,6 +3682,8 @@ export function extractCornerStatsFromApiFootballResponse(
   shotsOnTargetAgainst: number | null;
   yellowCardsFor: number | null;
   yellowCardsAgainst: number | null;
+  possessionPctFor: number | null;
+  possessionPctAgainst: number | null;
 } {
   const empty = {
     mismatch: false,
@@ -3643,7 +3696,9 @@ export function extractCornerStatsFromApiFootballResponse(
     shotsOnTargetFor: null,
     shotsOnTargetAgainst: null,
     yellowCardsFor: null,
-    yellowCardsAgainst: null
+    yellowCardsAgainst: null,
+    possessionPctFor: null,
+    possessionPctAgainst: null
   };
   if (!Array.isArray(rows) || rows.length < 2) return empty;
   const targetId = Number(teamId);
@@ -3691,7 +3746,9 @@ export function extractCornerStatsFromApiFootballResponse(
     shotsOnTargetFor: readApiFootballStatByNames(ownRow.statistics, ['shots on goal', 'shots on target']),
     shotsOnTargetAgainst: oppRow ? readApiFootballStatByNames(oppRow.statistics, ['shots on goal', 'shots on target']) : null,
     yellowCardsFor: readApiFootballStatByNames(ownRow.statistics, ['yellow cards']),
-    yellowCardsAgainst: oppRow ? readApiFootballStatByNames(oppRow.statistics, ['yellow cards']) : null
+    yellowCardsAgainst: oppRow ? readApiFootballStatByNames(oppRow.statistics, ['yellow cards']) : null,
+    possessionPctFor: readApiFootballPctByNames(ownRow.statistics, ['ball possession', 'possession']),
+    possessionPctAgainst: oppRow ? readApiFootballPctByNames(oppRow.statistics, ['ball possession', 'possession']) : null
   };
 }
 
@@ -4122,7 +4179,9 @@ export async function fetchExternalCornersSamples(
             ...(parsed.shotsOnTargetFor !== null ? { shotsOnTargetFor: parsed.shotsOnTargetFor } : {}),
             ...(parsed.shotsOnTargetAgainst !== null ? { shotsOnTargetAgainst: parsed.shotsOnTargetAgainst } : {}),
             ...(parsed.yellowCardsFor !== null ? { yellowCardsFor: parsed.yellowCardsFor } : {}),
-            ...(parsed.yellowCardsAgainst !== null ? { yellowCardsAgainst: parsed.yellowCardsAgainst } : {})
+            ...(parsed.yellowCardsAgainst !== null ? { yellowCardsAgainst: parsed.yellowCardsAgainst } : {}),
+            ...(parsed.possessionPctFor !== null ? { possessionPctFor: parsed.possessionPctFor } : {}),
+            ...(parsed.possessionPctAgainst !== null ? { possessionPctAgainst: parsed.possessionPctAgainst } : {})
           });
         }
 
@@ -4831,8 +4890,20 @@ export function computeCornersAnalysis(
   const shotsStat = buildSecondaryPoisson('shots', 'Tirs', 'shotsFor', 'shotsAgainst', [19.5, 22.5, 24.5, 26.5, 28.5], 45);
   const sotStat = buildSecondaryPoisson('shotsOnTarget', 'Tirs cadrés', 'shotsOnTargetFor', 'shotsOnTargetAgainst', [6.5, 7.5, 8.5, 9.5, 10.5], 30);
   const ycStat = buildSecondaryPoisson('yellowCards', 'Cartons jaunes', 'yellowCardsFor', 'yellowCardsAgainst', [2.5, 3.5, 4.5, 5.5], 20);
-  const extraStats = (shotsStat || sotStat || ycStat)
-    ? { shots: shotsStat, shotsOnTarget: sotStat, yellowCards: ycStat }
+  const hPoss = validHome.map((s) => s.possessionPctFor).filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100);
+  const aPoss = validAway.map((s) => s.possessionPctFor).filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100);
+  const possessionStat = (hPoss.length >= 3 && aPoss.length >= 3)
+    ? {
+        available: true,
+        homeAvgPct: Number(avg(hPoss).toFixed(1)),
+        awayAvgPct: Number(avg(aPoss).toFixed(1)),
+        sampleHome: hPoss.length,
+        sampleAway: aPoss.length,
+        source: sourceName
+      }
+    : null;
+  const extraStats = (shotsStat || sotStat || ycStat || possessionStat)
+    ? { shots: shotsStat, shotsOnTarget: sotStat, yellowCards: ycStat, possession: possessionStat }
     : null;
 
   return {
@@ -5049,6 +5120,165 @@ function computeForecastConfidenceScore(params: {
   return { score, label, decision, reasons, isProbability: false };
 }
 
+function buildStatisticalIndicatorsPayload(params: {
+  homeAttack: number;
+  homeDefense: number;
+  awayAttack: number;
+  awayDefense: number;
+  homeStats: TeamFormStats;
+  awayStats: TeamFormStats;
+  hasRealHT: boolean;
+  maxAgeDays: number | null;
+  opponentStrength?: {
+    homeOpponentsAnalyzed: number;
+    awayOpponentsAnalyzed: number;
+    homeAttackSosFactor: number;
+    homeDefenseSosFactor: number;
+    awayAttackSosFactor: number;
+    awayDefenseSosFactor: number;
+  } | null;
+  cornersData?: any;
+}) {
+  const { homeAttack, homeDefense, awayAttack, awayDefense, homeStats, awayStats, hasRealHT, maxAgeDays, opponentStrength, cornersData } = params;
+  const extra = cornersData?.extraStats ?? null;
+  const extSource = cornersData?.source || 'API-Football V3';
+  const shots = extra?.shots ?? null;
+  const sot = extra?.shotsOnTarget ?? null;
+  const yc = extra?.yellowCards ?? null;
+  const poss = extra?.possession?.available ? extra.possession : null;
+
+  return {
+    attack: {
+      label: 'Attaque',
+      available: true,
+      statusLabel: 'DISPONIBLE',
+      source: 'football-data.org V4 (BP officiels)',
+      homeValue: `${homeAttack}/100 (${homeStats.avgGoalsForRaw.toFixed(2)} BP/m)`,
+      awayValue: `${awayAttack}/100 (${awayStats.avgGoalsForRaw.toFixed(2)} BP/m)`,
+      homeScore: homeAttack,
+      awayScore: awayAttack
+    },
+    defense: {
+      label: 'Défense',
+      available: true,
+      statusLabel: 'DISPONIBLE',
+      source: 'football-data.org V4 (BC officiels)',
+      homeValue: `${homeDefense}/100 (${homeStats.avgGoalsAgainstRaw.toFixed(2)} BC/m)`,
+      awayValue: `${awayDefense}/100 (${awayStats.avgGoalsAgainstRaw.toFixed(2)} BC/m)`,
+      homeScore: homeDefense,
+      awayScore: awayDefense
+    },
+    recentForm: {
+      label: 'Forme récente',
+      available: true,
+      statusLabel: 'DISPONIBLE',
+      source: 'football-data.org V4 (5 derniers matchs terminés)',
+      homeValue: `${homeStats.formString || '-'} (${homeStats.wins * 3 + homeStats.draws} pts / ${homeStats.matchesCount}M)`,
+      awayValue: `${awayStats.formString || '-'} (${awayStats.wins * 3 + awayStats.draws} pts / ${awayStats.matchesCount}M)`
+    },
+    opponentStrength: {
+      label: 'Force des adversaires',
+      available: Boolean(opponentStrength),
+      statusLabel: opponentStrength ? 'DISPONIBLE' : 'DONNÉES INDISPONIBLES',
+      source: 'football-data.org V4 (SOS)',
+      homeValue: opponentStrength
+        ? `Att ×${opponentStrength.homeAttackSosFactor} / Déf ×${opponentStrength.homeDefenseSosFactor} (${opponentStrength.homeOpponentsAnalyzed} adv.)`
+        : 'DONNÉES INDISPONIBLES',
+      awayValue: opponentStrength
+        ? `Att ×${opponentStrength.awayAttackSosFactor} / Déf ×${opponentStrength.awayDefenseSosFactor} (${opponentStrength.awayOpponentsAnalyzed} adv.)`
+        : 'DONNÉES INDISPONIBLES'
+    },
+    shots: {
+      label: 'Tirs',
+      available: Boolean(shots),
+      statusLabel: shots ? 'DISPONIBLE' : 'DONNÉES INDISPONIBLES',
+      source: extSource,
+      homeValue: shots ? `${shots.teamAverages.home.avgFor}/m (${shots.sampleHome}M)` : 'DONNÉES INDISPONIBLES',
+      awayValue: shots ? `${shots.teamAverages.away.avgFor}/m (${shots.sampleAway}M)` : 'DONNÉES INDISPONIBLES'
+    },
+    shotsOnTarget: {
+      label: 'Tirs cadrés',
+      available: Boolean(sot),
+      statusLabel: sot ? 'DISPONIBLE' : 'DONNÉES INDISPONIBLES',
+      source: extSource,
+      homeValue: sot ? `${sot.teamAverages.home.avgFor}/m (${sot.sampleHome}M)` : 'DONNÉES INDISPONIBLES',
+      awayValue: sot ? `${sot.teamAverages.away.avgFor}/m (${sot.sampleAway}M)` : 'DONNÉES INDISPONIBLES'
+    },
+    yellowCards: {
+      label: 'Cartons jaunes',
+      available: Boolean(yc),
+      statusLabel: yc ? 'DISPONIBLE' : 'DONNÉES INDISPONIBLES',
+      source: extSource,
+      homeValue: yc ? `${yc.teamAverages.home.avgFor}/m (${yc.sampleHome}M)` : 'DONNÉES INDISPONIBLES',
+      awayValue: yc ? `${yc.teamAverages.away.avgFor}/m (${yc.sampleAway}M)` : 'DONNÉES INDISPONIBLES'
+    },
+    possession: {
+      label: 'Possession',
+      available: Boolean(poss),
+      statusLabel: poss ? 'DISPONIBLE' : 'DONNÉES INDISPONIBLES',
+      source: extSource,
+      homeValue: poss ? `${poss.homeAvgPct}% (${poss.sampleHome}M)` : 'DONNÉES INDISPONIBLES',
+      awayValue: poss ? `${poss.awayAvgPct}% (${poss.sampleAway}M)` : 'DONNÉES INDISPONIBLES'
+    },
+    historyQuality: {
+      label: 'Qualité & quantité de l’historique',
+      available: true,
+      statusLabel: Math.min(homeStats.matchesCount, awayStats.matchesCount) >= 5 ? 'COMPLET' : 'PARTIEL',
+      source: 'football-data.org V4',
+      homeValue: `${homeStats.matchesCount}/5M (1H: ${homeStats.halfTimeMatchesCount}M)`,
+      awayValue: `${awayStats.matchesCount}/5M (1H: ${awayStats.halfTimeMatchesCount}M)`,
+      maxAgeDays: maxAgeDays ?? null,
+      hasOfficialHalfTime: hasRealHT
+    }
+  };
+}
+
+function syncStatisticalIndicatorsFromCorners(analysis: any) {
+  if (!analysis || !analysis.statisticalIndicators || !analysis.cornersData) return;
+  const extra = analysis.cornersData.extraStats ?? null;
+  const extSource = analysis.cornersData.source || 'API-Football V3';
+  if (extra?.shots) {
+    analysis.statisticalIndicators.shots = {
+      label: 'Tirs',
+      available: true,
+      statusLabel: 'DISPONIBLE',
+      source: extSource,
+      homeValue: `${extra.shots.teamAverages.home.avgFor}/m (${extra.shots.sampleHome}M)`,
+      awayValue: `${extra.shots.teamAverages.away.avgFor}/m (${extra.shots.sampleAway}M)`
+    };
+  }
+  if (extra?.shotsOnTarget) {
+    analysis.statisticalIndicators.shotsOnTarget = {
+      label: 'Tirs cadrés',
+      available: true,
+      statusLabel: 'DISPONIBLE',
+      source: extSource,
+      homeValue: `${extra.shotsOnTarget.teamAverages.home.avgFor}/m (${extra.shotsOnTarget.sampleHome}M)`,
+      awayValue: `${extra.shotsOnTarget.teamAverages.away.avgFor}/m (${extra.shotsOnTarget.sampleAway}M)`
+    };
+  }
+  if (extra?.yellowCards) {
+    analysis.statisticalIndicators.yellowCards = {
+      label: 'Cartons jaunes',
+      available: true,
+      statusLabel: 'DISPONIBLE',
+      source: extSource,
+      homeValue: `${extra.yellowCards.teamAverages.home.avgFor}/m (${extra.yellowCards.sampleHome}M)`,
+      awayValue: `${extra.yellowCards.teamAverages.away.avgFor}/m (${extra.yellowCards.sampleAway}M)`
+    };
+  }
+  if (extra?.possession?.available) {
+    analysis.statisticalIndicators.possession = {
+      label: 'Possession',
+      available: true,
+      statusLabel: 'DISPONIBLE',
+      source: extSource,
+      homeValue: `${extra.possession.homeAvgPct}% (${extra.possession.sampleHome}M)`,
+      awayValue: `${extra.possession.awayAvgPct}% (${extra.possession.sampleAway}M)`
+    };
+  }
+}
+
 /**
  * Calcule une analyse statistique par loi de Poisson STRICTEMENT à partir des 5 derniers matchs terminés réels.
  * ZÉRO DONNÉE INVENTÉE : si les données sont insuffisantes (< 2 matchs terminés par équipe),
@@ -5111,6 +5341,7 @@ export function generateStatisticalAnalysis(
         recentStats: null,
         probabilities: null,
         exactScores: [],
+        handicapAnalysis: null,
         sourceNote: 'Données insuffisantes : les scores officiels de première mi-temps (score.halfTime) sont indisponibles. Aucune statistique fabriquée à partir des scores finaux.'
       },
       reason: `Données insuffisantes pour cette analyse (${homeStats.matchesCount}/5 match(s) terminé(s) pour ${homeName}, ${awayStats.matchesCount}/5 pour ${awayName}). Aucune statistique ni pronostic inventé.`,
@@ -5325,6 +5556,7 @@ export function generateStatisticalAnalysis(
       totalCheckPct: number;
     } | null;
     exactScores: Array<{ score: string; probability: string; rawProbability: number; label: string }>;
+    handicapAnalysis?: any | null;
     sourceNote: string;
   };
 
@@ -5430,6 +5662,7 @@ export function generateStatisticalAnalysis(
         totalCheckPct: htDc.probabilitySumCheck
       },
       exactScores: htExactScores,
+      handicapAnalysis: v2Engine.halfTimeHandicapAnalysis,
       sourceNote: `Moteur unifié Dixon-Coles (${htDc.gridDimensions}) calculé uniquement sur les scores officiels de 1ère mi-temps (score.halfTime football-data.org V4 : ${homeStats.halfTimeMatchesCount}M Dom / ${awayStats.halfTimeMatchesCount}M Ext) — jamais à partir des scores finaux.`
     };
   } else {
@@ -5445,6 +5678,7 @@ export function generateStatisticalAnalysis(
       recentStats: null,
       probabilities: null,
       exactScores: [],
+      handicapAnalysis: null,
       sourceNote: 'Données insuffisantes : les scores officiels de première mi-temps (score.halfTime) sont indisponibles (< 2 matchs valides par équipe). Aucune statistique fabriquée à partir des scores finaux.'
     };
   }
@@ -5523,8 +5757,44 @@ export function generateStatisticalAnalysis(
     { key: 'under_4_5', label: 'Moins de 4.5 buts', line: 4.5, side: 'UNDER' as const, probabilityPct: dc.overUnderLines[4].underPct }
   ];
 
-  const effectiveTier = forecastConfidence.decision === 'PASSER' ? 'PASSER' : engineV4.confidence.tier;
-  const effectiveTierV5 = forecastConfidence.decision === 'PASSER' ? 'PASSER' : engineV5.confidence.tier;
+  // Vérification de cohérence mathématique stricte : bloque tout pronostic incohérent
+  const consistencyIssues: string[] = [];
+  if (!Number.isFinite(lambdaHomeRaw) || !Number.isFinite(lambdaAwayRaw) || lambdaHomeRaw < 0 || lambdaAwayRaw < 0) {
+    consistencyIssues.push('Paramètres λ invalides ou négatifs.');
+  }
+  if (Math.abs(dc.probabilitySumCheck - 100) > 0.2) {
+    consistencyIssues.push(`Somme 1/N/2 hors tolérance (${dc.probabilitySumCheck}%).`);
+  }
+  if (Math.abs(dc.bttsPct + dc.bttsNoPct - 100) > 0.2) {
+    consistencyIssues.push(`Somme BTTS hors tolérance (${(dc.bttsPct + dc.bttsNoPct).toFixed(1)}%).`);
+  }
+  if (Math.abs(dc.normalizedSumCheckPct - 100) > 0.2) {
+    consistencyIssues.push(`Masse de la grille normalisée hors tolérance (${dc.normalizedSumCheckPct}%).`);
+  }
+  for (const ou of dc.overUnderLines) {
+    if (Math.abs(ou.overPct + ou.underPct - 100) > 0.2) {
+      consistencyIssues.push(`Somme Plus/Moins ${ou.line} hors tolérance.`);
+      break;
+    }
+  }
+  if (hasRealHT && lambdaHTHome !== null && lambdaHTAway !== null) {
+    if (lambdaHTHome > lambdaHomeRaw + 0.35 || lambdaHTAway > lambdaAwayRaw + 0.35) {
+      consistencyIssues.push('Écart atypique : λ 1ère MT supérieur à λ temps plein.');
+    }
+  }
+  const consistencyCheck = {
+    isConsistent: consistencyIssues.length === 0,
+    isBlocked: consistencyIssues.length > 0,
+    issues: consistencyIssues,
+    blockedReason: consistencyIssues.length > 0
+      ? `Pronostic bloqué pour incohérence statistique : ${consistencyIssues.join(' ')}`
+      : null,
+    checksPerformed: ['λ>=0 & finis', 'Σ(1/N/2)=100%', 'Σ(Plus/Moins)=100%', 'Σ(BTTS)=100%', 'Grille normalisée', 'Cohérence 1H vs FT']
+  };
+
+  const finalDecision: 'JOUABLE' | 'PRUDENT' | 'PASSER' = consistencyCheck.isBlocked ? 'PASSER' : forecastConfidence.decision;
+  const effectiveTier = finalDecision === 'PASSER' ? 'PASSER' : engineV4.confidence.tier;
+  const effectiveTierV5 = finalDecision === 'PASSER' ? 'PASSER' : engineV5.confidence.tier;
 
   const qualityIndicators = {
     dataQuality: {
@@ -5541,13 +5811,14 @@ export function generateStatisticalAnalysis(
       explanation: 'Mesure uniquement la disponibilité, le volume et la fraîcheur des données officielles (jamais une probabilité de victoire).'
     },
     forecastConfidence: {
-      score: forecastConfidence.score,
-      label: forecastConfidence.label,
-      decision: forecastConfidence.decision,
-      reasons: forecastConfidence.reasons,
+      score: consistencyCheck.isBlocked ? 0 : forecastConfidence.score,
+      label: consistencyCheck.isBlocked ? 'BLOQUÉ — Données incohérentes' : forecastConfidence.label,
+      decision: finalDecision,
+      reasons: consistencyCheck.isBlocked ? consistencyCheck.issues : forecastConfidence.reasons,
       isProbability: false,
       explanation: 'Solidité estimée du pronostic selon le volume historique, la dispersion des buts, la netteté 1N2 et les données manquantes (distinct de la qualité des données).'
     },
+    consistencyCheck,
     statisticalProbability: {
       topOutcome1N2: top1X2Outcome,
       topOutcome1N2Pct: top1X2Pct,
@@ -5561,15 +5832,31 @@ export function generateStatisticalAnalysis(
     modelConfidence: {
       tier: effectiveTier,
       tierV5: effectiveTierV5,
-      decision: forecastConfidence.decision,
-      sampleWarning: !hasComplete5History
-        ? `Historique partiel (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext) : confiance abaissée${forecastConfidence.decision === 'PASSER' ? ' — verdict PASSER' : ''}.`
-        : forecastConfidence.decision === 'PASSER'
-          ? `Signal trop incertain — verdict PASSER.`
-          : null,
+      decision: finalDecision,
+      sampleWarning: consistencyCheck.isBlocked
+        ? consistencyCheck.blockedReason
+        : !hasComplete5History
+          ? `Historique partiel (${homeStats.matchesCount}/5 Dom, ${awayStats.matchesCount}/5 Ext) : confiance abaissée${finalDecision === 'PASSER' ? ' — verdict PASSER' : ''}.`
+          : finalDecision === 'PASSER'
+            ? `Signal trop incertain — verdict PASSER.`
+            : null,
       explanation: 'Niveau de fiabilité structurelle du modèle selon le volume historique et la cohérence statistique.'
     }
   };
+
+  const defaultCornersData = computeCornersAnalysis([], [], 'football-data.org API V4');
+  const statisticalIndicators = buildStatisticalIndicatorsPayload({
+    homeAttack,
+    homeDefense,
+    awayAttack,
+    awayDefense,
+    homeStats,
+    awayStats,
+    hasRealHT,
+    maxAgeDays: confidenceIndex.maxAgeDays,
+    opponentStrength: v2Engine.opponentStrength ?? null,
+    cornersData: defaultCornersData
+  });
 
   const baseResult: any = {
     matchId: match.id,
@@ -5579,7 +5866,9 @@ export function generateStatisticalAnalysis(
     utcDate: match.utcDate,
     source: 'football-data.org V4',
     updatedAtUtc,
-    decision: forecastConfidence.decision,
+    decision: finalDecision,
+    consistencyCheck,
+    statisticalIndicators,
     engineVersion: ENGINE_V2_VERSION,
     engineV3Version: ENGINE_V3_VERSION,
     engineV4Version: ENGINE_V4_VERSION,
@@ -5693,23 +5982,27 @@ export function generateStatisticalAnalysis(
       mostLikelyGoalsRange: dc.mostLikelyGoalsRange,
       mostLikelyGoalsRangePct: `${dc.mostLikelyGoalsRangePct}%`,
       overUnderLines: dc.overUnderLines,
+      homeTeamTotal: v2Engine.teamTotals.home,
+      awayTeamTotal: v2Engine.teamTotals.away,
       requestedMarkets: requestedGoalMarkets
     },
-    cornersData: computeCornersAnalysis([], [], 'football-data.org API V4'),
+    cornersData: defaultCornersData,
     confidence: {
       percentage: confidenceIndex.score,
       rawPercentageBeforeCap: confidenceIndex.rawScoreBeforeCap,
       capApplied: confidenceIndex.capApplied,
-      forecastPercentage: forecastConfidence.score,
-      decision: forecastConfidence.decision,
+      forecastPercentage: consistencyCheck.isBlocked ? 0 : forecastConfidence.score,
+      decision: finalDecision,
+      isBlocked: consistencyCheck.isBlocked,
+      blockedReason: consistencyCheck.blockedReason,
       stars: `${(confidenceIndex.score / 20).toFixed(1)}/5`,
       isProbability: false,
-      label: confidenceIndex.label,
+      label: consistencyCheck.isBlocked ? 'Données incohérentes — bloqué' : confidenceIndex.label,
       maxAgeDays: confidenceIndex.maxAgeDays,
       breakdown: confidenceIndex.breakdown,
       formula: confidenceIndex.formula,
       motto: 'LA CONFIANCE RESTE',
-      disclaimer: `Qualité données ${confidenceIndex.score}/100 (${confidenceIndex.label}) • Confiance pronostic ${forecastConfidence.score}/100 (${forecastConfidence.decision}) — jamais une probabilité de victoire. Source unique Poisson + Dixon-Coles (grille ${dc.gridDimensions}, masse ${dc.probabilityMassCapturedPct}%, ρ=${dc.rho}, 1+N+2 = ${dc.probabilitySumCheck}%).`
+      disclaimer: `Qualité données ${confidenceIndex.score}/100 (${confidenceIndex.label}) • Confiance pronostic ${consistencyCheck.isBlocked ? 0 : forecastConfidence.score}/100 (${finalDecision}) — jamais une probabilité de victoire. Source unique Poisson + Dixon-Coles (grille ${dc.gridDimensions}, masse ${dc.probabilityMassCapturedPct}%, ρ=${dc.rho}, 1+N+2 = ${dc.probabilitySumCheck}%).`
     }
   };
   baseResult.vipPicks = buildVipMarketPicksForAnalysis(baseResult);
@@ -7153,6 +7446,7 @@ export async function analyzeCustomMatchup(
           reasonCode: extCorners.reasonCode,
           teamResolution: extCorners.teamResolution
         });
+        syncStatisticalIndicatorsFromCorners(analysis);
       }
     } catch {
       // Garde l'état DONNÉES INDISPONIBLES sans jamais bloquer l'analyse buts Poisson
@@ -7333,6 +7627,7 @@ async function tryCustomMatchupViaApiFootball(
         reasonCode: extCorners.reasonCode,
         teamResolution: extCorners.teamResolution
       });
+      syncStatisticalIndicatorsFromCorners(analysis);
     }
   } catch {
     // Garde DONNÉES INDISPONIBLES si corners indisponibles

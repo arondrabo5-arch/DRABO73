@@ -748,7 +748,7 @@ app.get('/api/status', async (req, res) => {
       app: 'DRABO73 VIP PRONOS',
       application: 'DRABO73 VIP PRONOS',
       slogan: 'LA CONFIANCE RESTE',
-      version: '4.0.6',
+      version: '4.0.7',
       server: 'server.ts',
       backendEntry: 'server.ts',
       entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
@@ -834,6 +834,13 @@ function resolveFrontendBuildPath(): string {
   return path.resolve(__dirname, 'dist');
 }
 
+let renderWarmUpState: 'idle' | 'warming' | 'ready' | 'error' = 'idle';
+let renderWarmUpLastCompletedAt: string | null = null;
+let renderWarmUpCounts: { competitions: number | null; upcomingMatches: number | null } = {
+  competitions: null,
+  upcomingMatches: null
+};
+
 app.get('/api/health', (_req, res) => {
   const activeDist = resolveFrontendBuildPath();
   const frontendBuilt = fs.existsSync(path.join(activeDist, 'index.html'));
@@ -845,7 +852,7 @@ app.get('/api/health', (_req, res) => {
     app: 'DRABO73 VIP PRONOS',
     application: 'DRABO73 VIP PRONOS',
     slogan: 'LA CONFIANCE RESTE',
-    version: '4.0.6',
+    version: '4.0.7',
     backendEntry: 'server.ts',
     entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
     server: 'server.ts',
@@ -857,6 +864,9 @@ app.get('/api/health', (_req, res) => {
     ...authMeta,
     uptimeSeconds: Math.round(process.uptime()),
     serverTime: new Date().toISOString(),
+    warmUpState: renderWarmUpState,
+    warmUpLastCompletedAt: renderWarmUpLastCompletedAt,
+    warmUpCounts: renderWarmUpCounts,
     frontendBuilt,
     frontendPath: path.relative(__dirname, activeDist) || 'dist',
     routes: [
@@ -3849,8 +3859,8 @@ app.post('/api/github/sync', async (req, res) => {
     typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
       ? req.body.commitMessage.trim().slice(0, 200)
       : isAndroidRepo
-        ? 'DRABO73-ANDROID V4.0.6 — 69 fichiers (versionCode 16), moteur unifié Dixon-Coles 100%, verdict PASSER'
-        : 'DRABO73 V4.0.6 — Moteur unifié Poisson/Dixon-Coles (1+N+2 = 100,0%), grille adaptative unifiée & verdict PASSER';
+        ? 'DRABO73-ANDROID V4.0.7 — 69 fichiers (versionCode 17), réveil Render Free, délais adaptés, Handicap & 1H'
+        : 'DRABO73 V4.0.7 — Réveil Render Free, préchauffage cache, délais progressifs, Handicap & 13 compétitions';
   try {
     const result = await syncProjectToGitHub(session.accessToken, {
       owner: DEFAULT_GITHUB_OWNER,
@@ -3927,6 +3937,9 @@ app.get('/DRABO73_V4_SERVER_WEB_COMPLET.zip', (_req, res) =>
 );
 app.get('/DRABO73_Render_Full_Deploy_FINAL.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-SERVEUR-WEB-V4.0.0.zip', ['DRABO73_V4_SERVER_WEB_COMPLET.zip', 'DRABO73_Render_Full_Deploy_FINAL.zip'])
+);
+app.get('/DRABO73-ANDROID-V4.0.7.zip', (_req, res) =>
+  serveZipArchive(res, 'DRABO73-ANDROID-V4.0.7.zip', ['DRABO73-ANDROID-V4.0.6.zip', 'DRABO73-ANDROID-V4.0.5.zip', 'DRABO73-ANDROID-V4.0.4.zip'])
 );
 app.get('/DRABO73-ANDROID-V4.0.6.zip', (_req, res) =>
   serveZipArchive(res, 'DRABO73-ANDROID-V4.0.6.zip', ['DRABO73-ANDROID-V4.0.5.zip', 'DRABO73-ANDROID-V4.0.4.zip', 'DRABO73-ANDROID-V4.0.3.zip'])
@@ -4041,9 +4054,35 @@ async function startServer() {
   }
 
   app.listen(PORT, () => {
-    console.log(`[DRABO73 VIP PRONOS V4.0.6] Serveur actif sur le port ${PORT}`);
+    console.log(`[DRABO73 VIP PRONOS V4.0.7] Serveur actif sur le port ${PORT}`);
     console.log(`[DRABO73 VIP PRONOS] Slogan : LA CONFIANCE RESTE`);
     console.log(`[DRABO73 VIP PRONOS] Serveur Render : https://drabo73-we6c.onrender.com`);
+    // Préchauffage non bloquant du cache Render Free (uniquement si une clé API serveur est configurée)
+    const hasFootballKey = Boolean(
+      (process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_TOKEN || process.env.FOOTBALL_TOKEN || '').trim()
+    );
+    if (hasFootballKey && process.env.DISABLE_STARTUP_WARMUP !== '1') {
+      renderWarmUpState = 'warming';
+      setTimeout(() => {
+        Promise.allSettled([
+          footballService.getAccessibleCompetitions({ bypassCache: false }),
+          footballService.getUpcomingMatches({ days: 10 })
+        ]).then(([compsRes, upRes]) => {
+          const compCount = compsRes.status === 'fulfilled' && (compsRes.value as any)?.status === 'OK'
+            ? Number((compsRes.value as any)?.totalAccessible ?? (compsRes.value as any)?.competitions?.length ?? 0)
+            : null;
+          const upCount = upRes.status === 'fulfilled' && (upRes.value as any)?.status === 'OK'
+            ? Number((upRes.value as any)?.total ?? (upRes.value as any)?.matches?.length ?? 0)
+            : null;
+          renderWarmUpCounts = { competitions: compCount, upcomingMatches: upCount };
+          renderWarmUpLastCompletedAt = new Date().toISOString();
+          renderWarmUpState = (compCount !== null || upCount !== null) ? 'ready' : 'error';
+          console.log(`[DRABO73] Préchauffage Render terminé : comps=${compCount ?? 'N/D'}, upcoming10j=${upCount ?? 'N/D'}`);
+        }).catch(() => {
+          renderWarmUpState = 'error';
+        });
+      }, 250);
+    }
   });
 }
 

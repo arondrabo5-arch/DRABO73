@@ -49,6 +49,10 @@ export interface AsianHandicapLineResult {
     loss: number;
   };
   summary: string;
+  explanation: string;
+  winRule: string;
+  pushRule: string;
+  lossRule: string;
 }
 
 export interface EuropeanHandicapLineResult {
@@ -66,6 +70,26 @@ export interface EuropeanHandicapLineResult {
     draw: number;
     away: number;
   };
+  explanation: string;
+}
+
+export interface TeamGoalTotalLine {
+  line: number;
+  overPct: number;
+  underPct: number;
+  sumCheckPct: number;
+}
+
+export interface TeamGoalTotalsDistribution {
+  home: {
+    expectedGoals: number;
+    overUnderLines: TeamGoalTotalLine[];
+  };
+  away: {
+    expectedGoals: number;
+    overUnderLines: TeamGoalTotalLine[];
+  };
+  gridDimensions: string;
 }
 
 export interface RecommendedHandicapPick {
@@ -263,6 +287,8 @@ export interface V2ParameterResult {
   dixonColes: DixonColesDistribution;
   halfTimeDixonColes: DixonColesDistribution | null;
   handicapAnalysis: HandicapAnalysisResult;
+  halfTimeHandicapAnalysis: HandicapAnalysisResult | null;
+  teamTotals: TeamGoalTotalsDistribution;
   opponentStrength?: {
     homeOpponentsAnalyzed: number;
     awayOpponentsAnalyzed: number;
@@ -621,11 +647,54 @@ export function computeHandicapAnalysisFromCells(
     const effectiveWinPct = round1(rWin + 0.5 * rHalfWin);
     const expectedSettlementUnit = Number(((rWin + 0.5 * rHalfWin - 0.5 * rHalfLoss - rLoss) / 100).toFixed(4));
     const label = formatHandicapLineLabel(line);
+    const sideName = side === 'home' ? homeTeamName : awayTeamName;
     const parts: string[] = [`Gain ${winPct}%`];
     if (isQuarterLine || halfWinPct > 0) parts.push(`½G ${halfWinPct}%`);
     if (pushPct > 0 || !isQuarterLine) parts.push(`Remb. ${pushPct}%`);
     if (isQuarterLine || halfLossPct > 0) parts.push(`½P ${halfLossPct}%`);
     parts.push(`Perte ${lossPct}%`);
+
+    let winRule = '';
+    let pushRule = '';
+    let lossRule = '';
+    if (line === 0) {
+      winRule = `${sideName} gagne le match.`;
+      pushRule = 'Match nul : mise remboursée.';
+      lossRule = `${sideName} perd le match.`;
+    } else if (!isQuarterLine) {
+      const margin = Math.abs(line);
+      const isWhole = Math.abs(line - Math.round(line)) < 1e-9;
+      if (line < 0) {
+        if (isWhole) {
+          winRule = `${sideName} gagne par ${margin + 1} buts ou plus.`;
+          pushRule = `${sideName} gagne par exactement ${margin} but${margin > 1 ? 's' : ''} : remboursé.`;
+          lossRule = `${sideName} gagne de moins de ${margin} but${margin > 1 ? 's' : ''}, fait nul ou perd.`;
+        } else {
+          const minWin = Math.ceil(margin);
+          winRule = `${sideName} gagne par ${minWin} but${minWin > 1 ? 's' : ''} ou plus.`;
+          pushRule = 'Pas de remboursement (demi-but).';
+          lossRule = `Victoire par moins de ${minWin} but${minWin > 1 ? 's' : ''}, nul ou défaite.`;
+        }
+      } else {
+        if (isWhole) {
+          winRule = `${sideName} gagne, fait nul ou perd par moins de ${margin} but${margin > 1 ? 's' : ''}.`;
+          pushRule = `${sideName} perd par exactement ${margin} but${margin > 1 ? 's' : ''} : remboursé.`;
+          lossRule = `${sideName} perd par ${margin + 1} buts ou plus.`;
+        } else {
+          const maxLoss = Math.floor(margin);
+          winRule = `${sideName} gagne, fait nul ou perd par au plus ${maxLoss} but${maxLoss > 1 ? 's' : ''}.`;
+          pushRule = 'Pas de remboursement (demi-but).';
+          lossRule = `${sideName} perd par ${maxLoss + 1} buts ou plus.`;
+        }
+      }
+    } else {
+      const l1 = formatHandicapLineLabel(line - 0.25);
+      const l2 = formatHandicapLineLabel(line + 0.25);
+      winRule = `Les deux moitiés (${l1} / ${l2}) gagnent.`;
+      pushRule = `Split 50/50 (${l1} et ${l2}) : possible demi-gain ou demi-perte avec moitié remboursée.`;
+      lossRule = `Les deux moitiés (${l1} / ${l2}) perdent.`;
+    }
+    const explanation = `Gagnant : ${winRule} Remboursé : ${pushRule} Perdant : ${lossRule}`;
 
     return {
       line,
@@ -649,6 +718,10 @@ export function computeHandicapAnalysisFromCells(
         loss: round4(rLoss),
       },
       summary: parts.join(' • '),
+      explanation,
+      winRule,
+      pushRule,
+      lossRule,
     };
   };
 
@@ -673,6 +746,11 @@ export function computeHandicapAnalysisFromCells(
     const maxPct = Math.max(homePct, drawPct, awayPct);
     const topOutcome: '1' | 'N' | '2' =
       maxPct === homePct ? '1' : maxPct === awayPct ? '2' : 'N';
+    const marginAbs = Math.abs(line);
+    const explanation =
+      line < 0
+        ? `Handicap virtuel ${label} appliqué à ${homeTeamName} : 1 si victoire par ${marginAbs + 1}+ buts, N si victoire par exactement ${marginAbs} but${marginAbs > 1 ? 's' : ''}, 2 sinon (pas de remboursement).`
+        : `Avantage virtuel ${label} donné à ${homeTeamName} : 1 si victoire, nul ou défaite par ≤${marginAbs - 1} but${marginAbs - 1 > 1 ? 's' : ''}, N si défaite par exactement ${marginAbs} but${marginAbs > 1 ? 's' : ''}, 2 si défaite par ${marginAbs + 1}+ buts.`;
     return {
       line,
       label,
@@ -688,6 +766,7 @@ export function computeHandicapAnalysisFromCells(
         draw: round4(rD),
         away: round4(rA),
       },
+      explanation,
     };
   });
 
@@ -759,6 +838,47 @@ export function computeHandicapAnalysisFromCells(
       'Calculé sur 100 % des cellules normalisées de la distribution exacte des scores. Lignes quart de but (±0.25, ±0.75, ±1.25) décomposées à 50/50 en demi-gain, remboursement et demi-perte.',
     disclaimer:
       'Probabilités mathématiques estimées — aucune cote inventée, aucune promesse de gain.',
+  };
+}
+
+/**
+ * Calcule les totaux de buts individuels Domicile / Extérieur (Plus/Moins 0.5, 1.5, 2.5, 3.5)
+ * directement depuis la grille normalisée des scores (cohérence exacte 100,0 %).
+ */
+export function computeTeamGoalTotalsFromCells(
+  cells: Array<{ home: number; away: number; prob: number }>,
+  gridDimensions: string,
+): TeamGoalTotalsDistribution {
+  const lines = [0.5, 1.5, 2.5, 3.5];
+  let expectedHome = 0;
+  let expectedAway = 0;
+  for (const c of cells) {
+    expectedHome += c.home * c.prob;
+    expectedAway += c.away * c.prob;
+  }
+  const buildLines = (side: 'home' | 'away'): TeamGoalTotalLine[] =>
+    lines.map((line) => {
+      let over = 0;
+      let under = 0;
+      for (const c of cells) {
+        const g = side === 'home' ? c.home : c.away;
+        if (g > line) over += c.prob;
+        else under += c.prob;
+      }
+      const [overPct, underPct] = roundPctGroupExact100([over * 100, under * 100]);
+      return { line, overPct, underPct, sumCheckPct: round1(overPct + underPct) };
+    });
+
+  return {
+    home: {
+      expectedGoals: round4(expectedHome),
+      overUnderLines: buildLines('home'),
+    },
+    away: {
+      expectedGoals: round4(expectedAway),
+      overUnderLines: buildLines('away'),
+    },
+    gridDimensions,
   };
 }
 
@@ -1321,10 +1441,12 @@ export function computeV2MatchParameters(
     : `Profil ${profileLabel} différencié : #1=${top1ScoreStr} (λ=${lambdaHome.toFixed(2)}/${lambdaAway.toFixed(2)}, ρ=${effectiveRho}, entropie Top10=${topScoreEntropyBits} bits).`;
 
   // Première mi-temps pondérée (strictement depuis score.halfTime officiel)
+  const teamTotals = computeTeamGoalTotalsFromCells(fullNormalizedCells, dixonColes.gridDimensions);
   const hasRealHT = homeExt.htMatchesCount10 >= 2 && awayExt.htMatchesCount10 >= 2;
   let lambdaHTHome: number | null = null;
   let lambdaHTAway: number | null = null;
   let halfTimeDixonColes: DixonColesDistribution | null = null;
+  let halfTimeHandicapAnalysis: HandicapAnalysisResult | null = null;
   if (hasRealHT) {
     const htPriorH = leagueBaseline.homeGoalsMean * 0.44;
     const htPriorA = leagueBaseline.awayGoalsMean * 0.44;
@@ -1335,6 +1457,18 @@ export function computeV2MatchParameters(
     lambdaHTHome = round4(clamp((hHtAtt + aHtDef) / 2, 0.1, 2.4));
     lambdaHTAway = round4(clamp((aHtAtt + hHtDef) / 2, 0.08, 2.2));
     halfTimeDixonColes = computeDixonColesDistribution(lambdaHTHome, lambdaHTAway, effectiveRho * 0.6);
+    const { cells: htCells } = buildNormalizedScoreCells(
+      lambdaHTHome,
+      lambdaHTAway,
+      halfTimeDixonColes.rho,
+      halfTimeDixonColes.maxGoalsUsed,
+    );
+    halfTimeHandicapAnalysis = computeHandicapAnalysisFromCells(htCells, {
+      homeTeamName: homeName,
+      awayTeamName: awayName,
+      gridDimensions: halfTimeDixonColes.gridDimensions,
+      rho: halfTimeDixonColes.rho,
+    });
   }
 
   return {
@@ -1361,6 +1495,8 @@ export function computeV2MatchParameters(
     dixonColes,
     halfTimeDixonColes,
     handicapAnalysis,
+    halfTimeHandicapAnalysis,
+    teamTotals,
     opponentStrength: {
       homeOpponentsAnalyzed: homeSos.opponentsAnalyzed,
       awayOpponentsAnalyzed: awaySos.opponentsAnalyzed,

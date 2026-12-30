@@ -1,7 +1,7 @@
 {
   "name": "drabo73-vip-pronos",
   "private": true,
-  "version": "4.0.6",
+  "version": "4.0.7",
   "type": "module",
   "main": "server.ts",
   "scripts": {

@@ -258,6 +258,7 @@ interface MatchAnalysis {
       totalCheckPct?: number;
     } | null;
     exactScores?: Array<{ score: string; probability: string; rawProbability?: number; label: string }>;
+    handicapAnalysis?: MatchAnalysis['handicapAnalysis'] | null;
     sourceNote: string;
   };
   tacticalRatings?: {
@@ -372,6 +373,7 @@ interface MatchAnalysis {
         effectiveWinPct: number;
         expectedSettlementUnit: number;
         summary: string;
+        explanation?: string;
       }>;
       away: Array<{
         line: number;
@@ -388,6 +390,7 @@ interface MatchAnalysis {
         effectiveWinPct: number;
         expectedSettlementUnit: number;
         summary: string;
+        explanation?: string;
       }>;
     };
     european: Array<{
@@ -400,6 +403,7 @@ interface MatchAnalysis {
       sumCheckPct: number;
       topOutcome: '1' | 'N' | '2';
       topOutcomePct: number;
+      explanation?: string;
     }>;
     recommendedPicks: Array<{
       type: 'ASIAN' | 'EUROPEAN';
@@ -439,8 +443,31 @@ interface MatchAnalysis {
     mostLikelyGoalsRange?: string;
     mostLikelyGoalsRangePct?: string;
     overUnderLines?: Array<{ line: number; overPct: number; underPct: number }>;
+    homeTeamTotal?: {
+      expectedGoals: number;
+      overUnderLines: Array<{ line: number; overPct: number; underPct: number; sumCheckPct: number }>;
+    };
+    awayTeamTotal?: {
+      expectedGoals: number;
+      overUnderLines: Array<{ line: number; overPct: number; underPct: number; sumCheckPct: number }>;
+    };
     requestedMarkets?: Array<{ key: string; label: string; line: number; side: 'OVER' | 'UNDER'; probabilityPct: number }>;
   };
+  consistencyCheck?: {
+    isConsistent: boolean;
+    isBlocked: boolean;
+    issues: string[];
+    blockedReason: string | null;
+    checksPerformed: string[];
+  };
+  statisticalIndicators?: Record<string, {
+    label: string;
+    available: boolean;
+    statusLabel: string;
+    source: string;
+    homeValue: string;
+    awayValue: string;
+  }>;
   cornersData: {
     available: boolean;
     insufficientData?: boolean;
@@ -1595,21 +1622,53 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs =
   }
 }
 
-async function fetchWithRetry(url: string, init: RequestInit = {}, timeoutMs = 45000, retryDelayMs = 1000): Promise<Response> {
+async function wakeUpRenderServer(base: string, timeoutMs = 45000): Promise<boolean> {
   try {
-    const first = await fetchWithTimeout(url, init, timeoutMs);
-    if (first.status === 500 || first.status === 502 || first.status === 503 || first.status === 504) {
-      await new Promise((r) => window.setTimeout(r, retryDelayMs));
-      return await fetchWithTimeout(url, init, timeoutMs);
-    }
-    return first;
-  } catch (firstErr: any) {
-    if (String(firstErr?.message || '').includes('Délai d\'attente dépassé')) {
-      throw firstErr;
-    }
-    await new Promise((r) => window.setTimeout(r, retryDelayMs));
-    return await fetchWithTimeout(url, init, timeoutMs);
+    const res = await fetchWithTimeout(
+      `${base}/api/health`,
+      { headers: { Accept: 'application/json' }, cache: 'no-store' },
+      timeoutMs
+    );
+    return res.ok;
+  } catch {
+    return false;
   }
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 45000,
+  retryDelayMs = 1200,
+  maxAttempts = 2,
+  onRetry?: (attempt: number, maxAttempts: number, reason: string) => void
+): Promise<Response> {
+  let lastError: any = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, init, attempt === 1 ? timeoutMs : Math.min(60000, timeoutMs + 10000));
+      const isTransientStatus = res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504;
+      if (isTransientStatus && attempt < maxAttempts) {
+        onRetry?.(attempt + 1, maxAttempts, `HTTP ${res.status}`);
+        await new Promise((r) => window.setTimeout(r, retryDelayMs * attempt));
+        continue;
+      }
+      return res;
+    } catch (err: any) {
+      lastError = err;
+      const msg = String(err?.message || '');
+      const isRetryable =
+        /Délai d'attente dépassé|Connexion réseau|CORS|fetch failed|NetworkError|Load failed/i.test(msg) ||
+        err?.name === 'AbortError' ||
+        err?.name === 'TypeError';
+      if (!isRetryable || attempt >= maxAttempts) {
+        throw err;
+      }
+      onRetry?.(attempt + 1, maxAttempts, msg || 'timeout');
+      await new Promise((r) => window.setTimeout(r, retryDelayMs * attempt));
+    }
+  }
+  throw lastError || new Error('Échec de connexion après plusieurs tentatives');
 }
 
 async function safeParseApiJsonResponse(
@@ -2175,6 +2234,8 @@ export default function App() {
     continentCoverage: Array<{ continent: string; competitionsCount: number; matchesCount: number; accessible: boolean }>;
     disclaimer?: string;
   } | null>(null);
+  const [competitionsLoadState, setCompetitionsLoadState] = useState<'loading' | 'ok' | 'error'>('loading');
+  const [renderWakeMessage, setRenderWakeMessage] = useState<string | null>(null);
   const [serverTodayOuagaKey, setServerTodayOuagaKey] = useState<string>(() => getTodayOuagaDateKey());
   const hasManualDateFilterRef = useRef<boolean>(false);
   const selectDateTab = (val: string) => {
@@ -2923,6 +2984,8 @@ export default function App() {
       setIsLoadingMatches(true);
       setMatchesError(null);
       setHistoryError(null);
+      setRenderWakeMessage('Vérification des données en cours…');
+      if (!worldCompetitionsCatalog) setCompetitionsLoadState('loading');
       const activeTarget = IS_HOSTED_ON_RENDER ? 'render' : (targetOverride || apiTargetRef.current);
       const renderBase = customUrlOverride ? sanitizeServerUrl(customUrlOverride) : activeRenderUrlRef.current;
       const base = IS_HOSTED_ON_RENDER ? '' : (activeTarget === 'render' ? renderBase : '');
@@ -2982,19 +3045,67 @@ export default function App() {
         const upcomingParams = new URLSearchParams({ days: '10' });
         if (forceRefresh) upcomingParams.set('refresh', '1');
         const compsUrl = forceRefresh ? `${base}/api/competitions?refresh=1` : `${base}/api/competitions`;
+
+        // Chargement progressif : réveil Render Free + 3 tentatives bornées sur /api/matches/upcoming?days=10
+        const fetchUpcomingWithWakeUp = async (): Promise<Response> => {
+          try {
+            return await fetchWithRetry(
+              `${base}/api/matches/upcoming?${upcomingParams.toString()}`,
+              { headers: { Accept: 'application/json' } },
+              45000,
+              1200,
+              3,
+              (nextAttempt, maxAtt, reason) => {
+                if (loadGen === matchesLoadGenRef.current) {
+                  setRenderWakeMessage(
+                    `Réveil du serveur Render en cours… Vérification des données en cours (tentative ${nextAttempt}/${maxAtt} • ${reason.slice(0, 48)})`
+                  );
+                }
+              }
+            );
+          } catch (firstErr) {
+            if (loadGen === matchesLoadGenRef.current) {
+              setRenderWakeMessage('Réveil du serveur Render en cours… Nouvelle tentative de vérification des données.');
+            }
+            await wakeUpRenderServer(base, 45000);
+            return await fetchWithTimeout(
+              `${base}/api/matches/upcoming?${upcomingParams.toString()}`,
+              { headers: { Accept: 'application/json' } },
+              55000
+            ).catch(() => {
+              throw firstErr;
+            });
+          }
+        };
+
+        const todayPromise = fetchWithRetry(
+          `${base}/api/matches?${todayParamsInitial.toString()}`,
+          { headers: { Accept: 'application/json' } },
+          30000,
+          1000,
+          2
+        ).then(async (res) => {
+          // Affichage progressif immédiat des matchs du jour dès réponse
+          if (res.ok && loadGen === matchesLoadGenRef.current) {
+            try {
+              const cloned = res.clone();
+              const parsed = await safeParseApiJsonResponse(cloned, '/api/matches');
+              const j = parsed.ok ? parsed.data : null;
+              if (j && (j.status === 'OK' || j.success === true) && Array.isArray(j.matches)) {
+                const validToday = j.matches.filter(isValidMatchRecord);
+                if (validToday.length > 0) {
+                  setMatches((prev) => (prev.length === 0 ? validToday : mergeDeduplicatedMatches(validToday, prev)));
+                }
+              }
+            } catch {}
+          }
+          return res;
+        });
+
         const [upSettled, todaySettled, compsSettled] = await Promise.allSettled([
-          fetchWithRetry(
-            `${base}/api/matches/upcoming?${upcomingParams.toString()}`,
-            { headers: { Accept: 'application/json' } },
-            35000,
-            800
-          ),
-          fetchWithTimeout(
-            `${base}/api/matches?${todayParamsInitial.toString()}`,
-            { headers: { Accept: 'application/json' } },
-            20000
-          ),
-          fetchWithTimeout(compsUrl, { headers: { Accept: 'application/json' } }, 15000)
+          fetchUpcomingWithWakeUp(),
+          todayPromise,
+          fetchWithRetry(compsUrl, { headers: { Accept: 'application/json' } }, 30000, 1200, 2)
         ]);
         if (loadGen !== matchesLoadGenRef.current) return;
         if (compsSettled.status === 'fulfilled' && compsSettled.value.ok) {
@@ -3008,10 +3119,15 @@ export default function App() {
                 continentCoverage: Array.isArray(cJson.continentCoverage) ? cJson.continentCoverage : [],
                 disclaimer: typeof cJson.disclaimer === 'string' ? cJson.disclaimer : undefined
               });
+              setCompetitionsLoadState('ok');
+            } else {
+              setCompetitionsLoadState((prev) => (worldCompetitionsCatalog ? prev : 'error'));
             }
           } catch {
-            // Catalogue mondial optionnel — ne bloque jamais les matchs
+            setCompetitionsLoadState((prev) => (worldCompetitionsCatalog ? prev : 'error'));
           }
+        } else {
+          setCompetitionsLoadState((prev) => (worldCompetitionsCatalog ? prev : 'error'));
         }
 
         if (upSettled.status === 'fulfilled') {
@@ -3180,6 +3296,7 @@ export default function App() {
         // Débloquer l'affichage principal immédiatement dès réception des matchs (avant l'historique & les analyses en masse)
         if (loadGen === matchesLoadGenRef.current) {
           setIsLoadingMatches(false);
+          setRenderWakeMessage(null);
         }
 
         try {
@@ -3319,6 +3436,7 @@ export default function App() {
       } finally {
         if (loadGen === matchesLoadGenRef.current) {
           setIsLoadingMatches(false);
+          setRenderWakeMessage(null);
         }
         if (inFlightMatchesLoadRef.current === task) {
           inFlightMatchesLoadRef.current = null;
@@ -5273,7 +5391,13 @@ export default function App() {
                             <div className="bg-[#121218] border border-[#2b2416] rounded-xl p-2 space-y-1.5">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-[9px] font-bold text-[#f5d77f] uppercase tracking-wider">
-                                  Couverture mondiale ({worldCompetitionsCatalog?.totalAccessible ?? homeCompOptions.size} compétitions API)
+                                  {worldCompetitionsCatalog
+                                    ? `Couverture mondiale (${worldCompetitionsCatalog.totalAccessible} compétitions API)`
+                                    : homeCompOptions.size > 0
+                                      ? `Couverture mondiale (${homeCompOptions.size} compétitions actives)`
+                                      : competitionsLoadState === 'error'
+                                        ? 'Couverture mondiale — Vérification des données en cours'
+                                        : 'Couverture mondiale — Vérification des données en cours…'}
                                 </span>
                                 {hasActiveGeoFilter && (
                                   <button
@@ -5326,7 +5450,13 @@ export default function App() {
                                           ? 'bg-[#181820] text-gray-200 border-[#2b2516]'
                                           : 'bg-[#111117] text-gray-500 border-[#201c13]'
                                       }`}
-                                      title={active ? `${cont} : ${matchCnt} match(s), ${covCnt} compétition(s)` : `${cont} : 0 compétition accessible sur le plan API actuel`}
+                                      title={
+                                        !worldCompetitionsCatalog && homeCompOptions.size === 0
+                                          ? `${cont} : Vérification des données en cours`
+                                          : active
+                                            ? `${cont} : ${matchCnt} match(s), ${covCnt} compétition(s)`
+                                            : `${cont} : 0 compétition accessible sur le plan API actuel`
+                                      }
                                     >
                                       {WORLD_CONTINENT_SHORT_LABEL[cont] || cont} ({matchCnt})
                                     </button>
@@ -5378,7 +5508,24 @@ export default function App() {
 
                           {/* Matchs Regroupés par Championnat (Logos, Horaires, Scores & Pronostic sous chaque match) */}
                           <section className="space-y-3">
-                            {leagueSections.length === 0 && !isLoadingMatches ? (
+                            {renderWakeMessage && (
+                              <div className="bg-[#1b170e] border border-[#d4af37]/50 rounded-xl px-3 py-2 text-[10px] text-[#f5d77f] flex items-center justify-between gap-2">
+                                <span>⏳ {renderWakeMessage}</span>
+                              </div>
+                            )}
+                            {leagueSections.length === 0 && !isLoadingMatches && matchesError ? (
+                              <div className="bg-[#171212] border border-[#d4af37]/40 rounded-2xl p-4 text-center text-[11px] text-amber-200 space-y-2.5">
+                                <div className="font-bold text-[#f5d77f]">Vérification des données en cours</div>
+                                <div className="text-[10px] text-gray-300 leading-relaxed">{matchesError}</div>
+                                <button
+                                  type="button"
+                                  onClick={() => fetchMatchesAndAnalyses(undefined, false)}
+                                  className="px-3.5 py-1.5 rounded-xl bg-[#d4af37] text-black font-bold text-[10px]"
+                                >
+                                  Réessayer maintenant
+                                </button>
+                              </div>
+                            ) : leagueSections.length === 0 && !isLoadingMatches ? (
                               <div className="space-y-3">
                                 <div className="bg-[#15151c] border border-[#2a2417] rounded-2xl p-4 text-center text-[11px] text-gray-300 space-y-2.5">
                                   <div className="font-bold text-[#f5d77f]">
@@ -6995,6 +7142,30 @@ export default function App() {
                                             </React.Fragment>
                                           ))}
                                         </div>
+                                        {(ge.homeTeamTotal || ge.awayTeamTotal) && (
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                                            {([
+                                              { title: `Total Domicile`, data: ge.homeTeamTotal },
+                                              { title: `Total Extérieur`, data: ge.awayTeamTotal },
+                                            ] as const).map(({ title, data }) => data && (
+                                              <div key={title} className="bg-[#15151c] border border-[#2b2719] rounded p-1.5 space-y-1">
+                                                <div className="flex items-center justify-between text-[8.5px]">
+                                                  <span className="font-bold text-[#f5d77f]">{title}</span>
+                                                  <span className="font-mono text-gray-300">λ={data.expectedGoals.toFixed(2)}</span>
+                                                </div>
+                                                <div className="grid grid-cols-4 gap-1 text-center font-mono text-[7.5px]">
+                                                  {data.overUnderLines.map((tl) => (
+                                                    <div key={`${title}_${tl.line}`} className="bg-[#101016] rounded py-0.5 border border-[#232018]">
+                                                      <div className="text-gray-400">+{tl.line}</div>
+                                                      <div className="text-emerald-300 font-bold">{tl.overPct.toFixed(0)}%</div>
+                                                      <div className="text-amber-200">{tl.underPct.toFixed(0)}%</div>
+                                                    </div>
+                                                  ))}
+                                                </div>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        )}
                                         {(() => {
                                           const yesNum = typeof ge.bttsYesPct === 'number'
                                             ? ge.bttsYesPct
@@ -7189,6 +7360,19 @@ export default function App() {
                                             </tbody>
                                           </table>
                                         </div>
+                                        {(() => {
+                                          const sampleWhole = activeRows.find((r) => r.line === -1);
+                                          const sampleZero = activeRows.find((r) => r.line === 0);
+                                          const sampleHalf = activeRows.find((r) => r.line === -0.5);
+                                          return (sampleWhole?.explanation || sampleZero?.explanation || sampleHalf?.explanation) ? (
+                                            <div className="bg-[#16161d] border border-[#282315] rounded p-1.5 text-[7.5px] text-gray-300 space-y-0.5 leading-snug">
+                                              <div className="font-bold text-[#f5d77f]">Explication des résultats (gagnant / remboursé / perdant) :</div>
+                                              {sampleZero?.explanation && <div>• <strong>AH 0 :</strong> {sampleZero.explanation}</div>}
+                                              {sampleHalf?.explanation && <div>• <strong>AH -0.5 :</strong> {sampleHalf.explanation}</div>}
+                                              {sampleWhole?.explanation && <div>• <strong>AH -1 :</strong> {sampleWhole.explanation}</div>}
+                                            </div>
+                                          ) : null;
+                                        })()}
 
                                         <div className="space-y-1.5 pt-1 border-t border-[#242016]">
                                           <div className="font-bold text-[#f5d77f]">Handicap Européen (-1, -2, +1, +2 • 1 / N / 2)</div>
@@ -7388,6 +7572,25 @@ export default function App() {
                                               </div>
                                             </div>
                                           )}
+                                          {selectedAnalysis.halfTimePrediction.handicapAnalysis?.available && (() => {
+                                            const hthc = selectedAnalysis.halfTimePrediction!.handicapAnalysis!;
+                                            const coreLines = new Set([-1.5, -1, -0.5, 0.5, 1, 1.5]);
+                                            const htAsian = hthc.asian.home.filter((r) => coreLines.has(r.line));
+                                            return (
+                                              <div className="space-y-1 pt-1 border-t border-[#242016]">
+                                                <div className="text-[8px] font-bold text-[#f5d77f]">Handicap 1ère Mi-Temps (scores officiels score.halfTime • Dom.) :</div>
+                                                <div className="grid grid-cols-3 gap-1 text-[7.5px] font-mono">
+                                                  {htAsian.map((r) => (
+                                                    <div key={`ht_ah_${r.line}`} className="bg-[#14141b] border border-[#2b2719] rounded px-1.5 py-0.5 flex items-center justify-between gap-1">
+                                                      <span className="text-white font-bold">{r.label}</span>
+                                                      <span className="text-emerald-300">G {r.winPct.toFixed(0)}%</span>
+                                                      {r.pushPct > 0 && <span className="text-gray-300">R {r.pushPct.toFixed(0)}%</span>}
+                                                    </div>
+                                                  ))}
+                                                </div>
+                                              </div>
+                                            );
+                                          })()}
                                           <div className="text-[8px] text-gray-400 italic">{selectedAnalysis.halfTimePrediction.sourceNote}</div>
                                         </div>
                                       );
@@ -7400,6 +7603,37 @@ export default function App() {
                                   </>
                                 )}
                               </>
+                            )}
+
+                            {selectedAnalysis.consistencyCheck?.isBlocked && (
+                              <div className="bg-rose-950/60 border border-rose-500/60 rounded-lg p-2.5 text-[9px] text-rose-200 space-y-0.5">
+                                <div className="font-black text-rose-300 uppercase tracking-wide">⛔ Pronostic bloqué — Données incohérentes</div>
+                                <div>{selectedAnalysis.consistencyCheck.blockedReason}</div>
+                              </div>
+                            )}
+
+                            {selectedAnalysis.statisticalIndicators && (
+                              <div className="bg-[#111116] p-2.5 rounded-lg border border-[#d4af37]/35 text-[9px] space-y-1.5">
+                                <div className="font-bold text-[#f5d77f] uppercase tracking-wider text-[8.5px]">
+                                  Indicateurs Statistiques &amp; Sources Réelles
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                                  {Object.entries(selectedAnalysis.statisticalIndicators).map(([key, ind]) => (
+                                    <div key={key} className="bg-[#16161d] border border-[#262219] rounded px-2 py-1 space-y-0.5">
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="font-bold text-white text-[8px]">{ind.label}</span>
+                                        <span className={`text-[7px] font-bold px-1 rounded ${ind.available ? 'bg-emerald-950 text-emerald-300' : 'bg-amber-950 text-amber-300'}`}>
+                                          {ind.statusLabel}
+                                        </span>
+                                      </div>
+                                      <div className="text-[7.5px] font-mono text-gray-300">
+                                        Dom : <strong className="text-[#f5d77f]">{ind.homeValue}</strong> • Ext : <strong className="text-[#f5d77f]">{ind.awayValue}</strong>
+                                      </div>
+                                      <div className="text-[7px] text-gray-500 truncate">Source : {ind.source}</div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
                             )}
 
                             <div className="text-[9px] text-gray-400 italic">
