@@ -11,6 +11,7 @@ import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel'
 import { ScreenshotMatchAnalysisPanel } from './components/ScreenshotMatchAnalysisPanel';
 import { FifaEsportsPanel } from './components/FifaEsportsPanel';
 import { BacktestComparisonPanel } from './components/BacktestComparisonPanel';
+import { LaboratoireVipPanel } from './components/LaboratoireVipPanel';
 import {
   Download,
   Smartphone,
@@ -2065,8 +2066,9 @@ export default function App() {
   }, [handleGithubStatusChange]);
 
   // Écran du smartphone DRABO73 (9 fonctionnalités complètes + routage SPA direct)
-  const [phoneScreen, setPhoneScreen] = useState<'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'>(() => {
+  const [phoneScreen, setPhoneScreen] = useState<'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support' | 'lab'>(() => {
     const p = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
+    if (p.startsWith('/lab') || p.startsWith('/laboratoire')) return 'lab';
     if (p.startsWith('/matches') || p.startsWith('/matchs')) return 'matches';
     if (p.startsWith('/analyses')) return 'analyses';
     if (p.startsWith('/pronos')) return 'pronos';
@@ -4425,7 +4427,7 @@ export default function App() {
 
   // Navigation fluide et réactive entre les 9 écrans
   const navigateToPhoneScreen = (
-    targetScreen: 'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support'
+    targetScreen: 'home' | 'matches' | 'analyses' | 'pronos' | 'history' | 'bankroll' | 'vip' | 'settings' | 'support' | 'lab'
   ) => {
     setShowPhoneMenu(false);
     setPhoneScreen(targetScreen);
@@ -4863,6 +4865,12 @@ export default function App() {
                     >
                       9. Support
                     </button>
+                    <button
+                      onClick={() => navigateToPhoneScreen('lab')}
+                      className={`p-2 rounded-lg font-semibold transition-all text-left col-span-2 ${phoneScreen === 'lab' ? 'bg-[#d4af37] text-black font-bold' : 'bg-[#1b170e] text-[#f5d77f] border border-[#d4af37]/30 hover:bg-[#251f12]'}`}
+                    >
+                      10. LABORATOIRE VIP (7 moteurs)
+                    </button>
                   </div>
                 </div>
               </div>
@@ -5024,7 +5032,8 @@ export default function App() {
                           { id: 'history', label: '6. Historique', sub: `${historyMatches.length} terminés` },
                           { id: 'bankroll', label: '7. Bankroll', sub: `${Math.round(stats.totalCapital).toLocaleString('fr-FR')} ${currencyUnit}` },
                           { id: 'settings', label: '8. Paramètres', sub: effectiveTarget === 'render' ? 'Serveur Render' : 'Dev Local' },
-                          { id: 'support', label: '9. Support', sub: 'WhatsApp & Telegram' }
+                          { id: 'support', label: '9. Support', sub: 'WhatsApp & Telegram' },
+                          { id: 'lab', label: '10. Labo VIP', sub: '7 moteurs indépendants' }
                         ] as const).map((item) => (
                           <button
                             key={item.id}
@@ -9349,6 +9358,15 @@ export default function App() {
                           </div>
                         </div>
                       </div>
+                    )}
+
+                    {phoneScreen === 'lab' && (
+                      <LaboratoireVipPanel
+                        apiBaseUrl={effectiveBaseUrl}
+                        selectableMatches={matches.length > 0 ? matches : historyMatches}
+                        initialMatchId={selectedAnalysisMatchId}
+                        targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                      />
                     )}
                   </div>
 

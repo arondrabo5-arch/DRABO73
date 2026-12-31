@@ -12,6 +12,12 @@ import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import * as burkinaFasoService from './services/burkinaFasoService.ts';
 import { extractMatchFromScreenshot } from './server/screenshotAnalyzer.ts';
 import {
+  runSevenEngineLabAnalysis,
+  runMultiEngineBacktest,
+  type RealOddsInput,
+  type RealXgInput,
+} from './services/multiEngineLab.ts';
+import {
   VIP_COUPON_ENGINE_VERSION,
   MAX_AUTO_COUPON_MATCHES,
   buildStrengthenedVipCoupons,
@@ -884,6 +890,9 @@ app.get('/api/health', (_req, res) => {
       '/api/analyses',
       '/api/analyses/custom',
       '/api/analyses/screenshot',
+      '/api/lab/match/:matchId',
+      '/api/lab/analyze',
+      '/api/lab/backtest',
       '/api/custom-analysis',
       '/api/analyses/:matchId',
       '/api/teams/search',
@@ -1548,6 +1557,420 @@ app.post('/api/analyses/screenshot', async (req, res) => {
       success: false,
       error: 'SCREENSHOT_ANALYSIS_ERROR',
       message: err?.message || 'Erreur interne lors de l’analyse de la capture d’écran.',
+    });
+  }
+});
+
+// ================= LABORATOIRE VIP : 7 MOTEURS INDÉPENDANTS, COMPARATEUR & RAPPORT COMBINÉ =================
+const labBacktestCache = new Map<string, { ts: number; payload: any }>();
+const LAB_BACKTEST_CACHE_TTL_MS = 15 * 60 * 1000;
+
+function parseOptionalRealOdds(raw: any): RealOddsInput | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const odd1 = Number(raw.odd1);
+  const oddX = Number(raw.oddX);
+  const odd2 = Number(raw.odd2);
+  if (!Number.isFinite(odd1) || !Number.isFinite(oddX) || !Number.isFinite(odd2)) return null;
+  if (odd1 <= 1.01 || oddX <= 1.01 || odd2 <= 1.01) return null;
+  if (odd1 > 1000 || oddX > 1000 || odd2 > 1000) return null;
+  return {
+    odd1,
+    oddX,
+    odd2,
+    bookmaker: typeof raw.bookmaker === 'string' && raw.bookmaker.trim() ? raw.bookmaker.trim().slice(0, 60) : undefined,
+    capturedAtUtc: typeof raw.capturedAtUtc === 'string' && raw.capturedAtUtc.trim() ? raw.capturedAtUtc.trim().slice(0, 40) : undefined,
+  };
+}
+
+function parseOptionalRealXg(raw: any): RealXgInput | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const homeXgFor = Number(raw.homeXgFor);
+  const homeXgAgainst = Number(raw.homeXgAgainst);
+  const awayXgFor = Number(raw.awayXgFor);
+  const awayXgAgainst = Number(raw.awayXgAgainst);
+  if (
+    !Number.isFinite(homeXgFor) ||
+    !Number.isFinite(homeXgAgainst) ||
+    !Number.isFinite(awayXgFor) ||
+    !Number.isFinite(awayXgAgainst)
+  ) {
+    return null;
+  }
+  if (homeXgFor < 0 || homeXgAgainst < 0 || awayXgFor < 0 || awayXgAgainst < 0) return null;
+  if (homeXgFor > 10 || homeXgAgainst > 10 || awayXgFor > 10 || awayXgAgainst > 10) return null;
+  const sample = raw.matchesSample !== undefined ? Number(raw.matchesSample) : undefined;
+  return {
+    homeXgFor,
+    homeXgAgainst,
+    awayXgFor,
+    awayXgAgainst,
+    matchesSample: sample !== undefined && Number.isFinite(sample) && sample > 0 ? Math.min(200, Math.round(sample)) : undefined,
+    source: typeof raw.source === 'string' && raw.source.trim() ? raw.source.trim().slice(0, 80) : undefined,
+  };
+}
+
+async function collectFinishedMatchesForLab(options: {
+  bypassCache?: boolean;
+  competitionCode?: string | null;
+  competitions?: string[];
+  extraMatches?: any[];
+}): Promise<{ ok: true; matches: any[] } | { ok: false; httpStatus: number; error: string; message: string }> {
+  const bypassCache = Boolean(options.bypassCache);
+  const historyRes: any = await footballService.getHistoryMatches({ bypassCache });
+  if (historyRes?.status === 'ERROR' && !(options.extraMatches && options.extraMatches.length > 0)) {
+    return {
+      ok: false,
+      httpStatus: historyRes.httpStatus || 503,
+      error: historyRes.error || 'HISTORY_UNAVAILABLE',
+      message: historyRes.message || 'Impossible de charger les matchs officiels terminés.',
+    };
+  }
+
+  const combined: any[] = [];
+  const seen = new Set<string>();
+  const pushAll = (arr: any[]) => {
+    for (const m of arr || []) {
+      if (!m || m.status !== 'FINISHED') continue;
+      const key = m.id
+        ? `id:${m.id}`
+        : `${m.utcDate || ''}|${m.homeTeam?.id || m.homeTeam?.name || ''}|${m.awayTeam?.id || m.awayTeam?.name || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(m);
+    }
+  };
+  pushAll(historyRes?.matches || []);
+  pushAll(options.extraMatches || []);
+
+  const requestedComps: string[] = [];
+  if (options.competitionCode) {
+    requestedComps.push(String(options.competitionCode).trim().toUpperCase());
+  }
+  if (Array.isArray(options.competitions)) {
+    for (const c of options.competitions) {
+      const code = String(c || '').trim().toUpperCase();
+      if (code && !requestedComps.includes(code)) requestedComps.push(code);
+    }
+  }
+  if (requestedComps.length === 0) {
+    requestedComps.push('PL', 'PD');
+  }
+
+  let liveCalls = 0;
+  for (const code of requestedComps.slice(0, 3)) {
+    const snap = footballService.getRateLimitSnapshot();
+    if (liveCalls >= 2 || snap.cooldownActive) break;
+    try {
+      const compRes: any = await footballService.fetchCompetitionFinishedMatches(code, { bypassCache });
+      if (compRes?.status === 'OK') {
+        pushAll(compRes.matches || []);
+      }
+      if (!compRes?.cacheHit) liveCalls++;
+    } catch {
+      // Ne jamais faire échouer toute l'analyse si une ligue secondaire est indisponible
+    }
+  }
+
+  return { ok: true, matches: combined };
+}
+
+/**
+ * GET /api/lab/match/:matchId
+ * Analyse multi-moteurs (7 moteurs indépendants + comparateur + rapport final combiné) sur un match officiel.
+ */
+app.get('/api/lab/match/:matchId', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const matchId = String(req.params.matchId || '').trim();
+    if (!footballService.isValidNumericId(matchId)) {
+      return res.status(400).json({
+        status: 'ERROR',
+        success: false,
+        error: 'INVALID_MATCH_ID',
+        message: `Identifiant match invalide (${matchId}). Un entier positif est requis.`,
+      });
+    }
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const matchRes: any = await footballService.getMatchById(matchId, { bypassCache });
+    if (matchRes?.status !== 'OK' || !matchRes.match) {
+      return sendApiError(res, matchRes?.httpStatus || 404, matchRes || {
+        status: 'ERROR',
+        error: 'MATCH_NOT_FOUND',
+        message: `Match #${matchId} introuvable sur football-data.org V4.`,
+      });
+    }
+    const match = matchRes.match;
+    const realOdds = parseOptionalRealOdds({
+      odd1: req.query.odd1,
+      oddX: req.query.oddX,
+      odd2: req.query.odd2,
+      bookmaker: req.query.bookmaker,
+      capturedAtUtc: req.query.capturedAtUtc,
+    });
+    const realXg = parseOptionalRealXg({
+      homeXgFor: req.query.homeXgFor,
+      homeXgAgainst: req.query.homeXgAgainst,
+      awayXgFor: req.query.awayXgFor,
+      awayXgAgainst: req.query.awayXgAgainst,
+      matchesSample: req.query.xgSample,
+      source: req.query.xgSource,
+    });
+    const monteCarloSimsRaw = Number(req.query.sims);
+    const monteCarloSims = Number.isFinite(monteCarloSimsRaw) && monteCarloSimsRaw >= 1000
+      ? Math.min(20000, Math.round(monteCarloSimsRaw))
+      : 10000;
+
+    const hist = await collectFinishedMatchesForLab({
+      bypassCache,
+      competitionCode: match.competition?.code || null,
+    });
+    if (!hist.ok) {
+      return res.status(hist.httpStatus).json({
+        status: 'ERROR',
+        success: false,
+        error: hist.error,
+        message: hist.message,
+      });
+    }
+
+    const lab = runSevenEngineLabAnalysis({
+      match: {
+        id: Number(match.id),
+        utcDate: match.utcDate || null,
+        competition: { code: match.competition?.code || '', name: match.competition?.name || 'Compétition Officielle' },
+        homeTeam: { id: match.homeTeam?.id ? Number(match.homeTeam.id) : null, name: match.homeTeam?.name || '' },
+        awayTeam: { id: match.awayTeam?.id ? Number(match.awayTeam.id) : null, name: match.awayTeam?.name || '' },
+      },
+      finishedHistory: hist.matches,
+      realOdds,
+      realXg,
+      monteCarloSims,
+    });
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      dataSource: 'football-data.org v4',
+      finishedHistoryUsedCount: hist.matches.length,
+      lab,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'LAB_ANALYSIS_ERROR',
+      message: err?.message || 'Erreur lors de l’analyse Laboratoire VIP.',
+    });
+  }
+});
+
+/**
+ * POST /api/lab/analyze
+ * Accepte soit { matchId }, soit { home, away, competitionCode? }, plus realOdds/realXg optionnels réels.
+ */
+app.post('/api/lab/analyze', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const realOdds = parseOptionalRealOdds(body.realOdds);
+    const realXg = parseOptionalRealXg(body.realXg);
+    const monteCarloSimsRaw = Number(body.monteCarloSims);
+    const monteCarloSims = Number.isFinite(monteCarloSimsRaw) && monteCarloSimsRaw >= 1000
+      ? Math.min(20000, Math.round(monteCarloSimsRaw))
+      : 10000;
+    const bypassCache = Boolean(body.refresh);
+
+    let matchPayload: {
+      id?: number | null;
+      utcDate?: string | null;
+      competition?: { code?: string | null; name?: string | null };
+      homeTeam: { id?: number | null; name: string };
+      awayTeam: { id?: number | null; name: string };
+    } | null = null;
+    const extraMatches: any[] = [];
+
+    if (body.matchId !== undefined && body.matchId !== null && String(body.matchId).trim() !== '') {
+      const matchId = String(body.matchId).trim();
+      if (!footballService.isValidNumericId(matchId)) {
+        return res.status(400).json({
+          status: 'ERROR',
+          success: false,
+          error: 'INVALID_MATCH_ID',
+          message: `Identifiant match invalide (${matchId}).`,
+        });
+      }
+      const matchRes: any = await footballService.getMatchById(matchId, { bypassCache });
+      if (matchRes?.status !== 'OK' || !matchRes.match) {
+        return sendApiError(res, matchRes?.httpStatus || 404, matchRes || {
+          status: 'ERROR',
+          error: 'MATCH_NOT_FOUND',
+          message: `Match #${matchId} introuvable.`,
+        });
+      }
+      const m = matchRes.match;
+      matchPayload = {
+        id: Number(m.id),
+        utcDate: m.utcDate || null,
+        competition: { code: m.competition?.code || '', name: m.competition?.name || 'Compétition Officielle' },
+        homeTeam: { id: m.homeTeam?.id ? Number(m.homeTeam.id) : null, name: m.homeTeam?.name || '' },
+        awayTeam: { id: m.awayTeam?.id ? Number(m.awayTeam.id) : null, name: m.awayTeam?.name || '' },
+      };
+    } else {
+      const home = String(body.home || '').trim();
+      const away = String(body.away || '').trim();
+      if (!home || !away) {
+        return res.status(400).json({
+          status: 'ERROR',
+          success: false,
+          error: 'MISSING_TEAMS',
+          message: 'Fournissez soit un matchId officiel, soit les deux noms d’équipes (home et away).',
+        });
+      }
+      const customRes: any = await footballService.analyzeCustomMatchup(
+        {
+          home,
+          away,
+          homeId: body.homeId,
+          awayId: body.awayId,
+          competitionHint: body.competitionCode || body.competitionHint || null,
+        },
+        { bypassCache }
+      );
+      if (customRes?.error === 'API_KEY_MISSING') {
+        return res.status(503).json({
+          status: 'ERROR',
+          success: false,
+          error: 'API_KEY_MISSING',
+          message: customRes.message || 'Clé FOOTBALL_DATA_API_KEY absente sur ce serveur.',
+        });
+      }
+      if (!customRes?.success || !customRes.analysis) {
+        return res.status(customRes?.httpStatus || 404).json({
+          status: customRes?.status || 'NOT_FOUND',
+          success: false,
+          error: customRes?.error || 'TEAMS_NOT_RESOLVED',
+          message: customRes?.message || 'Impossible d’identifier officiellement les deux équipes dans football-data.org V4.',
+          candidates: customRes?.candidates || null,
+        });
+      }
+      const a = customRes.analysis;
+      if (Array.isArray(a.homeLast5)) extraMatches.push(...a.homeLast5);
+      if (Array.isArray(a.awayLast5)) extraMatches.push(...a.awayLast5);
+      if (Array.isArray(a.homeExtended?.matches10)) extraMatches.push(...a.homeExtended.matches10);
+      if (Array.isArray(a.awayExtended?.matches10)) extraMatches.push(...a.awayExtended.matches10);
+      if (Array.isArray(a.headToHead?.matches)) extraMatches.push(...a.headToHead.matches);
+      matchPayload = {
+        id: null,
+        utcDate: new Date().toISOString(),
+        competition: {
+          code: String(body.competitionCode || a.competition?.code || '').toUpperCase(),
+          name: String(a.competition?.name || 'Analyse Personnalisée Officielle'),
+        },
+        homeTeam: {
+          id: a.homeTeam?.id ? Number(a.homeTeam.id) : (body.homeId ? Number(body.homeId) : null),
+          name: String(a.homeTeam?.name || home),
+        },
+        awayTeam: {
+          id: a.awayTeam?.id ? Number(a.awayTeam.id) : (body.awayId ? Number(body.awayId) : null),
+          name: String(a.awayTeam?.name || away),
+        },
+      };
+    }
+
+    const hist = await collectFinishedMatchesForLab({
+      bypassCache,
+      competitionCode: matchPayload.competition?.code || null,
+      extraMatches,
+    });
+    if (!hist.ok) {
+      return res.status(hist.httpStatus).json({
+        status: 'ERROR',
+        success: false,
+        error: hist.error,
+        message: hist.message,
+      });
+    }
+
+    const lab = runSevenEngineLabAnalysis({
+      match: matchPayload,
+      finishedHistory: hist.matches,
+      realOdds,
+      realXg,
+      monteCarloSims,
+    });
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      dataSource: 'football-data.org v4',
+      finishedHistoryUsedCount: hist.matches.length,
+      lab,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'LAB_ANALYZE_ERROR',
+      message: err?.message || 'Erreur interne Laboratoire VIP.',
+    });
+  }
+});
+
+/**
+ * GET /api/lab/backtest
+ * Backtest chronologique walk-forward strict des 7 moteurs et du Rapport Final Combiné.
+ */
+app.get('/api/lab/backtest', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/json; charset=utf-8');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const rawComps = typeof req.query.competitions === 'string' ? req.query.competitions : '';
+    const competitions = rawComps
+      ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean).slice(0, 3)
+      : ['PL', 'PD'];
+    const cacheKey = competitions.join('_');
+    const cached = labBacktestCache.get(cacheKey);
+    if (!bypassCache && cached && Date.now() - cached.ts < LAB_BACKTEST_CACHE_TTL_MS) {
+      return res.json({ ...cached.payload, cacheHit: true });
+    }
+
+    const hist = await collectFinishedMatchesForLab({ bypassCache, competitions });
+    if (!hist.ok) {
+      return res.status(hist.httpStatus).json({
+        status: 'ERROR',
+        success: false,
+        error: hist.error,
+        message: hist.message,
+      });
+    }
+
+    const maxTargetsRaw = Number(req.query.maxTargets);
+    const maxTargets = Number.isFinite(maxTargetsRaw) && maxTargetsRaw >= 10
+      ? Math.min(120, Math.round(maxTargetsRaw))
+      : 60;
+
+    const report = runMultiEngineBacktest(hist.matches, {
+      maxTargets,
+      monteCarloSims: 2500,
+    });
+    const payload = {
+      ...report,
+      success: true,
+      dataSource: 'football-data.org v4',
+      competitionsRequested: competitions,
+      cacheHit: false,
+    };
+    labBacktestCache.set(cacheKey, { ts: Date.now(), payload });
+    return res.json(payload);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'LAB_BACKTEST_ERROR',
+      message: err?.message || 'Erreur lors du backtest multi-moteurs.',
     });
   }
 });
