@@ -818,14 +818,13 @@ function standardizeFeatures(trainX: number[][], targetX: number[]): { scaledTra
 /**
  * Régression logistique multinomiale L2 pondérée par récence avec taux d'apprentissage décroissant.
  */
-function trainAndPredictLogisticSoftmax(
+function fitLogisticSoftmax(
   trainX: number[][],
   trainY: number[],
   trainWeights: number[],
-  targetX: number[],
   l2 = 0.22,
-): [number, number, number] {
-  const numFeatures = targetX.length;
+): (targetX: number[]) => [number, number, number] {
+  const numFeatures = trainX[0]?.length || 0;
   const counts = [0, 0, 0];
   let wSum = 0;
   for (let i = 0; i < trainY.length; i++) {
@@ -885,11 +884,23 @@ function trainAndPredictLogisticSoftmax(
     }
   }
 
-  const outLogits: [number, number, number] = [bias[0], bias[1], bias[2]];
-  for (let c = 0; c < 3; c++) {
-    for (let f = 0; f < numFeatures; f++) outLogits[c] += weights[c][f] * targetX[f];
-  }
-  return softmax(outLogits);
+  return (targetX: number[]) => {
+    const outLogits: [number, number, number] = [bias[0], bias[1], bias[2]];
+    for (let c = 0; c < 3; c++) {
+      for (let f = 0; f < numFeatures; f++) outLogits[c] += weights[c][f] * targetX[f];
+    }
+    return softmax(outLogits);
+  };
+}
+
+function trainAndPredictLogisticSoftmax(
+  trainX: number[][],
+  trainY: number[],
+  trainWeights: number[],
+  targetX: number[],
+  l2 = 0.22,
+): [number, number, number] {
+  return fitLogisticSoftmax(trainX, trainY, trainWeights, l2)(targetX);
 }
 
 /**
@@ -1054,18 +1065,15 @@ function predictTree(node: DecisionStumpNode, x: number[]): [number, number, num
   return x[f] <= th ? predictTree(node.left!, x) : predictTree(node.right!, x);
 }
 
-function trainAndPredictRandomForest(
+function fitRandomForest(
   trainX: number[][],
   trainY: number[],
   priors: [number, number, number],
-  targetX: number[],
   seed: number,
   numTrees = 41,
-): [number, number, number] {
+): (targetX: number[]) => [number, number, number] {
   const rng = createSeededRng(seed);
-  let sum0 = 0;
-  let sum1 = 0;
-  let sum2 = 0;
+  const forest: DecisionStumpNode[] = [];
   for (let t = 0; t < numTrees; t++) {
     const bagX: number[][] = [];
     const bagY: number[] = [];
@@ -1074,13 +1082,31 @@ function trainAndPredictRandomForest(
       bagX.push(trainX[idx]);
       bagY.push(trainY[idx]);
     }
-    const tree = buildSmallTree(bagX, bagY, 0, 2, priors, rng);
-    const p = predictTree(tree, targetX);
-    sum0 += p[0];
-    sum1 += p[1];
-    sum2 += p[2];
+    forest.push(buildSmallTree(bagX, bagY, 0, 2, priors, rng));
   }
-  return normalize3Unit(sum0 / numTrees, sum1 / numTrees, sum2 / numTrees);
+  return (targetX: number[]) => {
+    let sum0 = 0;
+    let sum1 = 0;
+    let sum2 = 0;
+    for (let t = 0; t < forest.length; t++) {
+      const p = predictTree(forest[t], targetX);
+      sum0 += p[0];
+      sum1 += p[1];
+      sum2 += p[2];
+    }
+    return normalize3Unit(sum0 / forest.length, sum1 / forest.length, sum2 / forest.length);
+  };
+}
+
+function trainAndPredictRandomForest(
+  trainX: number[][],
+  trainY: number[],
+  priors: [number, number, number],
+  targetX: number[],
+  seed: number,
+  numTrees = 41,
+): [number, number, number] {
+  return fitRandomForest(trainX, trainY, priors, seed, numTrees)(targetX);
 }
 
 /**
@@ -1278,14 +1304,104 @@ export function runSevenEngineLabAnalysis(params: {
   const trainYO25: number[] = [];
   const trainWeights: number[] = [];
   const chronoAsc = [...strictHistory].sort((a, b) => a.tsMs - b.tsMs);
+  const keyOfMl = (id: number | null, nm: string) => (id !== null ? `id:${id}` : `nm:${nm.trim().toLowerCase()}`);
+  const oppTotalsMl = new Map<string, { w: number; pts: number }>();
+  const teamHistMl = new Map<string, Array<{ gf: number; ga: number; pts: number; isHome: boolean; tsMs: number; oppKey: string }>>();
+  let batchStart = 0;
   for (let i = 0; i < chronoAsc.length; i++) {
     const m = chronoAsc[i];
-    const priorDesc = chronoAsc.slice(0, i).reverse();
-    const feat = extractPastFeatures(m.homeTeamId, m.homeTeamName, m.awayTeamId, m.awayTeamName, priorDesc, m.tsMs, leagueProfile.homeWinRate);
-    if (!feat.valid) continue;
+    // Flush strictly older timestamps before reading features so no same-timestamp future leakage occurs
+    while (batchStart < i && chronoAsc[batchStart].tsMs < m.tsMs) {
+      const pm = chronoAsc[batchStart];
+      const hK = keyOfMl(pm.homeTeamId, pm.homeTeamName);
+      const aK = keyOfMl(pm.awayTeamId, pm.awayTeamName);
+      const hPtsNorm = pm.ftHome > pm.ftAway ? 1 : pm.ftHome === pm.ftAway ? 0.333 : 0;
+      const aPtsNorm = pm.ftAway > pm.ftHome ? 1 : pm.ftHome === pm.ftAway ? 0.333 : 0;
+      const hE = oppTotalsMl.get(hK) || { w: 0, pts: 0 };
+      hE.w++;
+      hE.pts += hPtsNorm;
+      oppTotalsMl.set(hK, hE);
+      const aE = oppTotalsMl.get(aK) || { w: 0, pts: 0 };
+      aE.w++;
+      aE.pts += aPtsNorm;
+      oppTotalsMl.set(aK, aE);
+
+      const hList = teamHistMl.get(hK) || [];
+      hList.push({ gf: pm.ftHome, ga: pm.ftAway, pts: pm.ftHome > pm.ftAway ? 3 : pm.ftHome === pm.ftAway ? 1 : 0, isHome: true, tsMs: pm.tsMs, oppKey: aK });
+      if (hList.length > 12) hList.shift();
+      teamHistMl.set(hK, hList);
+
+      const aList = teamHistMl.get(aK) || [];
+      aList.push({ gf: pm.ftAway, ga: pm.ftHome, pts: pm.ftAway > pm.ftHome ? 3 : pm.ftAway === pm.ftHome ? 1 : 0, isHome: false, tsMs: pm.tsMs, oppKey: hK });
+      if (aList.length > 12) aList.shift();
+      teamHistMl.set(aK, aList);
+      batchStart++;
+    }
+
+    const hKey = keyOfMl(m.homeTeamId, m.homeTeamName);
+    const aKey = keyOfMl(m.awayTeamId, m.awayTeamName);
+    const hRaw = teamHistMl.get(hKey);
+    const aRaw = teamHistMl.get(aKey);
+    if (!hRaw || !aRaw || hRaw.length < 2 || aRaw.length < 2) continue;
+
+    let hWs = 0, hGf = 0, hGa = 0, hPts = 0, hSos = 0, hBtts = 0, hO25 = 0, hVWs = 0, hVGd = 0;
+    for (let j = hRaw.length - 1; j >= 0; j--) {
+      const it = hRaw[j];
+      const wt = Math.exp((-Math.LN2 * Math.max(0, (m.tsMs - it.tsMs) / 86_400_000)) / 45);
+      const opp = oppTotalsMl.get(it.oppKey);
+      const oppStr = opp && opp.w > 0 ? (opp.pts + 1.5) / (opp.w + 3) : 0.45;
+      hWs += wt;
+      hGf += wt * it.gf;
+      hGa += wt * it.ga;
+      hPts += wt * it.pts;
+      hSos += wt * oppStr;
+      if (it.gf > 0 && it.ga > 0) hBtts += wt;
+      if (it.gf + it.ga >= 3) hO25 += wt;
+      if (it.isHome) {
+        hVWs += wt;
+        hVGd += wt * (it.gf - it.ga);
+      }
+    }
+    let aWs = 0, aGf = 0, aGa = 0, aPts = 0, aSos = 0, aBtts = 0, aO25 = 0, aVWs = 0, aVGd = 0;
+    for (let j = aRaw.length - 1; j >= 0; j--) {
+      const it = aRaw[j];
+      const wt = Math.exp((-Math.LN2 * Math.max(0, (m.tsMs - it.tsMs) / 86_400_000)) / 45);
+      const opp = oppTotalsMl.get(it.oppKey);
+      const oppStr = opp && opp.w > 0 ? (opp.pts + 1.5) / (opp.w + 3) : 0.45;
+      aWs += wt;
+      aGf += wt * it.gf;
+      aGa += wt * it.ga;
+      aPts += wt * it.pts;
+      aSos += wt * oppStr;
+      if (it.gf > 0 && it.ga > 0) aBtts += wt;
+      if (it.gf + it.ga >= 3) aO25 += wt;
+      if (!it.isHome) {
+        aVWs += wt;
+        aVGd += wt * (it.gf - it.ga);
+      }
+    }
+    const hGfM = hGf / hWs, hGaM = hGa / hWs, hPtsM = (hPts / hWs) / 3, hSosM = hSos / hWs, hBttsM = hBtts / hWs, hO25M = hO25 / hWs;
+    const aGfM = aGf / aWs, aGaM = aGa / aWs, aPtsM = (aPts / aWs) / 3, aSosM = aSos / aWs, aBttsM = aBtts / aWs, aO25M = aO25 / aWs;
+    const hVenueGd = hVWs > 0 ? hVGd / hVWs : hGfM - hGaM;
+    const aVenueGd = aVWs > 0 ? aVGd / aVWs : aGfM - aGaM;
+    const hRest = clamp((m.tsMs - hRaw[hRaw.length - 1].tsMs) / 86_400_000, 0, 45);
+    const aRest = clamp((m.tsMs - aRaw[aRaw.length - 1].tsMs) / 86_400_000, 0, 45);
+
     const ageDays = Math.max(0, (safeRefMs - m.tsMs) / 86_400_000);
     trainWeights.push(Math.exp((-Math.LN2 * ageDays) / 60));
-    trainX.push(feat.features);
+    trainX.push([
+      clamp(hPtsM - aPtsM, -1, 1),
+      clamp((hGfM - hGaM) / 3, -1.5, 1.5),
+      clamp((aGfM - aGaM) / 3, -1.5, 1.5),
+      clamp((hGfM + aGaM - (aGfM + hGaM)) / 4, -1.5, 1.5),
+      clamp((hVenueGd - aVenueGd) / 3, -1.5, 1.5),
+      clamp((hGfM + aGfM + hGaM + aGaM) / 10, 0, 1.5),
+      clamp((hRest - aRest) / 14, -1, 1),
+      clamp(hSosM - aSosM, -0.6, 0.6),
+      clamp((hBttsM + aBttsM) / 2, 0, 1),
+      clamp((hO25M + aO25M) / 2, 0, 1),
+      clamp(leagueProfile.homeWinRate - 0.44, -0.2, 0.2),
+    ]);
     trainY.push(m.ftHome > m.ftAway ? 0 : m.ftHome === m.ftAway ? 1 : 2);
     trainYBtts.push(m.ftHome > 0 && m.ftAway > 0 ? 1 : 0);
     trainYO25.push(m.ftHome + m.ftAway >= 3 ? 1 : 0);
@@ -1326,9 +1442,12 @@ export function runSevenEngineLabAnalysis(params: {
       let lrLl = 0;
       let rfLl = 0;
       let evalN = 0;
+      // Entraîner UNE SEULE FOIS sur la tranche passée (au lieu de ré-entraîner à chaque match v !)
+      const predictLrVal = fitLogisticSoftmax(subX, subY, subW, adaptiveL2);
+      const predictRfVal = fitRandomForest(subX, subY, empPriors, baseSeed + 17, 19);
       for (let v = splitIdx; v < scaledCoreTrain.length; v++) {
-        const pLrV = trainAndPredictLogisticSoftmax(subX, subY, subW, scaledCoreTrain[v], adaptiveL2);
-        const pRfV = trainAndPredictRandomForest(subX, subY, empPriors, scaledCoreTrain[v], baseSeed + 17 + v, 19);
+        const pLrV = predictLrVal(scaledCoreTrain[v]);
+        const pRfV = predictRfVal(scaledCoreTrain[v]);
         lrLl += -Math.log(Math.max(1e-5, pLrV[trainY[v]]));
         rfLl += -Math.log(Math.max(1e-5, pRfV[trainY[v]]));
         evalN++;
@@ -2657,6 +2776,8 @@ export function runMultiEngineBacktest(
 
   let eligibleTargets = 0;
   let lastWeights: CombinedFinalReport['modelWeights'] = [];
+  let cachedCalState: DynamicCalibrationState | null = null;
+  let cachedCalAt = -999;
   for (let i = startIdx; i < allClean.length; i++) {
     const target = allClean[i];
     const priorRaw = allClean
@@ -2676,7 +2797,12 @@ export function runMultiEngineBacktest(
       }));
 
     // État de calibration & pondération STRICTEMENT antérieur à ce match !
-    const calStateBefore = eligibleTargets >= 10 ? buildOnlineCalState() : null;
+    // Réactualisation tous les 4 matchs après 20 observations (zéro fuite future, CPU réduit ×4 sur Render Free).
+    if (eligibleTargets >= 10 && (!cachedCalState || eligibleTargets < 24 || eligibleTargets - cachedCalAt >= 4)) {
+      cachedCalState = buildOnlineCalState();
+      cachedCalAt = eligibleTargets;
+    }
+    const calStateBefore = eligibleTargets >= 10 ? cachedCalState : null;
 
     // Évaluer d'abord les moteurs BRUTS pour alimenter onlineCalibration sans double-température
     const lab = runSevenEngineLabAnalysis({

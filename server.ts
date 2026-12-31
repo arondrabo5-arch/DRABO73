@@ -1934,7 +1934,11 @@ app.get('/api/lab/backtest', async (req, res) => {
     const competitions = rawComps
       ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean).slice(0, 6)
       : ['PL', 'PD', 'SA', 'ELC', 'BL1', 'FL1'];
-    const cacheKey = competitions.join('_');
+    const maxTargetsRaw = Number(req.query.maxTargets);
+    const maxTargets = Number.isFinite(maxTargetsRaw) && maxTargetsRaw >= 10
+      ? Math.min(250, Math.round(maxTargetsRaw))
+      : 160;
+    const cacheKey = `${competitions.join('_')}_mt${maxTargets}`;
     const cached = labBacktestCache.get(cacheKey);
     if (!bypassCache && cached && Date.now() - cached.ts < LAB_BACKTEST_CACHE_TTL_MS) {
       return res.json({ ...cached.payload, cacheHit: true });
@@ -1950,14 +1954,9 @@ app.get('/api/lab/backtest', async (req, res) => {
       });
     }
 
-    const maxTargetsRaw = Number(req.query.maxTargets);
-    const maxTargets = Number.isFinite(maxTargetsRaw) && maxTargetsRaw >= 10
-      ? Math.min(250, Math.round(maxTargetsRaw))
-      : 200;
-
     const report = runMultiEngineBacktest(hist.matches, {
       maxTargets,
-      monteCarloSims: 2500,
+      monteCarloSims: 1200,
     });
     const payload = {
       ...report,
