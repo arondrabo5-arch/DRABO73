@@ -2422,6 +2422,7 @@ export function runMultiEngineBacktest(
   const onlineBtts = new Map<LabEngineId | 'COMBINED_LAB', Array<{ p: number; y: 0 | 1 }>>();
   const onlineP1Series = new Map<LabEngineId, number[]>();
   const pastIdxP1 = new Map<LabEngineId, Array<{ targetIdx: number; p1: number }>>();
+  const onlineIdx1N2 = new Map<LabEngineId, Array<{ targetIdx: number; p: [number, number, number]; y: 0 | 1 | 2 }>>();
   for (const id of ids) {
     online1N2.set(id, []);
     onlineO25.set(id, []);
@@ -2429,8 +2430,19 @@ export function runMultiEngineBacktest(
     if (id !== 'COMBINED_LAB') {
       onlineP1Series.set(id, []);
       pastIdxP1.set(id, []);
+      onlineIdx1N2.set(id, []);
     }
   }
+
+  // Référence simple strictement passée (fréquences empiriques lissées par compétition : zéro fuite future)
+  let baseN = 0;
+  let baseBrier1N2 = 0;
+  let baseLl1N2 = 0;
+  let baseHits1N2 = 0;
+  let baseBrierO25 = 0;
+  let baseLlO25 = 0;
+  let baseBrierBtts = 0;
+  let baseLlBtts = 0;
 
   // Handicap & Exact scores trackers (sur le rapport combiné / Poisson-DC)
   let ah0Settled = 0;
@@ -2453,7 +2465,7 @@ export function runMultiEngineBacktest(
   let es11Cnt = 0;
   const esDistinct = new Set<string>();
 
-  const compStats = new Map<string, { n: number; pBrier: number; pN: number; cBrier: number; cLl: number; cHits: number; cN: number }>();
+  const compStats = new Map<string, { n: number; bBrier: number; bN: number; pBrier: number; pN: number; cBrier: number; cLl: number; cHits: number; cN: number }>();
 
   const buildOnlineCalState = (): DynamicCalibrationState => {
     const temperatures1N2: Partial<Record<LabEngineId | 'COMBINED_LAB', number>> = {};
@@ -2542,9 +2554,16 @@ export function runMultiEngineBacktest(
       simplexSampleSize1N2 = commonKeys.length;
       if (commonKeys.length >= 20) {
         const mCnt = simplexCandidates.length;
-        const w = new Array(mCnt).fill(1 / mCnt);
-        const lr = 1.6;
-        for (let iter = 0; iter < 85; iter++) {
+        // Prior strictement passé basé sur le LogLoss individuel (évite de tirer les bons moteurs vers 1/m)
+        const pastLls = simplexCandidates.map((id) => pastLogLoss1N2[id]?.logLoss ?? 1.12);
+        const minLl = Math.min(...pastLls);
+        const priorRaw = pastLls.map((ll) => Math.exp(-18 * (ll - minLl)));
+        const priorSum = priorRaw.reduce((a, b) => a + b, 0);
+        const priorW = priorRaw.map((v) => v / Math.max(1e-9, priorSum));
+
+        const w = priorW.slice();
+        const lr = 0.85;
+        for (let iter = 0; iter < 60; iter++) {
           const grad = new Array(mCnt).fill(0);
           for (const k of commonKeys) {
             let pMix = 0;
@@ -2561,16 +2580,16 @@ export function runMultiEngineBacktest(
           const invN = 1 / commonKeys.length;
           let sumW = 0;
           for (let j = 0; j < mCnt; j++) {
-            // Multiplicative weights update (préserve la contrainte w_j >= 0, ∑ w_j = 1)
+            // Multiplicative weights update (préserve w_j >= 0, ∑ w_j = 1)
             w[j] = w[j] * Math.exp(-lr * (grad[j] * invN));
             sumW += w[j];
           }
           for (let j = 0; j < mCnt; j++) w[j] /= Math.max(1e-9, sumW);
         }
-        // Régularisation douce vers le prior empirique uniforme seulement si échantillon < 80
-        const alpha = commonKeys.length / (commonKeys.length + 35);
+        // Régularisation douce vers le prior past-only (performance LogLoss) quand l'échantillon < 80
+        const alpha = commonKeys.length / (commonKeys.length + 45);
         for (let j = 0; j < mCnt; j++) {
-          optimalSimplexWeights1N2[simplexCandidates[j]] = round4(w[j] * alpha + (1 / mCnt) * (1 - alpha));
+          optimalSimplexWeights1N2[simplexCandidates[j]] = round4(w[j] * alpha + priorW[j] * (1 - alpha));
         }
       }
     }
@@ -2682,6 +2701,25 @@ export function runMultiEngineBacktest(
     const actualO25: 0 | 1 = target.ftHome + target.ftAway >= 3 ? 1 : 0;
     const actualBtts: 0 | 1 = target.ftHome > 0 && target.ftAway > 0 ? 1 : 0;
 
+    const priorStrict = allClean.slice(0, i).filter((m) => m.tsMs < target.tsMs);
+    const baseProfile = computeAdaptiveLeagueProfile(priorStrict, target.competitionCode, target.tsMs);
+    const [bp1, bpx, bp2] = normalize3Unit(baseProfile.homeWinRate, baseProfile.drawRate, baseProfile.awayWinRate);
+    const y0Base = actualY === 0 ? 1 : 0;
+    const y1Base = actualY === 1 ? 1 : 0;
+    const y2Base = actualY === 2 ? 1 : 0;
+    const targetBaseBrier = (bp1 - y0Base) ** 2 + (bpx - y1Base) ** 2 + (bp2 - y2Base) ** 2;
+    baseBrier1N2 += targetBaseBrier;
+    baseLl1N2 += -Math.log(Math.max(1e-6, actualY === 0 ? bp1 : actualY === 1 ? bpx : bp2));
+    const bMax = Math.max(bp1, bpx, bp2);
+    if ((bMax === bp1 ? 0 : bMax === bp2 ? 2 : 1) === actualY) baseHits1N2++;
+    const bo25 = clamp(baseProfile.over25Rate, 0.005, 0.995);
+    baseBrierO25 += (bo25 - actualO25) ** 2;
+    baseLlO25 += -(actualO25 * Math.log(bo25) + (1 - actualO25) * Math.log(1 - bo25));
+    const bbtts = clamp(baseProfile.bttsRate, 0.005, 0.995);
+    baseBrierBtts += (bbtts - actualBtts) ** 2;
+    baseLlBtts += -(actualBtts * Math.log(bbtts) + (1 - actualBtts) * Math.log(1 - bbtts));
+    baseN++;
+
     for (const eng of lab.engines) {
       if (!eng.available || eng.prob1 === null || eng.probX === null || eng.prob2 === null) continue;
       recordAcc(accMap.get(eng.id)!, eng.prob1, eng.probX, eng.prob2, eng.over2_5, eng.bttsYes, target.ftHome, target.ftAway);
@@ -2689,6 +2727,7 @@ export function runMultiEngineBacktest(
       const raw1 = applyTemperature3(normalize3Unit(eng.prob1, eng.probX, eng.prob2), 1 / tApplied1);
       online1N2.get(eng.id)!.push({ p: raw1, y: actualY });
       pastIdxP1.get(eng.id)!.push({ targetIdx: eligibleTargets, p1: raw1[0] });
+      onlineIdx1N2.get(eng.id)!.push({ targetIdx: eligibleTargets, p: raw1, y: actualY });
       if (eng.over2_5 !== null) {
         const tO = calStateBefore?.temperaturesO25?.[eng.id] ?? 1.0;
         onlineO25.get(eng.id)!.push({ p: clamp(applyTemperatureBinary(eng.over2_5 / 100, 1 / tO), 0.005, 0.995), y: actualO25 });
@@ -2716,8 +2755,10 @@ export function runMultiEngineBacktest(
 
       // Suivi par compétition
       const compKey = target.competitionCode || 'AUTRE';
-      const cs = compStats.get(compKey) || { n: 0, pBrier: 0, pN: 0, cBrier: 0, cLl: 0, cHits: 0, cN: 0 };
+      const cs = compStats.get(compKey) || { n: 0, bBrier: 0, bN: 0, pBrier: 0, pN: 0, cBrier: 0, cLl: 0, cHits: 0, cN: 0 };
       cs.n++;
+      cs.bBrier += targetBaseBrier;
+      cs.bN++;
       const [cp1, cpx, cp2] = normalize3Unit(cr.prob1 / 100, cr.probX / 100, cr.prob2 / 100);
       const y0 = actualY === 0 ? 1 : 0;
       const y1 = actualY === 1 ? 1 : 0;
@@ -2784,6 +2825,21 @@ export function runMultiEngineBacktest(
 
   const finalCalState = buildOnlineCalState();
 
+  const avgBaseBrier1N2 = baseN > 0 ? baseBrier1N2 / baseN : null;
+  const avgBaseBrierO25 = baseN > 0 ? baseBrierO25 / baseN : null;
+  const avgBaseBrierBtts = baseN > 0 ? baseBrierBtts / baseN : null;
+  const baselineReference: SimpleBaselineMetrics = {
+    name: 'Référence simple (fréquences historiques lissées par compétition)',
+    evaluatedCount: baseN,
+    brier1N2: avgBaseBrier1N2 !== null ? round4(avgBaseBrier1N2) : null,
+    logLoss1N2: baseN > 0 ? round4(baseLl1N2 / baseN) : null,
+    hitRate1N2Pct: baseN > 0 ? round1((baseHits1N2 / baseN) * 100) : null,
+    brierOver2_5: avgBaseBrierO25 !== null ? round4(avgBaseBrierO25) : null,
+    logLossOver2_5: baseN > 0 ? round4(baseLlO25 / baseN) : null,
+    brierBtts: avgBaseBrierBtts !== null ? round4(avgBaseBrierBtts) : null,
+    logLossBtts: baseN > 0 ? round4(baseLlBtts / baseN) : null,
+  };
+
   const enginesMetrics: EngineBacktestMetrics[] = ids.map((id) => {
     const a = accMap.get(id)!;
     const isExternalMissing = (id === 'XG_MODEL' || id === 'MARKET_ODDS') && a.n === 0;
@@ -2791,14 +2847,20 @@ export function runMultiEngineBacktest(
       a.n > 0
         ? round1(a.bins.reduce((sum, b) => sum + (b.cnt > 0 ? (b.cnt / a.n) * Math.abs(b.predSum / b.cnt - b.hitSum / b.cnt) : 0), 0))
         : null;
+    const modelBrier = a.n > 0 ? a.brier1N2 / a.n : null;
+    const bss =
+      modelBrier !== null && avgBaseBrier1N2 !== null && avgBaseBrier1N2 > 0
+        ? round4(1 - modelBrier / avgBaseBrier1N2)
+        : null;
     return {
       id,
       name: a.name,
       evaluatedCount: a.n,
       coveragePct: eligibleTargets > 0 ? round1((a.n / eligibleTargets) * 100) : 0,
-      brier1N2: a.n > 0 ? round4(a.brier1N2 / a.n) : null,
+      brier1N2: modelBrier !== null ? round4(modelBrier) : null,
       logLoss1N2: a.n > 0 ? round4(a.ll1N2 / a.n) : null,
       hitRate1N2Pct: a.n > 0 ? round1((a.hits1N2 / a.n) * 100) : null,
+      brierSkillScore1N2: bss,
       brierOver2_5: a.nO25 > 0 ? round4(a.brierO25 / a.nO25) : null,
       logLossOver2_5: a.nO25 > 0 ? round4(a.llO25 / a.nO25) : null,
       hitRateOver2_5Pct: a.nO25 > 0 ? round1((a.hitsO25 / a.nO25) * 100) : null,
@@ -2821,6 +2883,7 @@ export function runMultiEngineBacktest(
     {
       market: '1 / N / 2',
       evaluatedCount: combAcc.n,
+      baselineBrier: baselineReference.brier1N2,
       poissonBrier: poissonAcc.n > 0 ? round4(poissonAcc.brier1N2 / poissonAcc.n) : null,
       combinedBrier: combAcc.n > 0 ? round4(combAcc.brier1N2 / combAcc.n) : null,
       combinedLogLoss: combAcc.n > 0 ? round4(combAcc.ll1N2 / combAcc.n) : null,
@@ -2829,6 +2892,7 @@ export function runMultiEngineBacktest(
     {
       market: 'Plus / Moins 2.5',
       evaluatedCount: combAcc.nO25,
+      baselineBrier: baselineReference.brierOver2_5,
       poissonBrier: poissonAcc.nO25 > 0 ? round4(poissonAcc.brierO25 / poissonAcc.nO25) : null,
       combinedBrier: combAcc.nO25 > 0 ? round4(combAcc.brierO25 / combAcc.nO25) : null,
       combinedLogLoss: combAcc.nO25 > 0 ? round4(combAcc.llO25 / combAcc.nO25) : null,
@@ -2837,6 +2901,7 @@ export function runMultiEngineBacktest(
     {
       market: 'BTTS (Oui / Non)',
       evaluatedCount: combAcc.nBtts,
+      baselineBrier: baselineReference.brierBtts,
       poissonBrier: poissonAcc.nBtts > 0 ? round4(poissonAcc.brierBtts / poissonAcc.nBtts) : null,
       combinedBrier: combAcc.nBtts > 0 ? round4(combAcc.brierBtts / combAcc.nBtts) : null,
       combinedLogLoss: combAcc.nBtts > 0 ? round4(combAcc.llBtts / combAcc.nBtts) : null,
@@ -2845,6 +2910,7 @@ export function runMultiEngineBacktest(
     {
       market: 'Handicap Asiatique 0 (DNB)',
       evaluatedCount: ah0Settled,
+      baselineBrier: null,
       poissonBrier: null,
       combinedBrier: ah0Settled > 0 ? round4(ah0Brier / ah0Settled) : null,
       combinedLogLoss: null,
@@ -2853,6 +2919,7 @@ export function runMultiEngineBacktest(
     {
       market: 'Handicap Asiatique -0.5',
       evaluatedCount: ah05Count,
+      baselineBrier: null,
       poissonBrier: null,
       combinedBrier: ah05Count > 0 ? round4(ah05Brier / ah05Count) : null,
       combinedLogLoss: null,
@@ -2861,6 +2928,7 @@ export function runMultiEngineBacktest(
     {
       market: 'Handicap Européen -1',
       evaluatedCount: eh1Count,
+      baselineBrier: null,
       poissonBrier: null,
       combinedBrier: eh1Count > 0 ? round4(eh1Brier / eh1Count) : null,
       combinedLogLoss: null,
@@ -2870,14 +2938,21 @@ export function runMultiEngineBacktest(
 
   const byCompetition = Array.from(compStats.entries())
     .sort((a, b) => b[1].n - a[1].n)
-    .map(([code, cs]) => ({
-      competitionCode: code,
-      matchesCount: cs.n,
-      poissonBrier1N2: cs.pN > 0 ? round4(cs.pBrier / cs.pN) : null,
-      combinedBrier1N2: cs.cN > 0 ? round4(cs.cBrier / cs.cN) : null,
-      combinedLogLoss1N2: cs.cN > 0 ? round4(cs.cLl / cs.cN) : null,
-      combinedHitRate1N2Pct: cs.cN > 0 ? round1((cs.cHits / cs.cN) * 100) : null,
-    }));
+    .map(([code, cs]) => {
+      const bAvg = cs.bN > 0 ? cs.bBrier / cs.bN : null;
+      const cAvg = cs.cN > 0 ? cs.cBrier / cs.cN : null;
+      const bss = bAvg !== null && cAvg !== null && bAvg > 0 ? round4(1 - cAvg / bAvg) : null;
+      return {
+        competitionCode: code,
+        matchesCount: cs.n,
+        baselineBrier1N2: bAvg !== null ? round4(bAvg) : null,
+        poissonBrier1N2: cs.pN > 0 ? round4(cs.pBrier / cs.pN) : null,
+        combinedBrier1N2: cAvg !== null ? round4(cAvg) : null,
+        brierSkillScore1N2: bss,
+        combinedHitRate1N2Pct: cs.cN > 0 ? round1((cs.cHits / cs.cN) * 100) : null,
+        combinedLogLoss1N2: cs.cN > 0 ? round4(cs.cLl / cs.cN) : null,
+      };
+    });
 
   const calibrationTemperatures: Record<string, number> = {};
   for (const id of ids) {
@@ -2889,10 +2964,46 @@ export function runMultiEngineBacktest(
     normalizedWeightPct: w.normalizedWeightPct,
     pastLogLoss: finalCalState.pastLogLoss1N2[w.id]?.logLoss ?? null,
     correlationPenalty: finalCalState.correlationPenalty[w.id] ?? 1.0,
+    method: w.reason.startsWith('Simplex-LL') ? 'SIMPLEX_LOGLOSS' : 'FALLBACK_CONSERVATIVE',
   }));
 
   const minRecommended = 40;
   const sampleAdequate = eligibleTargets >= minRecommended;
+
+  // Meilleur moteur individuel mesuré sur un échantillon comparable (>= 50% de couverture)
+  const singleCandidates = enginesMetrics.filter(
+    (e) => e.id !== 'COMBINED_LAB' && e.brier1N2 !== null && e.evaluatedCount >= Math.max(10, Math.floor(eligibleTargets * 0.5)),
+  );
+  singleCandidates.sort((a, b) => (a.brier1N2 ?? 99) - (b.brier1N2 ?? 99));
+  const bestSingle = singleCandidates[0] ?? null;
+  const combinedMetric = enginesMetrics.find((e) => e.id === 'COMBINED_LAB') ?? null;
+  const combinedBrierVal = combinedMetric?.brier1N2 ?? null;
+  const combBssVal = combinedMetric?.brierSkillScore1N2 ?? null;
+  const deltaBestSingle =
+    combinedBrierVal !== null && bestSingle?.brier1N2 !== null
+      ? round4(combinedBrierVal - bestSingle.brier1N2)
+      : null;
+
+  // Interdiction stricte de revendiquer une supériorité sans preuve suffisante hors échantillon
+  const superiorityClaimAllowed =
+    sampleAdequate &&
+    combBssVal !== null &&
+    combBssVal > 0 &&
+    deltaBestSingle !== null &&
+    deltaBestSingle <= 0;
+
+  let baselineComparisonSummary: string;
+  if (!sampleAdequate) {
+    baselineComparisonSummary = `Échantillon insuffisant (${eligibleTargets}/${minRecommended}) : aucune conclusion statistique de supériorité autorisée.`;
+  } else if (combBssVal === null || baselineReference.brier1N2 === null || combinedBrierVal === null) {
+    baselineComparisonSummary = 'Comparaison à la référence simple indisponible faute de données suffisantes.';
+  } else if (combBssVal <= 0) {
+    baselineComparisonSummary = `Le rapport combiné (${combinedBrierVal.toFixed(4)}) ne bat PAS la référence simple (${baselineReference.brier1N2.toFixed(4)}, BSS ${(combBssVal * 100).toFixed(1)}%).`;
+  } else if (deltaBestSingle !== null && deltaBestSingle > 0 && bestSingle) {
+    baselineComparisonSummary = `Le combiné bat la référence simple (BSS +${(combBssVal * 100).toFixed(1)}%), mais reste derrière ${bestSingle.id} (+${deltaBestSingle.toFixed(4)} Brier).`;
+  } else {
+    baselineComparisonSummary = `Le combiné (${combinedBrierVal.toFixed(4)}) bat la référence simple (${baselineReference.brier1N2.toFixed(4)}, BSS +${(combBssVal * 100).toFixed(1)}%) et égale/bat le meilleur moteur individuel${bestSingle ? ` (${bestSingle.id})` : ''}.`;
+  }
 
   return {
     status: 'OK',
@@ -2903,6 +3014,12 @@ export function runMultiEngineBacktest(
     zeroFutureLeakageGuaranteed: true,
     sampleAdequateForConclusions: sampleAdequate,
     minimumRecommendedMatches: minRecommended,
+    superiorityClaimAllowed,
+    bestSingleEngineId: (bestSingle?.id as LabEngineId) ?? null,
+    bestSingleEngineBrier1N2: bestSingle?.brier1N2 ?? null,
+    combinedVsBestSingleDeltaBrier: deltaBestSingle,
+    baselineReference,
+    baselineComparisonSummary,
     engines: enginesMetrics,
     byCompetition,
     byMarket,
@@ -2942,6 +3059,6 @@ export function runMultiEngineBacktest(
       ? null
       : `Échantillon limité (${eligibleTargets}/${minRecommended} matchs évalués) : ne pas considérer ces chiffres comme une preuve définitive.`,
     disclaimer:
-      'Backtest walk-forward chronologique strict (zéro fuite future) avec calibration par température et pondération dynamique apprises en ligne uniquement sur le passé.',
+      'Backtest walk-forward chronologique strict (zéro fuite future) avec calibration par température, pondération convexe Simplex-LogLoss et comparaison à une référence simple apprises uniquement sur le passé.',
   };
 }

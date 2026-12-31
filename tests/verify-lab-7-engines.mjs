@@ -7,7 +7,7 @@ import {
   runMultiEngineBacktest,
 } from '../services/multiEngineLab.ts';
 
-console.log('--- VERIFY LAB 7 ENGINES V2.0 (DEEPENED) ---');
+console.log('--- VERIFY LAB 7 ENGINES V2.1 (SIMPLEX + BASELINE + BSS) ---');
 
 // 1. Charger le plus grand échantillon réel disponible (/tmp/drabo_big_hist.json = 203 matchs officiels)
 let realMatches = [];
@@ -161,26 +161,45 @@ assert.ok(contradComp.jensenShannonDivergence > 0.08, `Expected high JSD on cont
 assert.ok(contradComp.agreementLabel === 'CONTRADICTOIRE' || contradComp.agreementLabel === 'DIVERGENT');
 assert.ok(contradReport.decision === 'PRUDENT' || contradReport.decision === 'PAS DE SÉLECTION');
 
-// Test 7: Backtest chronologique complet sur vrai échantillon
+// Test 7: Backtest chronologique complet sur vrai échantillon (V2.1 Simplex + Baseline + BSS)
 if (realMatches.length >= 20) {
   const bt = runMultiEngineBacktest(realMatches, { maxTargets: 150, monteCarloSims: 2000 });
   assert.equal(bt.status, 'OK');
   assert.equal(bt.zeroFutureLeakageGuaranteed, true);
+  assert.ok(bt.baselineReference.evaluatedCount === bt.eligibleTargetsCount, 'Baseline evaluatedCount must match eligibleTargetsCount');
+  assert.ok(bt.baselineReference.brier1N2 !== null && bt.baselineReference.brier1N2 > 0, 'Baseline Brier 1N2 must be > 0');
+  assert.equal(typeof bt.superiorityClaimAllowed, 'boolean', 'superiorityClaimAllowed must be boolean');
+  assert.ok(bt.engines.every((e) => e.brier1N2 === null || Number.isFinite(e.brierSkillScore1N2)), 'Every active engine must carry a finite BSS');
+  assert.ok(bt.byCompetition.every((c) => c.matchesCount === 0 || (c.baselineBrier1N2 !== null && Number.isFinite(c.brierSkillScore1N2))), 'Every competition must carry baselineBrier1N2 and BSS');
+  assert.ok(bt.byMarket.some((m) => m.market === '1 / N / 2' && m.baselineBrier !== null), '1N2 market must carry baselineBrier');
   assert.ok(bt.handicapMarketsSummary.asianHandicapMinus05.count > 0, 'AH -0.5 must be evaluated');
   assert.ok(bt.exactScoreSummary.count > 0, 'Exact scores must be evaluated');
   assert.ok(bt.dynamicWeightsSnapshot.length > 0, 'Dynamic weights snapshot must be populated');
+  assert.ok(bt.dynamicWeightsSnapshot.every((w) => w.method === 'SIMPLEX_LOGLOSS' || w.method === 'FALLBACK_CONSERVATIVE'), 'Every weight must state its optimization method');
   assert.ok(Object.keys(bt.correlationMatrix).length >= 2, 'Correlation matrix must be populated');
+
+  // Test 8: Échantillon insuffisant (< 40) => superiorityClaimAllowed STRICTEMENT false
+  const btSmall = runMultiEngineBacktest(realMatches.slice(0, 30), { maxTargets: 25, monteCarloSims: 1000 });
+  assert.equal(btSmall.sampleAdequateForConclusions, false, 'Small sample must flag sampleAdequateForConclusions=false');
+  assert.equal(btSmall.superiorityClaimAllowed, false, 'Small sample MUST forbid superiorityClaimAllowed');
+
   console.log(`\n--- REAL WALK-FORWARD BACKTEST (${realPath}) ---`);
-  console.log(`Version: ${bt.engineVersion} | Input: ${bt.totalFinishedMatchesInput} | Eligible: ${bt.eligibleTargetsCount} | Adequate(>=40): ${bt.sampleAdequateForConclusions}`);
+  console.log(`Version: ${bt.engineVersion} | Input: ${bt.totalFinishedMatchesInput} | Eligible: ${bt.eligibleTargetsCount} | Adequate(>=40): ${bt.sampleAdequateForConclusions} | SuperiorityAllowed: ${bt.superiorityClaimAllowed}`);
+  console.log(`BestSingle: ${bt.bestSingleEngineId} (${bt.bestSingleEngineBrier1N2}) | DeltaCombinedVsBest: ${bt.combinedVsBestSingleDeltaBrier}`);
+  console.log(`Summary: ${bt.baselineComparisonSummary}`);
+  console.log(`  SIMPLE_BASELINE        n=${String(bt.baselineReference.evaluatedCount).padStart(3)} Brier=${String(bt.baselineReference.brier1N2).padStart(6)} LL=${String(bt.baselineReference.logLoss1N2).padStart(6)} Hit=${String(bt.baselineReference.hitRate1N2Pct).padStart(5)}% O25=${String(bt.baselineReference.brierOver2_5).padStart(6)} BTTS=${String(bt.baselineReference.brierBtts).padStart(6)}`);
   for (const em of bt.engines) {
     console.log(
-      `  ${em.id.padEnd(22)} n=${String(em.evaluatedCount).padStart(3)} Brier=${String(em.brier1N2 ?? '—').padStart(6)} LL=${String(em.logLoss1N2 ?? '—').padStart(6)} Hit=${String(em.hitRate1N2Pct ?? '—').padStart(5)}% ECE=${String(em.ecePct ?? '—').padStart(4)}% O25=${String(em.brierOver2_5 ?? '—').padStart(6)} BTTS=${String(em.brierBtts ?? '—').padStart(6)}`
+      `  ${em.id.padEnd(22)} n=${String(em.evaluatedCount).padStart(3)} Cov=${String(em.coveragePct).padStart(5)}% Brier=${String(em.brier1N2 ?? '—').padStart(6)} BSS=${String(em.brierSkillScore1N2 ?? '—').padStart(7)} LL=${String(em.logLoss1N2 ?? '—').padStart(6)} Hit=${String(em.hitRate1N2Pct ?? '—').padStart(5)}% Cal=${String(em.avgCalibrationGapPct ?? '—').padStart(4)}% ECE=${String(em.ecePct ?? '—').padStart(4)}% O25=${String(em.brierOver2_5 ?? '—').padStart(6)} BTTS=${String(em.brierBtts ?? '—').padStart(6)}`
     );
   }
+  console.log('ByMarket:', JSON.stringify(bt.byMarket));
   console.log('Handicaps:', JSON.stringify(bt.handicapMarketsSummary));
   console.log('ExactScores:', JSON.stringify(bt.exactScoreSummary));
   console.log('DynamicWeights:', JSON.stringify(bt.dynamicWeightsSnapshot));
   console.log('ByComp:', JSON.stringify(bt.byCompetition));
+  console.log('CorrelationMatrix:', JSON.stringify(bt.correlationMatrix));
+  console.log('CalibrationTemps:', JSON.stringify(bt.calibrationTemperatures));
 }
 
-console.log('ALL_LAB_7_ENGINES_V2_TESTS_PASSED');
+console.log('ALL_LAB_7_ENGINES_V2_1_TESTS_PASSED');
