@@ -9,9 +9,9 @@
  */
 
 export const ENGINE_V2_VERSION = 'v2-dixon-coles';
-export const DEFAULT_HALF_LIFE_DAYS = 35;
-export const DEFAULT_SHRINKAGE_K = 3.2;
-export const DEFAULT_VENUE_SHRINKAGE_K = 3.8;
+export const DEFAULT_HALF_LIFE_DAYS = 50;
+export const DEFAULT_SHRINKAGE_K = 5.0;
+export const DEFAULT_VENUE_SHRINKAGE_K = 5.8;
 export const DEFAULT_DIXON_COLES_RHO = -0.03;
 export const DEFAULT_H2H_MAX_WEIGHT = 0.14;
 export const DEFAULT_HOME_ADV_FACTOR = 1.07;
@@ -286,6 +286,17 @@ export interface V2ParameterResult {
   leagueBaseline: LeagueBaselineRates;
   strengths: TeamStrengthMetrics;
   dixonColes: DixonColesDistribution;
+  independentPoisson?: {
+    rho: number;
+    p1: number;
+    px: number;
+    p2: number;
+    bttsPct: number;
+    topScore: string;
+    deltaDrawPct: number;
+    deltaHomePct: number;
+    deltaAwayPct: number;
+  };
   halfTimeDixonColes: DixonColesDistribution | null;
   handicapAnalysis: HandicapAnalysisResult;
   halfTimeHandicapAnalysis: HandicapAnalysisResult | null;
@@ -1514,13 +1525,13 @@ export function computeV2MatchParameters(
   const awayAttackIndex = clamp((aVenueAtt / Math.max(0.4, avgLeagueGoal)) * awaySos.attackFactor, 0.30, 2.55);
   const awayDefenseIndex = clamp((aVenueDef / Math.max(0.4, avgLeagueGoal)) * awaySos.defenseFactor, 0.30, 2.55);
 
-  // Interaction attaque × défense amortie sur petits échantillons (0.35 -> 0.80 à 10/10M) pour éviter la sur-confiance
+  // Interaction attaque × défense amortie (0.25 -> 0.60 à 10/10M) pour éviter d'amplifier la variance sur petits échantillons
   const multH = leagueBaseline.homeGoalsMean * homeAttackIndex * awayDefenseIndex;
   const addH = leagueBaseline.homeGoalsMean * ((homeAttackIndex + awayDefenseIndex) / 2);
   const multA = leagueBaseline.awayGoalsMean * awayAttackIndex * homeDefenseIndex;
   const addA = leagueBaseline.awayGoalsMean * ((awayAttackIndex + homeDefenseIndex) / 2);
   const sampleBalance = clamp((Math.min(homeExt.matchesCount10, awayExt.matchesCount10) - 2) / 8, 0, 1);
-  const multWeight = 0.35 + 0.45 * sampleBalance;
+  const multWeight = 0.25 + 0.35 * sampleBalance;
   let lambdaHomeRaw = multWeight * multH + (1 - multWeight) * addH;
   let lambdaAwayRaw = multWeight * multA + (1 - multWeight) * addA;
 
@@ -1546,6 +1557,7 @@ export function computeV2MatchParameters(
 
   const dixonColes = computeDixonColesDistribution(lambdaHome, lambdaAway, effectiveRho);
   const { cells: fullNormalizedCells } = buildNormalizedScoreCells(lambdaHome, lambdaAway, effectiveRho, dixonColes.maxGoalsUsed);
+  const independentPoisson = computeDixonColesDistribution(lambdaHome, lambdaAway, 0, dixonColes.maxGoalsUsed);
   const handicapAnalysis = computeHandicapAnalysisFromCells(fullNormalizedCells, {
     homeTeamName: homeName,
     awayTeamName: awayName,
@@ -1635,6 +1647,19 @@ export function computeV2MatchParameters(
       note: `Forces normalisées vs ligne de base ${leagueBaseline.source} (${leagueBaseline.matchesUsed}M), shrinkage hiérarchique k=${shrinkageK}/${venueShrinkageK}, ρ adaptatif=${effectiveRho}.`,
     },
     dixonColes,
+    independentPoisson: {
+      rho: 0,
+      p1: independentPoisson.p1,
+      px: independentPoisson.px,
+      p2: independentPoisson.p2,
+      bttsPct: independentPoisson.bttsPct,
+      topScore: independentPoisson.top10Scores[0]
+        ? `${independentPoisson.top10Scores[0].home} - ${independentPoisson.top10Scores[0].away}`
+        : '-',
+      deltaDrawPct: round1(dixonColes.px - independentPoisson.px),
+      deltaHomePct: round1(dixonColes.p1 - independentPoisson.p1),
+      deltaAwayPct: round1(dixonColes.p2 - independentPoisson.p2),
+    },
     halfTimeDixonColes,
     handicapAnalysis,
     halfTimeHandicapAnalysis,
@@ -1961,6 +1986,29 @@ export interface BacktestComparisonResult {
     defaultFallbackCount: number;
     latestRhoApplied: number;
     latestMethod: 'MLE_PAST_ONLY' | 'REGULARIZED_DEFAULT' | 'EXPLICIT_OVERRIDE';
+  };
+  outOfSampleHoldOut?: {
+    available: boolean;
+    splitRatio: string;
+    splitTimestampUtc: string | null;
+    holdOutMatchesCount: number;
+    baselineV1: {
+      brier1N2: number | null;
+      logLoss1N2: number | null;
+      hitRate1N2Pct: number | null;
+      brierOver2_5: number | null;
+      brierBtts: number | null;
+      avgCalibrationGapPct: number | null;
+    } | null;
+    upgradedV2: {
+      brier1N2: number | null;
+      logLoss1N2: number | null;
+      hitRate1N2Pct: number | null;
+      brierOver2_5: number | null;
+      brierBtts: number | null;
+      avgCalibrationGapPct: number | null;
+    } | null;
+    note: string;
   };
   disclaimer: string;
 }
@@ -2323,6 +2371,17 @@ export function runHistoricalBacktest(
 
   const accV1 = createReportAccumulator('Ancien moteur V1 (Poisson 5M brut × 1.06/0.94)');
   const accV2 = createReportAccumulator('Moteur V2 (10M pondéré + Dom/Ext + H2H + Shrinkage + Dixon-Coles MLE)');
+  const accHoldOutV1 = createReportAccumulator('Hold-Out V1 (Poisson indépendant)');
+  const accHoldOutV2 = createReportAccumulator('Hold-Out V2 (Dixon-Coles régularisé)');
+  const evaluatedRecords: Array<{
+    target: StrictFinishedMatch;
+    v1Dc: DixonColesDistribution;
+    v1HtDc: DixonColesDistribution | null;
+    v1Cells: Array<{ home: number; away: number; prob: number }>;
+    v2Dc: DixonColesDistribution;
+    v2HtDc: DixonColesDistribution | null;
+    v2Cells: Array<{ home: number; away: number; prob: number }>;
+  }> = [];
 
   let skipped = 0;
   let evaluated = 0;
@@ -2405,8 +2464,31 @@ export function runHistoricalBacktest(
 
     accV1.record(target, v1.dc, v1.htDc, v1Cells);
     accV2.record(target, v2.dixonColes, v2.halfTimeDixonColes, v2Cells);
+    evaluatedRecords.push({
+      target,
+      v1Dc: v1.dc,
+      v1HtDc: v1.htDc,
+      v1Cells,
+      v2Dc: v2.dixonColes,
+      v2HtDc: v2.halfTimeDixonColes,
+      v2Cells,
+    });
     evaluated++;
   }
+
+  // Test hors échantillon chronologique indépendant : derniers 30% des matchs évalués
+  const holdOutStartIdx = evaluatedRecords.length >= 10
+    ? Math.floor(evaluatedRecords.length * 0.7)
+    : evaluatedRecords.length;
+  for (let h = holdOutStartIdx; h < evaluatedRecords.length; h++) {
+    const rec = evaluatedRecords[h];
+    accHoldOutV1.record(rec.target, rec.v1Dc, rec.v1HtDc, rec.v1Cells);
+    accHoldOutV2.record(rec.target, rec.v2Dc, rec.v2HtDc, rec.v2Cells);
+  }
+  const holdOutCount = evaluatedRecords.length - holdOutStartIdx;
+  const holdOutV1 = holdOutCount > 0 ? accHoldOutV1.build() : null;
+  const holdOutV2 = holdOutCount > 0 ? accHoldOutV2.build() : null;
+  const splitTimestampUtc = holdOutCount > 0 ? evaluatedRecords[holdOutStartIdx].target.utcDate : null;
 
   const r1 = accV1.build();
   const r2 = accV2.build();
@@ -2500,6 +2582,36 @@ export function runHistoricalBacktest(
       defaultFallbackCount,
       latestRhoApplied,
       latestMethod,
+    },
+    outOfSampleHoldOut: {
+      available: holdOutCount > 0 && Boolean(holdOutV1) && Boolean(holdOutV2),
+      splitRatio: '70/30 chronologique strict',
+      splitTimestampUtc,
+      holdOutMatchesCount: holdOutCount,
+      baselineV1: holdOutV1
+        ? {
+            brier1N2: holdOutV1.markets.outcome1N2.brierScore,
+            logLoss1N2: holdOutV1.markets.outcome1N2.logLoss,
+            hitRate1N2Pct: holdOutV1.markets.outcome1N2.hitRatePct,
+            brierOver2_5: holdOutV1.markets.overUnder2_5.brierScore,
+            brierBtts: holdOutV1.markets.btts.brierScore,
+            avgCalibrationGapPct: holdOutV1.avgCalibrationGapPct ?? null,
+          }
+        : null,
+      upgradedV2: holdOutV2
+        ? {
+            brier1N2: holdOutV2.markets.outcome1N2.brierScore,
+            logLoss1N2: holdOutV2.markets.outcome1N2.logLoss,
+            hitRate1N2Pct: holdOutV2.markets.outcome1N2.hitRatePct,
+            brierOver2_5: holdOutV2.markets.overUnder2_5.brierScore,
+            brierBtts: holdOutV2.markets.btts.brierScore,
+            avgCalibrationGapPct: holdOutV2.avgCalibrationGapPct ?? null,
+          }
+        : null,
+      note:
+        holdOutCount > 0
+          ? `Validation hors échantillon indépendante sur les ${holdOutCount} derniers matchs chronologiques (zéro fuite future).`
+          : 'Échantillon insuffisant (< 10 matchs évalués) pour découper un test hors échantillon indépendant.',
     },
     disclaimer:
       'Backtest walk-forward sans fuite future sur matchs officiels réellement terminés. Un meilleur Brier Score / Log Loss mesure la qualité de calibration statistique, jamais une garantie de gains.',

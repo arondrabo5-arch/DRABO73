@@ -8,6 +8,7 @@ import { GitHubConnectPanel } from './components/GitHubConnectPanel';
 import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat } from './components/CornersPoissonCard';
 import { PromoCodesBar } from './components/PromoCodesBar';
 import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
+import { ScreenshotMatchAnalysisPanel } from './components/ScreenshotMatchAnalysisPanel';
 import { FifaEsportsPanel } from './components/FifaEsportsPanel';
 import { BacktestComparisonPanel } from './components/BacktestComparisonPanel';
 import {
@@ -2145,7 +2146,7 @@ export default function App() {
   const [isLoadingSelectedAnalysis, setIsLoadingSelectedAnalysis] = useState<boolean>(false);
   const [selectedAnalysisError, setSelectedAnalysisError] = useState<string | null>(null);
   const [reliabilityFilter, setReliabilityFilter] = useState<'ALL' | 'HAUTE' | 'MODEREE' | 'LIMITEE'>('ALL');
-  const [analysisTabMode, setAnalysisTabMode] = useState<'ALL' | 'POISSON' | 'CUSTOM' | 'CORNERS'>('ALL');
+  const [analysisTabMode, setAnalysisTabMode] = useState<'ALL' | 'POISSON' | 'CUSTOM' | 'SCREENSHOT' | 'CORNERS'>('ALL');
   const [cornersDiagLoading, setCornersDiagLoading] = useState<boolean>(false);
   const [cornersDiagResult, setCornersDiagResult] = useState<{
     connected: boolean;
@@ -6533,10 +6534,11 @@ export default function App() {
                           </button>
                         </div>
 
-                        {/* 4 boutons clairs pour chaque type d'analyse */}
-                        <div className="grid grid-cols-4 gap-1.5" role="tablist" aria-label="Types d'analyse">
+                        {/* 5 boutons clairs pour chaque type d'analyse */}
+                        <div className="grid grid-cols-5 gap-1" role="tablist" aria-label="Types d'analyse">
                           {([
                             { key: 'ALL', label: 'Tout' },
+                            { key: 'SCREENSHOT', label: 'Capture' },
                             { key: 'POISSON', label: 'Poisson' },
                             { key: 'CUSTOM', label: 'Perso.' },
                             { key: 'CORNERS', label: 'Corners' },
@@ -6547,7 +6549,7 @@ export default function App() {
                               role="tab"
                               aria-selected={analysisTabMode === mode.key}
                               onClick={() => setAnalysisTabMode(mode.key)}
-                              className={`py-2 px-1 rounded-xl text-[10px] font-black uppercase tracking-wide border transition-all ${
+                              className={`py-2 px-1 rounded-xl text-[9.5px] font-black uppercase tracking-wide border transition-all ${
                                 analysisTabMode === mode.key
                                   ? 'bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] text-black border-[#fff2be]/50 shadow-md shadow-[#d4af37]/20'
                                   : 'bg-[#121218] text-gray-300 border-[#2f2716] hover:border-[#d4af37]/60 hover:text-[#f5d77f]'
@@ -6557,6 +6559,15 @@ export default function App() {
                             </button>
                           ))}
                         </div>
+
+                        {(analysisTabMode === 'ALL' || analysisTabMode === 'SCREENSHOT') && (
+                          <ScreenshotMatchAnalysisPanel
+                            apiBaseUrl={effectiveBaseUrl}
+                            cooldownSecondsLeft={cooldownSecondsLeft}
+                            onRateLimit={registerRateLimit}
+                            targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                          />
+                        )}
 
                         {(analysisTabMode === 'ALL' || analysisTabMode === 'CUSTOM') && (
                           <CustomMatchAnalysisPanel

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import * as footballService from './services/footballService.ts';
 import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import * as burkinaFasoService from './services/burkinaFasoService.ts';
+import { extractMatchFromScreenshot } from './server/screenshotAnalyzer.ts';
 import {
   VIP_COUPON_ENGINE_VERSION,
   MAX_AUTO_COUPON_MATCHES,
@@ -525,6 +526,8 @@ app.use((req, res, next) => {
   return publicCorsMiddleware(req, res, next);
 });
 
+// Limite élargie uniquement pour l'import de captures d'écran (base64)
+app.use('/api/analyses/screenshot', express.json({ limit: '10mb' }));
 app.use(express.json({ limit: '2mb' }));
 app.use(cookieParser());
 
@@ -880,6 +883,7 @@ app.get('/api/health', (_req, res) => {
       '/api/football-diagnostic',
       '/api/analyses',
       '/api/analyses/custom',
+      '/api/analyses/screenshot',
       '/api/custom-analysis',
       '/api/analyses/:matchId',
       '/api/teams/search',
@@ -1396,10 +1400,13 @@ async function handleCustomAnalysisRequest(req: express.Request, res: express.Re
     const away = String(src.away || src.awayTeam || '').trim();
     const homeId = src.homeId ?? src.homeTeamId ?? null;
     const awayId = src.awayId ?? src.awayTeamId ?? null;
+    const homeAliases = Array.isArray(src.homeAliases) ? src.homeAliases : [];
+    const awayAliases = Array.isArray(src.awayAliases) ? src.awayAliases : [];
+    const competitionHint = src.competitionHint ? String(src.competitionHint).trim().toUpperCase() : null;
     const bypassCache = src.refresh === '1' || src.refresh === 'true' || src.refresh === true || src.bypassCache === true;
 
     const result: any = await footballService.analyzeCustomMatchup(
-      { home, away, homeId, awayId },
+      { home, away, homeId, awayId, homeAliases, awayAliases, competitionHint },
       { bypassCache }
     );
     if (result.status === 'ERROR') {
@@ -1435,6 +1442,115 @@ app.get('/api/analysis/custom', handleCustomAnalysisRequest);
 app.post('/api/analysis/custom', handleCustomAnalysisRequest);
 app.get('/api/custom-analysis', handleCustomAnalysisRequest);
 app.post('/api/custom-analysis', handleCustomAnalysisRequest);
+
+/**
+ * Analyse complète à partir d'une capture d'écran de match (/api/analyses/screenshot)
+ * 1. Lecture OCR stricte côté serveur (Gemini Vision, zéro donnée inventée).
+ * 2. Tentative d'analyse officielle sur ce serveur via footballService.analyzeCustomMatchup.
+ * 3. Si FOOTBALL_DATA_API_KEY n'est pas définie localement, renvoie EXTRACTED_ONLY afin que
+ *    le client interroge immédiatement le serveur Render configuré (/api/analyses/custom).
+ */
+app.post('/api/analyses/screenshot', async (req, res) => {
+  try {
+    const isOwner = Boolean(verifyOwnerBearerToken(req));
+    const body = req.body || {};
+    const extraction = await extractMatchFromScreenshot({
+      dataUrl: body.dataUrl,
+      imageBase64: body.imageBase64,
+      mimeType: body.mimeType,
+    });
+
+    if (extraction.ok === false) {
+      return res.status(extraction.httpStatus).json({
+        status: 'ERROR',
+        success: false,
+        error: extraction.error,
+        message: extraction.message,
+      });
+    }
+
+    const { extracted, model } = extraction;
+    if (!extracted.isFootballMatch || !extracted.homeTeam || !extracted.awayTeam) {
+      return res.status(200).json({
+        status: 'EXTRACTION_INCOMPLETE',
+        success: false,
+        error: !extracted.isFootballMatch ? 'NOT_A_FOOTBALL_MATCH' : 'TEAMS_NOT_READABLE',
+        extracted,
+        model,
+        message: !extracted.isFootballMatch
+          ? 'Cette image ne semble pas montrer clairement un match de football entre deux équipes.'
+          : 'Impossible de lire distinctement les deux équipes sur cette capture. Importez une capture plus nette ou corrigez les noms manuellement.',
+      });
+    }
+
+    const autoAnalyze = body.autoAnalyze !== false;
+    const bypassCache = body.refresh === true || body.refresh === '1' || body.bypassCache === true;
+
+    if (!autoAnalyze) {
+      return res.json({
+        status: 'EXTRACTED_ONLY',
+        success: true,
+        extracted,
+        model,
+        needsClientAnalysis: true,
+        analysisResult: null,
+      });
+    }
+
+    const analysisResult: any = await footballService.analyzeCustomMatchup(
+      {
+        home: extracted.homeTeam,
+        away: extracted.awayTeam,
+        homeAliases: extracted.homeTeamAliases,
+        awayAliases: extracted.awayTeamAliases,
+        competitionHint: extracted.competitionCodeHint,
+      },
+      { bypassCache }
+    );
+
+    if (analysisResult?.error === 'API_KEY_MISSING') {
+      return res.json({
+        status: 'EXTRACTED_ONLY',
+        success: true,
+        extracted,
+        model,
+        needsClientAnalysis: true,
+        analysisResult: null,
+        serverNote:
+          'Capture lue avec succès. Recherche automatique des statistiques officielles en cours via le serveur Render.',
+      });
+    }
+
+    return res.json({
+      status: analysisResult?.status || 'OK',
+      success: Boolean(analysisResult?.success),
+      extracted,
+      model,
+      needsClientAnalysis: false,
+      analysisResult,
+      ...(isOwner
+        ? {
+            isOwner: true,
+            role: 'ADMIN',
+            vipPlan: 'ADMIN_LIFETIME',
+            vipLifetime: true,
+            unlimitedAnalyses: true,
+            dailyAnalysisLimit: null,
+            adsDisabled: true,
+            requiresPayment: false,
+            paymentBypassed: true,
+          }
+        : {}),
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'SCREENSHOT_ANALYSIS_ERROR',
+      message: err?.message || 'Erreur interne lors de l’analyse de la capture d’écran.',
+    });
+  }
+});
 
 async function handleSingleAnalysisRequest(req: express.Request, res: express.Response) {
   try {

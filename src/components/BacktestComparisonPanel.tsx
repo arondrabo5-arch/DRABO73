@@ -96,6 +96,29 @@ interface BacktestResponse {
     latestRhoApplied: number;
     latestMethod: 'MLE_PAST_ONLY' | 'REGULARIZED_DEFAULT' | 'EXPLICIT_OVERRIDE';
   };
+  outOfSampleHoldOut?: {
+    available: boolean;
+    splitRatio: string;
+    splitTimestampUtc: string | null;
+    holdOutMatchesCount: number;
+    baselineV1: {
+      brier1N2: number | null;
+      logLoss1N2: number | null;
+      hitRate1N2Pct: number | null;
+      brierOver2_5: number | null;
+      brierBtts: number | null;
+      avgCalibrationGapPct: number | null;
+    } | null;
+    upgradedV2: {
+      brier1N2: number | null;
+      logLoss1N2: number | null;
+      hitRate1N2Pct: number | null;
+      brierOver2_5: number | null;
+      brierBtts: number | null;
+      avgCalibrationGapPct: number | null;
+    } | null;
+    note: string;
+  };
   disclaimer?: string;
   message?: string;
 }
@@ -375,6 +398,28 @@ export const BacktestComparisonPanel: React.FC<BacktestComparisonPanelProps> = (
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {data.outOfSampleHoldOut?.available && data.outOfSampleHoldOut.baselineV1 && data.outOfSampleHoldOut.upgradedV2 && (
+                <div className="bg-[#0d0d12] border border-[#d4af37]/30 rounded p-2 space-y-1 text-[8.5px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#f5d77f]">🧪 Test hors échantillon ({data.outOfSampleHoldOut.splitRatio})</span>
+                    <span className="text-gray-400">{data.outOfSampleHoldOut.holdOutMatchesCount} matchs</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-gray-300">
+                    <div>
+                      <div className="text-gray-400">Poisson réf. (V1) :</div>
+                      <div>Brier 1N2 : {fmtNum(data.outOfSampleHoldOut.baselineV1.brier1N2)} • LL : {fmtNum(data.outOfSampleHoldOut.baselineV1.logLoss1N2, 3)}</div>
+                      <div>O2.5 : {fmtNum(data.outOfSampleHoldOut.baselineV1.brierOver2_5)} • BTTS : {fmtNum(data.outOfSampleHoldOut.baselineV1.brierBtts)} • Écart : {fmtPct(data.outOfSampleHoldOut.baselineV1.avgCalibrationGapPct)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[#f5d77f]">Dixon-Coles (V2) :</div>
+                      <div>Brier 1N2 : {fmtNum(data.outOfSampleHoldOut.upgradedV2.brier1N2)} • LL : {fmtNum(data.outOfSampleHoldOut.upgradedV2.logLoss1N2, 3)}</div>
+                      <div>O2.5 : {fmtNum(data.outOfSampleHoldOut.upgradedV2.brierOver2_5)} • BTTS : {fmtNum(data.outOfSampleHoldOut.upgradedV2.brierBtts)} • Écart : {fmtPct(data.outOfSampleHoldOut.upgradedV2.avgCalibrationGapPct)}</div>
+                    </div>
+                  </div>
+                  <div className="text-[7.5px] text-gray-400">{data.outOfSampleHoldOut.note}</div>
                 </div>
               )}
 

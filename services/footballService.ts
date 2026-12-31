@@ -5051,17 +5051,36 @@ function computeForecastConfidenceScore(params: {
   hasRealHT: boolean;
   top1X2Pct: number;
   maxAgeDays: number | null;
+  p1?: number;
+  px?: number;
+  p2?: number;
 }): {
   score: number;
   label: string;
   decision: 'JOUABLE' | 'PRUDENT' | 'PASSER';
   reasons: string[];
+  modelUncertaintyPct: number | null;
+  pillars: Array<{ key: string; label: string; status: 'OK' | 'PARTIEL' | 'LIMITÉ'; detail: string }>;
   isProbability: false;
 } {
-  const { dataQualityScore, homeStats, awayStats, hasRealHT, top1X2Pct, maxAgeDays } = params;
+  const { dataQualityScore, homeStats, awayStats, hasRealHT, top1X2Pct, maxAgeDays, p1, px, p2 } = params;
   const minMatches = Math.min(homeStats.matchesCount, awayStats.matchesCount);
   const reasons: string[] = [];
   let score = dataQualityScore;
+
+  // Entropie de Shannon normalisée sur 1/N/2 (0% = certitude totale, 100% = incertitude maximale 33/33/33)
+  let modelUncertaintyPct: number | null = null;
+  if (typeof p1 === 'number' && typeof px === 'number' && typeof p2 === 'number') {
+    const probs = [p1 / 100, px / 100, p2 / 100].filter((v) => v > 0);
+    const sum = probs.reduce((a, b) => a + b, 0);
+    if (sum > 0) {
+      const h = -probs.reduce((acc, v) => {
+        const pn = v / sum;
+        return acc + pn * Math.log(pn);
+      }, 0);
+      modelUncertaintyPct = Math.round(Math.max(0, Math.min(100, (h / Math.log(3)) * 100)));
+    }
+  }
 
   if (minMatches < 3) {
     score = Math.min(score - 6, 42);
@@ -5091,6 +5110,11 @@ function computeForecastConfidenceScore(params: {
     reasons.push(`Écart modéré sur le 1N2 (favori à ${top1X2Pct}%).`);
   }
 
+  if (modelUncertaintyPct !== null && modelUncertaintyPct >= 95) {
+    score -= 6;
+    reasons.push(`Incertitude structurelle élevée du modèle (entropie 1N2 à ${modelUncertaintyPct}%).`);
+  }
+
   if (maxAgeDays !== null && maxAgeDays > 30) {
     score -= 8;
     reasons.push(`Données anciennes (${maxAgeDays} jours depuis le dernier match).`);
@@ -5117,7 +5141,46 @@ function computeForecastConfidenceScore(params: {
     reasons.push('Historique 5/5 complet, données fraîches et signal 1N2 lisible (hors blessures/compositions).');
   }
 
-  return { score, label, decision, reasons, isProbability: false };
+  const pillars: Array<{ key: string; label: string; status: 'OK' | 'PARTIEL' | 'LIMITÉ'; detail: string }> = [
+    {
+      key: 'dataQuantity',
+      label: 'Quantité de données',
+      status: minMatches >= 5 ? 'OK' : minMatches >= 3 ? 'PARTIEL' : 'LIMITÉ',
+      detail: `${homeStats.matchesCount}/5 Dom • ${awayStats.matchesCount}/5 Ext (aucune donnée complétée artificiellement)`,
+    },
+    {
+      key: 'dataFreshness',
+      label: 'Fraîcheur des données',
+      status: maxAgeDays !== null && maxAgeDays <= 14 ? 'OK' : maxAgeDays !== null && maxAgeDays <= 30 ? 'PARTIEL' : 'LIMITÉ',
+      detail: maxAgeDays !== null ? `Dernier match il y a ${maxAgeDays} jour(s)` : 'Âge indisponible',
+    },
+    {
+      key: 'historyQuality',
+      label: 'Qualité historique',
+      status: hasRealHT && homeStats.homeMatchesCount >= 2 && awayStats.awayMatchesCount >= 2 ? 'OK' : hasRealHT || minMatches >= 4 ? 'PARTIEL' : 'LIMITÉ',
+      detail: `Dom: ${homeStats.homeMatchesCount}M • Ext: ${awayStats.awayMatchesCount}M • HT officiel: ${hasRealHT ? 'Oui' : 'Indisponible'}`,
+    },
+    {
+      key: 'statisticalConsistency',
+      label: 'Cohérence statistique',
+      status: avgStdDev <= 1.55 ? 'OK' : avgStdDev <= 1.95 ? 'PARTIEL' : 'LIMITÉ',
+      detail: `Écart-type moyen buts : ${avgStdDev.toFixed(2)} (sommes marchés vérifiées à 100,0%)`,
+    },
+    {
+      key: 'modelUncertainty',
+      label: 'Incertitude du modèle',
+      status: modelUncertaintyPct !== null && modelUncertaintyPct < 82 ? 'OK' : modelUncertaintyPct !== null && modelUncertaintyPct < 93 ? 'PARTIEL' : 'LIMITÉ',
+      detail: modelUncertaintyPct !== null ? `Entropie 1N2 : ${modelUncertaintyPct}% (plus bas = signal plus net)` : 'Non calculée',
+    },
+    {
+      key: 'backtestReference',
+      label: 'Validation backtest',
+      status: 'PARTIEL',
+      detail: 'Indice indépendant d’une probabilité de victoire : consultez /api/backtest (walk-forward sans fuite).',
+    },
+  ];
+
+  return { score, label, decision, reasons, modelUncertaintyPct, pillars, isProbability: false };
 }
 
 function buildStatisticalIndicatorsPayload(params: {
@@ -5708,7 +5771,10 @@ export function generateStatisticalAnalysis(
     awayStats,
     hasRealHT,
     top1X2Pct,
-    maxAgeDays: confidenceIndex.maxAgeDays
+    maxAgeDays: confidenceIndex.maxAgeDays,
+    p1: dc.p1,
+    px: dc.px,
+    p2: dc.p2,
   });
 
   const dataCompletenessNote = hasComplete5History
@@ -6001,6 +6067,8 @@ export function generateStatisticalAnalysis(
       maxAgeDays: confidenceIndex.maxAgeDays,
       breakdown: confidenceIndex.breakdown,
       formula: confidenceIndex.formula,
+      modelUncertaintyPct: forecastConfidence.modelUncertaintyPct,
+      pillars: forecastConfidence.pillars,
       motto: 'LA CONFIANCE RESTE',
       disclaimer: `Qualité données ${confidenceIndex.score}/100 (${confidenceIndex.label}) • Confiance pronostic ${consistencyCheck.isBlocked ? 0 : forecastConfidence.score}/100 (${finalDecision}) — jamais une probabilité de victoire. Source unique Poisson + Dixon-Coles (grille ${dc.gridDimensions}, masse ${dc.probabilityMassCapturedPct}%, ρ=${dc.rho}, 1+N+2 = ${dc.probabilitySumCheck}%).`
     }
@@ -6777,16 +6845,22 @@ const CACHE_TTL_TEAM_DIR_MS = 6 * 60 * 60 * 1000; // 6 heures par compétition
 const TEAM_SEARCH_COMPETITIONS = ['PL', 'PD', 'SA', 'BL1', 'FL1', 'PPL', 'DED', 'ELC', 'CL', 'BSA', 'CLI', 'EC', 'WC'] as const;
 
 const TEAM_SEARCH_ALIASES: Record<string, string[]> = {
+  // France (FL1)
   psg: ['paris saint germain', 'paris sg'],
+  'paris sg': ['paris saint germain'],
   om: ['olympique de marseille', 'marseille'],
   ol: ['olympique lyonnais', 'lyon'],
-  asse: ['saint etienne'],
-  barca: ['fc barcelona', 'barcelona'],
-  barça: ['fc barcelona', 'barcelona'],
-  real: ['real madrid'],
-  rma: ['real madrid'],
-  atletico: ['atletico de madrid', 'atletico madrid'],
-  atm: ['atletico de madrid', 'atletico madrid'],
+  asse: ['as saint etienne', 'saint etienne'],
+  'as saint etienne': ['saint etienne'],
+  losc: ['lille osc', 'lille'],
+  'as monaco': ['monaco'],
+  rennes: ['stade rennais'],
+  nice: ['ogc nice'],
+  lens: ['rc lens'],
+  nantes: ['fc nantes'],
+  strasbourg: ['rc strasbourg alsace'],
+  toulouse: ['toulouse fc'],
+  // Angleterre (PL / ELC)
   'man city': ['manchester city'],
   mcfc: ['manchester city'],
   'man utd': ['manchester united'],
@@ -6794,22 +6868,89 @@ const TEAM_SEARCH_ALIASES: Record<string, string[]> = {
   mufc: ['manchester united'],
   spurs: ['tottenham hotspur'],
   wolves: ['wolverhampton wanderers'],
-  bayern: ['bayern munchen', 'fc bayern munchen'],
+  nufc: ['newcastle united'],
+  newcastle: ['newcastle united'],
+  villa: ['aston villa'],
+  'west ham': ['west ham united'],
+  'crystal palace': ['crystal palace fc'],
+  'nottingham forest': ['nottingham forest fc'],
+  arsenal: ['arsenal fc'],
+  liverpool: ['liverpool fc'],
+  lfc: ['liverpool fc'],
+  chelsea: ['chelsea fc'],
+  cfc: ['chelsea fc'],
+  // Espagne (PD)
+  barca: ['fc barcelona', 'barcelona'],
+  'barça': ['fc barcelona', 'barcelona'],
+  rma: ['real madrid'],
+  'real madrid': ['real madrid cf'],
+  'real betis': ['real betis balompie'],
+  betis: ['real betis balompie', 'real betis'],
+  'real sociedad': ['real sociedad de futbol'],
+  sociedad: ['real sociedad de futbol', 'real sociedad'],
+  atleti: ['club atletico de madrid', 'atletico de madrid', 'atletico madrid'],
+  atletico: ['club atletico de madrid', 'atletico de madrid', 'atletico madrid'],
+  'atletico madrid': ['club atletico de madrid', 'atletico de madrid'],
+  atm: ['club atletico de madrid', 'atletico de madrid'],
+  bilbao: ['athletic club'],
+  'athletic bilbao': ['athletic club'],
+  seville: ['sevilla fc', 'sevilla'],
+  valence: ['valencia cf', 'valencia'],
+  // Allemagne (BL1)
+  bayern: ['fc bayern munchen', 'bayern munchen'],
+  'bayern munich': ['fc bayern munchen', 'bayern munchen'],
   bvb: ['borussia dortmund'],
   dortmund: ['borussia dortmund'],
-  juve: ['juventus'],
-  inter: ['internazionale milano', 'inter milan', 'fc internazionale'],
-  milan: ['ac milan'],
+  gladbach: ['borussia monchengladbach'],
+  'b monchengladbach': ['borussia monchengladbach'],
+  leverkusen: ['bayer 04 leverkusen'],
+  b04: ['bayer 04 leverkusen'],
+  leipzig: ['rb leipzig'],
+  rbl: ['rb leipzig'],
+  frankfurt: ['eintracht frankfurt'],
+  sge: ['eintracht frankfurt'],
+  stuttgart: ['vfb stuttgart'],
+  // Italie (SA)
+  juve: ['juventus fc', 'juventus'],
+  juventus: ['juventus fc'],
+  'inter milan': ['fc internazionale milano', 'internazionale milano'],
+  'fc inter': ['fc internazionale milano', 'internazionale milano'],
+  'ac milan': ['ac milan'],
+  acm: ['ac milan'],
   naples: ['ssc napoli', 'napoli'],
-  sporting: ['sporting clube de portugal', 'sporting cp'],
+  'as roma': ['as roma'],
+  lazio: ['ss lazio'],
+  // Portugal / Pays-Bas (PPL / DED)
+  'sporting cp': ['sporting clube de portugal'],
+  scp: ['sporting clube de portugal', 'sporting cp'],
+  'sporting lisbonne': ['sporting clube de portugal', 'sporting cp'],
   benfica: ['sl benfica'],
   porto: ['fc porto'],
   ajax: ['afc ajax'],
-  psv: ['psv'],
-  arsenal: ['arsenal fc'],
-  liverpool: ['liverpool fc'],
-  chelsea: ['chelsea fc'],
+  psv: ['psv eindhoven', 'psv'],
+  feyenoord: ['feyenoord rotterdam'],
 };
+
+const AMBIGUOUS_SINGLE_TOKENS = new Set([
+  'real',
+  'milan',
+  'inter',
+  'sporting',
+  'manchester',
+  'united',
+  'city',
+  'borussia',
+  'athletic',
+  'olympique',
+  'paris',
+  'madrid',
+  'london',
+  'rome',
+  'fc',
+  'sc',
+  'ac',
+  'as',
+]);
 
 function normalizeTeamQuery(raw: string): string {
   return String(raw || '')
@@ -6836,6 +6977,56 @@ function registerTeamInMap(map: Map<number, OfficialTeamSummary>, rawTeam: any, 
   });
 }
 
+export function pickSafeUniqueTeamCandidate(
+  query: string,
+  candidates: Array<OfficialTeamSummary & { score: number }>
+): OfficialTeamSummary | null {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const qNorm = normalizeTeamQuery(query);
+  // Jamais d'auto-sélection silencieuse sur un mot unique notoirement ambigu (ex: "Real", "Milan", "Manchester")
+  if (AMBIGUOUS_SINGLE_TOKENS.has(qNorm) && candidates.length > 1) {
+    return null;
+  }
+  const top = candidates[0];
+  const second = candidates[1];
+  if (!top || top.score < 85) return null;
+  if (candidates.length === 1) {
+    return AMBIGUOUS_SINGLE_TOKENS.has(qNorm) && top.score < 96 ? null : top;
+  }
+  if (top.score >= 96 && (!second || top.score - second.score >= 6)) {
+    return top;
+  }
+  return null;
+}
+
+export function rankOfficialTeamCandidates(
+  teams: OfficialTeamSummary[],
+  rawQuery: string,
+  options: { aliases?: string[]; competitionHint?: string | null } = {}
+): Array<OfficialTeamSummary & { score: number }> {
+  const norm = normalizeTeamQuery(rawQuery);
+  const compHint = String(options.competitionHint || '').trim().toUpperCase();
+  const extraAliases = Array.isArray(options.aliases)
+    ? options.aliases.map((a) => normalizeTeamQuery(a)).filter((a) => a.length >= 2).slice(0, 4)
+    : [];
+  const scored: Array<OfficialTeamSummary & { score: number }> = [];
+  for (const t of teams) {
+    let best = scoreTeamMatch(t, norm);
+    for (const al of extraAliases) {
+      if (AMBIGUOUS_SINGLE_TOKENS.has(al)) continue;
+      best = Math.max(best, scoreTeamMatch(t, al));
+    }
+    if (best > 0) {
+      // Bonus mineur de départage uniquement si la compétition correspond déjà exactement (jamais sur un faux match)
+      const compBonus =
+        compHint && t.competitionCode && t.competitionCode.toUpperCase() === compHint ? 2 : 0;
+      scored.push({ ...t, score: Math.min(100, best + compBonus) });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  return scored;
+}
+
 function scoreTeamMatch(team: OfficialTeamSummary, rawNorm: string): number {
   if (!rawNorm) return 0;
   const nameNorm = normalizeTeamQuery(team.name);
@@ -6851,13 +7042,16 @@ function scoreTeamMatch(team: OfficialTeamSummary, rawNorm: string): number {
       best = Math.max(best, 100);
       continue;
     }
-    const strippedName = nameNorm.replace(/\b(fc|cf|sc|ac|as|sl|ssc|afc|sv|tsg|vfb|vfl|rc|cd|ud|ca|club|de)\b/g, ' ').replace(/\s+/g, ' ').trim();
-    if (strippedName === q) {
+    const strippedName = nameNorm
+      .replace(/\b(fc|cf|sc|ac|as|sl|ssc|afc|sv|tsg|vfb|vfl|rc|cd|ud|ca|club|de)\b/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (strippedName === q && !AMBIGUOUS_SINGLE_TOKENS.has(q)) {
       best = Math.max(best, 96);
       continue;
     }
     if (shortNorm.startsWith(q) || nameNorm.startsWith(q)) {
-      best = Math.max(best, 88);
+      best = Math.max(best, AMBIGUOUS_SINGLE_TOKENS.has(q) ? 78 : 88);
       continue;
     }
     const qTokens = q.split(' ').filter((t) => t.length >= 2);
@@ -7177,6 +7371,9 @@ export async function analyzeCustomMatchup(
     away?: string;
     homeId?: number | string | null;
     awayId?: number | string | null;
+    homeAliases?: string[];
+    awayAliases?: string[];
+    competitionHint?: string | null;
   },
   options: { bypassCache?: boolean; refresh?: boolean | string } = {}
 ) {
@@ -7193,6 +7390,13 @@ export async function analyzeCustomMatchup(
 
   const homeQuery = String(input.home || '').trim().slice(0, 80);
   const awayQuery = String(input.away || '').trim().slice(0, 80);
+  const homeAliases = Array.isArray(input.homeAliases)
+    ? input.homeAliases.map((s) => String(s || '').trim()).filter((s) => s.length >= 2).slice(0, 3)
+    : [];
+  const awayAliases = Array.isArray(input.awayAliases)
+    ? input.awayAliases.map((s) => String(s || '').trim()).filter((s) => s.length >= 2).slice(0, 3)
+    : [];
+  const competitionHint = input.competitionHint ? String(input.competitionHint).trim().toUpperCase().slice(0, 8) : null;
   const explicitHomeId = isValidNumericId(input.homeId) ? Number(input.homeId) : null;
   const explicitAwayId = isValidNumericId(input.awayId) ? Number(input.awayId) : null;
   const bypassCache = isRefreshRequested(options);
@@ -7216,7 +7420,39 @@ export async function analyzeCustomMatchup(
     };
   }
 
-  // Résolution officielle des deux équipes sur football-data.org V4
+  const resolveCandidatesWithAliases = async (primaryQuery: string, aliases: string[]) => {
+    const first = await searchTeams(primaryQuery, { limit: 8, bypassCache: false });
+    if (first.status === 'ERROR') return first;
+    const mergedMap = new Map<number, OfficialTeamSummary>();
+    for (const t of first.teams) mergedMap.set(t.id, t);
+    let lastRateLimited = first.rateLimited;
+    let lastRetryAfter = first.retryAfterSeconds;
+    if (first.teams.length === 0 || (first.teams[0]?.score ?? 0) < 96) {
+      for (const alias of aliases) {
+        if (AMBIGUOUS_SINGLE_TOKENS.has(normalizeTeamQuery(alias))) continue;
+        const alt = await searchTeams(alias, { limit: 8, bypassCache: false });
+        if (alt.status === 'ERROR') continue;
+        if (alt.rateLimited) {
+          lastRateLimited = true;
+          lastRetryAfter = alt.retryAfterSeconds || lastRetryAfter;
+        }
+        for (const t of alt.teams) mergedMap.set(t.id, t);
+        if (alt.teams[0]?.score >= 96) break;
+      }
+    }
+    const reranked = rankOfficialTeamCandidates(Array.from(mergedMap.values()), primaryQuery, {
+      aliases,
+      competitionHint,
+    }).slice(0, 8);
+    return {
+      ...first,
+      teams: reranked,
+      rateLimited: lastRateLimited,
+      retryAfterSeconds: lastRetryAfter,
+    };
+  };
+
+  // Résolution officielle des deux équipes sur football-data.org V4 (anti-confusion stricte)
   let homeTeam: OfficialTeamSummary | null = null;
   let awayTeam: OfficialTeamSummary | null = null;
   let homeCandidates: Array<OfficialTeamSummary & { score: number }> = [];
@@ -7234,7 +7470,7 @@ export async function analyzeCustomMatchup(
       };
     }
   } else {
-    const hSearch = await searchTeams(homeQuery, { limit: 8, bypassCache: false });
+    const hSearch = await resolveCandidatesWithAliases(homeQuery, homeAliases);
     if (hSearch.status === 'ERROR') return hSearch;
     homeCandidates = hSearch.teams;
     if (homeCandidates.length === 0) {
@@ -7249,7 +7485,6 @@ export async function analyzeCustomMatchup(
           homeCandidates: []
         };
       }
-      // Fallback réel via API-Football v3 si le club est hors des 13 compétitions gratuites football-data.org v4 (ex: Smouha, Pyramids)
       const afFallback = await tryCustomMatchupViaApiFootball(homeQuery, awayQuery, { bypassCache });
       if (afFallback) return afFallback;
       return {
@@ -7257,14 +7492,11 @@ export async function analyzeCustomMatchup(
         success: false,
         httpStatus: 404,
         error: 'HOME_TEAM_NOT_FOUND',
-        message: `Équipe à domicile « ${homeQuery} » introuvable dans les 13 compétitions gratuites football-data.org V4 (PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC). Aucune équipe inventée.`,
+        message: `Équipe à domicile « ${homeQuery} » introuvable dans les 13 compétitions gratuites football-data.org V4 (PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC). Aucune équipe inventée ou substituée.`,
         homeCandidates: []
       };
     }
-    const exactHome = homeCandidates[0].score >= 96 || homeCandidates.length === 1;
-    if (exactHome) {
-      homeTeam = homeCandidates[0];
-    }
+    homeTeam = pickSafeUniqueTeamCandidate(homeQuery, homeCandidates);
   }
 
   if (explicitAwayId) {
@@ -7279,7 +7511,7 @@ export async function analyzeCustomMatchup(
       };
     }
   } else {
-    const aSearch = await searchTeams(awayQuery, { limit: 8, bypassCache: false });
+    const aSearch = await resolveCandidatesWithAliases(awayQuery, awayAliases);
     if (aSearch.status === 'ERROR') return aSearch;
     awayCandidates = aSearch.teams;
     if (awayCandidates.length === 0) {
@@ -7302,15 +7534,12 @@ export async function analyzeCustomMatchup(
         success: false,
         httpStatus: 404,
         error: 'AWAY_TEAM_NOT_FOUND',
-        message: `Équipe à l’extérieur « ${awayQuery} » introuvable dans les 13 compétitions gratuites football-data.org V4 (PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC). Aucune équipe inventée.`,
+        message: `Équipe à l’extérieur « ${awayQuery} » introuvable dans les 13 compétitions gratuites football-data.org V4 (PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC). Aucune équipe inventée ou substituée.`,
         homeCandidates: homeTeam ? [homeTeam] : homeCandidates,
         awayCandidates: []
       };
     }
-    const exactAway = awayCandidates[0].score >= 96 || awayCandidates.length === 1;
-    if (exactAway) {
-      awayTeam = awayCandidates[0];
-    }
+    awayTeam = pickSafeUniqueTeamCandidate(awayQuery, awayCandidates);
   }
 
   // Désambiguïsation propre si plusieurs équipes similaires correspondent
@@ -7452,6 +7681,76 @@ export async function analyzeCustomMatchup(
       // Garde l'état DONNÉES INDISPONIBLES sans jamais bloquer l'analyse buts Poisson
     }
     const isComplete5 = homeCount >= 5 && awayCount >= 5;
+    const h2hMutualMatches = combinedFinished
+      .filter((m: any) => {
+        const mhId = Number(m?.homeTeam?.id);
+        const maId = Number(m?.awayTeam?.id);
+        return (
+          (mhId === homeTeam!.id && maId === awayTeam!.id) ||
+          (mhId === awayTeam!.id && maId === homeTeam!.id)
+        );
+      })
+      .sort((a: any, b: any) => new Date(b.utcDate).getTime() - new Date(a.utcDate).getTime())
+      .slice(0, 10)
+      .map((m: any) => {
+        const hGoals = Number(m?.score?.fullTime?.home);
+        const aGoals = Number(m?.score?.fullTime?.away);
+        const htHome = m?.score?.halfTime?.home;
+        const htAway = m?.score?.halfTime?.away;
+        return {
+          id: m.id ?? null,
+          utcDate: m.utcDate || null,
+          competition: m?.competition?.name || m?.competition?.code || null,
+          homeTeamName: m?.homeTeam?.shortName || m?.homeTeam?.name || 'Domicile',
+          awayTeamName: m?.awayTeam?.shortName || m?.awayTeam?.name || 'Extérieur',
+          homeGoals: Number.isFinite(hGoals) ? hGoals : null,
+          awayGoals: Number.isFinite(aGoals) ? aGoals : null,
+          halfTimeScore:
+            htHome !== null && htHome !== undefined && htAway !== null && htAway !== undefined
+              ? `${Number(htHome)}-${Number(htAway)}`
+              : null,
+          homeTeamId: Number(m?.homeTeam?.id) || null,
+          awayTeamId: Number(m?.awayTeam?.id) || null,
+        };
+      });
+
+    let h2hHomeWins = 0;
+    let h2hDraws = 0;
+    let h2hAwayWins = 0;
+    let h2hGoalsHome = 0;
+    let h2hGoalsAway = 0;
+    for (const hm of h2hMutualMatches) {
+      if (hm.homeGoals === null || hm.awayGoals === null) continue;
+      const isSameOrientation = hm.homeTeamId === homeTeam!.id;
+      const targetHomeG = isSameOrientation ? hm.homeGoals : hm.awayGoals;
+      const targetAwayG = isSameOrientation ? hm.awayGoals : hm.homeGoals;
+      h2hGoalsHome += targetHomeG;
+      h2hGoalsAway += targetAwayG;
+      if (targetHomeG > targetAwayG) h2hHomeWins += 1;
+      else if (targetHomeG < targetAwayG) h2hAwayWins += 1;
+      else h2hDraws += 1;
+    }
+
+    const formatRecentWindow = (matches: any[]) =>
+      (matches || []).slice(0, 10).map((m: any) => ({
+        id: m?.id ?? null,
+        utcDate: m?.utcDate || null,
+        competition: m?.competition?.name || m?.competition?.code || null,
+        homeTeamName: m?.homeTeam?.shortName || m?.homeTeam?.name || 'Dom',
+        awayTeamName: m?.awayTeam?.shortName || m?.awayTeam?.name || 'Ext',
+        homeGoals: m?.score?.fullTime?.home ?? null,
+        awayGoals: m?.score?.fullTime?.away ?? null,
+        halfTimeScore:
+          m?.score?.halfTime?.home !== null &&
+          m?.score?.halfTime?.home !== undefined &&
+          m?.score?.halfTime?.away !== null &&
+          m?.score?.halfTime?.away !== undefined
+            ? `${Number(m.score.halfTime.home)}-${Number(m.score.halfTime.away)}`
+            : null,
+        homeTeamId: Number(m?.homeTeam?.id) || null,
+        awayTeamId: Number(m?.awayTeam?.id) || null,
+      }));
+
     const payload = {
       status: 'OK',
       success: true,
@@ -7461,6 +7760,26 @@ export async function analyzeCustomMatchup(
       homeTeam,
       awayTeam,
       analysis,
+      headToHead: {
+        available: h2hMutualMatches.length > 0,
+        matchesCount: h2hMutualMatches.length,
+        homeWins: h2hHomeWins,
+        draws: h2hDraws,
+        awayWins: h2hAwayWins,
+        homeGoalsTotal: h2hGoalsHome,
+        awayGoalsTotal: h2hGoalsAway,
+        sourceNote:
+          h2hMutualMatches.length > 0
+            ? `${h2hMutualMatches.length} confrontation(s) directe(s) officielle(s) trouvée(s) dans les 10 derniers matchs.`
+            : 'Aucune confrontation directe officielle trouvée dans la fenêtre des 10 derniers matchs de chaque équipe.',
+        matches: h2hMutualMatches,
+      },
+      recentWindow: {
+        homeMatchesCount: Math.min(10, homeCount),
+        awayMatchesCount: Math.min(10, awayCount),
+        homeMatches: formatRecentWindow(homeLast5.matches || []),
+        awayMatches: formatRecentWindow(awayLast5.matches || []),
+      },
       reliability: {
         complete5Matches: isComplete5,
         reliable: !analysis.insufficientData && isComplete5,
