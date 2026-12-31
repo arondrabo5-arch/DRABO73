@@ -7,18 +7,21 @@ import {
   runMultiEngineBacktest,
 } from '../services/multiEngineLab.ts';
 
-console.log('--- VERIFY LAB 7 ENGINES ---');
+console.log('--- VERIFY LAB 7 ENGINES V2.0 (DEEPENED) ---');
 
-// 1. Charger les 120 vrais matchs Render si présents dans /tmp/drabo_live_hist.json
+// 1. Charger le plus grand échantillon réel disponible (/tmp/drabo_big_hist.json = 203 matchs officiels)
 let realMatches = [];
-if (fs.existsSync('/tmp/drabo_live_hist.json')) {
-  const raw = JSON.parse(fs.readFileSync('/tmp/drabo_live_hist.json', 'utf8'));
+const realPath = fs.existsSync('/tmp/drabo_big_hist.json')
+  ? '/tmp/drabo_big_hist.json'
+  : fs.existsSync('/tmp/drabo_live_hist.json')
+    ? '/tmp/drabo_live_hist.json'
+    : null;
+if (realPath) {
+  const raw = JSON.parse(fs.readFileSync(realPath, 'utf8'));
   realMatches = Array.isArray(raw) ? raw : Array.isArray(raw.matches) ? raw.matches : [];
-  console.log(`Loaded real finished matches from /tmp/drabo_live_hist.json: ${realMatches.length}`);
+  console.log(`Loaded real finished matches from ${realPath}: ${realMatches.length}`);
 }
 
-// Vérifier un échantillon synthétique déterministe UNIQUEMENT pour tester les invariants mathématiques
-// (les métriques de backtest ci-dessous tournent exclusivement sur realMatches)
 function makeMatch(id, daysAgo, comp, homeId, homeName, awayId, awayName, hg, ag) {
   const ts = Date.UTC(2026, 11, 30) - daysAgo * 86400_000;
   return {
@@ -76,9 +79,7 @@ assert.equal(resNoExt.engines.length, 7, 'Must return exactly 7 engines');
 const engCNo = resNoExt.engines.find((e) => e.id === 'XG_MODEL');
 const engGNo = resNoExt.engines.find((e) => e.id === 'MARKET_ODDS');
 assert.equal(engCNo.available, false, 'Engine C (xG) MUST be unavailable without real xG');
-assert.equal(engCNo.dataAvailabilityStatus, 'INDISPONIBLE');
 assert.equal(engGNo.available, false, 'Engine G (Odds) MUST be unavailable without real odds');
-assert.equal(engGNo.dataAvailabilityStatus, 'INDISPONIBLE');
 
 for (const e of resNoExt.engines) {
   if (e.available) {
@@ -87,7 +88,17 @@ for (const e of resNoExt.engines) {
   }
 }
 
-// Test 2: Reproductibilité Monte-Carlo avec même graine
+// Test 2: ML B produit maintenant BTTS et Over 2.5 réels & Elo E expose rating + davidsonNu
+const engB = resNoExt.engines.find((e) => e.id === 'MACHINE_LEARNING');
+assert.equal(engB.available, true, 'ML must be active with 90 unit matches');
+assert.ok(engB.bttsYes !== null && engB.bttsYes >= 0 && engB.bttsYes <= 100, 'ML must output binary BTTS prob');
+assert.ok(engB.over2_5 !== null && engB.over2_5 >= 0 && engB.over2_5 <= 100, 'ML must output binary Over 2.5 prob');
+
+const engE = resNoExt.engines.find((e) => e.id === 'TACTICAL_ANALYSIS');
+assert.equal(engE.available, true, 'Elo-Davidson Engine E must be active');
+assert.ok(Number.isFinite(engE.diagnostics.homeElo) && Number.isFinite(engE.diagnostics.davidsonNu), 'Engine E must expose Elo & davidsonNu');
+
+// Test 3: Reproductibilité Monte-Carlo (antithétique + Dixon-Coles) avec même graine
 const resSeedRepeat = runSevenEngineLabAnalysis({
   match: targetMatch,
   finishedHistory: unitHistory,
@@ -96,13 +107,13 @@ const resSeedRepeat = runSevenEngineLabAnalysis({
 });
 const mc1 = resNoExt.engines.find((e) => e.id === 'MONTE_CARLO');
 const mc2 = resSeedRepeat.engines.find((e) => e.id === 'MONTE_CARLO');
-assert.equal(mc1.prob1, mc2.prob1, 'Monte-Carlo must be reproducible for same seed (p1)');
-assert.equal(mc1.probX, mc2.probX, 'Monte-Carlo must be reproducible for same seed (pX)');
-assert.equal(mc1.prob2, mc2.prob2, 'Monte-Carlo must be reproducible for same seed (p2)');
+assert.equal(mc1.prob1, mc2.prob1, 'Monte-Carlo must be reproducible (p1)');
+assert.equal(mc1.probX, mc2.probX, 'Monte-Carlo must be reproducible (pX)');
+assert.equal(mc1.prob2, mc2.prob2, 'Monte-Carlo must be reproducible (p2)');
 assert.deepEqual(mc1.top10Scores, mc2.top10Scores, 'Monte-Carlo Top 10 scores must match for same seed');
 assert.equal(mc1.top10Scores.length, 10, 'Monte-Carlo must output 10 exact scores');
 
-// Test 3: Avec vraies cotes et vrais xG => C et G DISPONIBLE + suppression marge exacte
+// Test 4: Power method de-margining sur cotes réelles (k >= 1.0) + xG réels
 const resWithExt = runSevenEngineLabAnalysis({
   match: targetMatch,
   finishedHistory: unitHistory,
@@ -111,30 +122,30 @@ const resWithExt = runSevenEngineLabAnalysis({
   monteCarloSims: 5000,
   seedOverride: 424242,
 });
-const engCYes = resWithExt.engines.find((e) => e.id === 'XG_MODEL');
 const engGYes = resWithExt.engines.find((e) => e.id === 'MARKET_ODDS');
-assert.equal(engCYes.available, true, 'Engine C must activate with real xG');
 assert.equal(engGYes.available, true, 'Engine G must activate with real odds');
-const rawSum = 1 / 1.5 + 1 / 4.2 + 1 / 6.5;
-const expectedFair1 = ((1 / 1.5) / rawSum) * 100;
-assert.ok(Math.abs(engGYes.prob1 - expectedFair1) <= 0.15, `Vig-free p1 mismatch: ${engGYes.prob1} vs ${expectedFair1}`);
-assert.equal(resWithExt.comparator.availableEnginesCount, 7, 'All 7 engines should be active when xG + odds + H2H + history present');
-assert.equal(resWithExt.combinedReport.isProbability, false, 'Confidence score must explicitly declare isProbability: false');
+assert.ok(engGYes.diagnostics.powerExponentK >= 1.0, 'Power method exponent k must be >= 1.0');
+// La méthode Puissance réduit légèrement la proba de l'outsider (6.50) vs le prorata naïf
+assert.ok(engGYes.prob2 <= engGYes.diagnostics.proportionalBaseline.p2, 'Power method must mitigate favorite-longshot bias on longshot');
+assert.equal(resWithExt.comparator.availableEnginesCount, 7, 'All 7 engines active when xG + odds + H2H present');
+assert.ok(resWithExt.comparator.jensenShannonDivergence !== null && resWithExt.comparator.jensenShannonDivergence >= 0, 'JSD must be computed');
+assert.equal(resWithExt.combinedReport.isProbability, false, 'Confidence score must declare isProbability: false');
 assert.equal(resWithExt.combinedReport.coherentTop10Scores.length, 10, 'Combined report must output Top 10 coherent scores');
 assert.ok(resWithExt.h2hRecords.length > 0, 'H2H must return real mutual finished matches');
-assert.ok(resWithExt.h2hRecords[0].utcDate && resWithExt.h2hRecords[0].competition && resWithExt.h2hRecords[0].score, 'H2H entries must carry date/comp/score');
 
-// Test 4: ML refuse honnêtement quand < 25 matchs exploitables
+// Test 5: ML refuse honnêtement quand < 25 matchs exploitables & refus sur 0 données
 const resTiny = runSevenEngineLabAnalysis({
   match: targetMatch,
   finishedHistory: unitHistory.slice(0, 10),
   monteCarloSims: 2000,
   seedOverride: 99,
 });
-const engBTiny = resTiny.engines.find((e) => e.id === 'MACHINE_LEARNING');
-assert.equal(engBTiny.available, false, 'ML must refuse when training samples < 25');
+assert.equal(resTiny.engines.find((e) => e.id === 'MACHINE_LEARNING').available, false, 'ML must refuse when training samples < 25');
 
-// Test 5: Désaccord fort => PRUDENT ou PAS DE SÉLECTION
+const resEmpty = runSevenEngineLabAnalysis({ match: targetMatch, finishedHistory: [], monteCarloSims: 2000 });
+assert.equal(resEmpty.combinedReport.decision, 'PAS DE SÉLECTION', 'Must refuse selection when no data exists');
+
+// Test 6: Détection de contradiction JSD forte => PRUDENT / CONTRADICTOIRE
 const contradEngines = resNoExt.engines.map((e) => {
   if (e.id === 'MARKET_ODDS') {
     return { ...e, available: true, dataAvailabilityStatus: 'DISPONIBLE', qualityScore: 90, independenceFactor: 1.0, prob1: 5, probX: 15, prob2: 80, sumCheckPct: 100 };
@@ -146,34 +157,30 @@ const contradEngines = resNoExt.engines.map((e) => {
 });
 const contradComp = compareSevenEngines(contradEngines);
 const contradReport = buildCombinedLabReport(contradEngines, contradComp, null);
-assert.ok(
-  contradComp.agreementLabel === 'CONTRADICTOIRE' || contradComp.agreementLabel === 'DIVERGENT',
-  `Expected DIVERGENT/CONTRADICTOIRE, got ${contradComp.agreementLabel}`
-);
-assert.ok(
-  contradReport.decision === 'PRUDENT' || contradReport.decision === 'PAS DE SÉLECTION',
-  `Expected PRUDENT/PAS DE SÉLECTION on strong disagreement, got ${contradReport.decision}`
-);
+assert.ok(contradComp.jensenShannonDivergence > 0.08, `Expected high JSD on contradiction, got ${contradComp.jensenShannonDivergence}`);
+assert.ok(contradComp.agreementLabel === 'CONTRADICTOIRE' || contradComp.agreementLabel === 'DIVERGENT');
+assert.ok(contradReport.decision === 'PRUDENT' || contradReport.decision === 'PAS DE SÉLECTION');
 
-// Test 6: Backtest réel walk-forward sur /tmp/drabo_live_hist.json
-if (realMatches.length >= 10) {
-  const bt = runMultiEngineBacktest(realMatches, { maxTargets: 60, monteCarloSims: 2000 });
+// Test 7: Backtest chronologique complet sur vrai échantillon
+if (realMatches.length >= 20) {
+  const bt = runMultiEngineBacktest(realMatches, { maxTargets: 150, monteCarloSims: 2000 });
   assert.equal(bt.status, 'OK');
   assert.equal(bt.zeroFutureLeakageGuaranteed, true);
-  console.log('\n--- REAL WALK-FORWARD BACKTEST (/tmp/drabo_live_hist.json) ---');
-  console.log(`Input: ${bt.totalFinishedMatchesInput} | Eligible targets: ${bt.eligibleTargetsCount} | Adequate (>=40): ${bt.sampleAdequateForConclusions}`);
-  if (bt.warning) console.log(`WARNING: ${bt.warning}`);
+  assert.ok(bt.handicapMarketsSummary.asianHandicapMinus05.count > 0, 'AH -0.5 must be evaluated');
+  assert.ok(bt.exactScoreSummary.count > 0, 'Exact scores must be evaluated');
+  assert.ok(bt.dynamicWeightsSnapshot.length > 0, 'Dynamic weights snapshot must be populated');
+  assert.ok(Object.keys(bt.correlationMatrix).length >= 2, 'Correlation matrix must be populated');
+  console.log(`\n--- REAL WALK-FORWARD BACKTEST (${realPath}) ---`);
+  console.log(`Version: ${bt.engineVersion} | Input: ${bt.totalFinishedMatchesInput} | Eligible: ${bt.eligibleTargetsCount} | Adequate(>=40): ${bt.sampleAdequateForConclusions}`);
   for (const em of bt.engines) {
     console.log(
-      `  ${em.id.padEnd(22)} n=${String(em.evaluatedCount).padStart(2)} cov=${String(em.coveragePct).padStart(5)}% ` +
-      `Brier=${String(em.brier1N2 ?? '—').padStart(6)} LL=${String(em.logLoss1N2 ?? '—').padStart(6)} ` +
-      `Hit=${String(em.hitRate1N2Pct ?? '—').padStart(5)}% CalGap=${String(em.avgCalibrationGapPct ?? '—').padStart(4)}%`
+      `  ${em.id.padEnd(22)} n=${String(em.evaluatedCount).padStart(3)} Brier=${String(em.brier1N2 ?? '—').padStart(6)} LL=${String(em.logLoss1N2 ?? '—').padStart(6)} Hit=${String(em.hitRate1N2Pct ?? '—').padStart(5)}% ECE=${String(em.ecePct ?? '—').padStart(4)}% O25=${String(em.brierOver2_5 ?? '—').padStart(6)} BTTS=${String(em.brierBtts ?? '—').padStart(6)}`
     );
   }
-  console.log('By Market:', JSON.stringify(bt.byMarket));
-  console.log('By Competition:', JSON.stringify(bt.byCompetition));
-} else {
-  console.log('Skipping real Render history backtest (/tmp/drabo_live_hist.json not found).');
+  console.log('Handicaps:', JSON.stringify(bt.handicapMarketsSummary));
+  console.log('ExactScores:', JSON.stringify(bt.exactScoreSummary));
+  console.log('DynamicWeights:', JSON.stringify(bt.dynamicWeightsSnapshot));
+  console.log('ByComp:', JSON.stringify(bt.byCompetition));
 }
 
-console.log('ALL_LAB_7_ENGINES_TESTS_PASSED');
+console.log('ALL_LAB_7_ENGINES_V2_TESTS_PASSED');

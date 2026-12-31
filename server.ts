@@ -1653,19 +1653,22 @@ async function collectFinishedMatchesForLab(options: {
     }
   }
   if (requestedComps.length === 0) {
-    requestedComps.push('PL', 'PD');
+    requestedComps.push('PL', 'PD', 'SA', 'ELC', 'BL1', 'FL1');
   }
 
   let liveCalls = 0;
-  for (const code of requestedComps.slice(0, 3)) {
+  for (const code of requestedComps.slice(0, 6)) {
     const snap = footballService.getRateLimitSnapshot();
-    if (liveCalls >= 2 || snap.cooldownActive) break;
+    if (snap.cooldownActive) break;
     try {
       const compRes: any = await footballService.fetchCompetitionFinishedMatches(code, { bypassCache });
       if (compRes?.status === 'OK') {
         pushAll(compRes.matches || []);
       }
-      if (!compRes?.cacheHit) liveCalls++;
+      if (!compRes?.cacheHit) {
+        liveCalls++;
+        if (liveCalls >= 3) break;
+      }
     } catch {
       // Ne jamais faire échouer toute l'analyse si une ligue secondaire est indisponible
     }
@@ -1929,8 +1932,8 @@ app.get('/api/lab/backtest', async (req, res) => {
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const rawComps = typeof req.query.competitions === 'string' ? req.query.competitions : '';
     const competitions = rawComps
-      ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean).slice(0, 3)
-      : ['PL', 'PD'];
+      ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean).slice(0, 6)
+      : ['PL', 'PD', 'SA', 'ELC', 'BL1', 'FL1'];
     const cacheKey = competitions.join('_');
     const cached = labBacktestCache.get(cacheKey);
     if (!bypassCache && cached && Date.now() - cached.ts < LAB_BACKTEST_CACHE_TTL_MS) {
@@ -1949,8 +1952,8 @@ app.get('/api/lab/backtest', async (req, res) => {
 
     const maxTargetsRaw = Number(req.query.maxTargets);
     const maxTargets = Number.isFinite(maxTargetsRaw) && maxTargetsRaw >= 10
-      ? Math.min(120, Math.round(maxTargetsRaw))
-      : 60;
+      ? Math.min(250, Math.round(maxTargetsRaw))
+      : 200;
 
     const report = runMultiEngineBacktest(hist.matches, {
       maxTargets,
