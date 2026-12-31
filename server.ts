@@ -1933,15 +1933,19 @@ app.get('/api/lab/backtest', async (req, res) => {
     const rawComps = typeof req.query.competitions === 'string' ? req.query.competitions : '';
     const competitions = rawComps
       ? rawComps.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean).slice(0, 6)
-      : ['PL', 'PD', 'SA', 'ELC', 'BL1', 'FL1'];
+      : ['PL', 'PD'];
     const maxTargetsRaw = Number(req.query.maxTargets);
     const maxTargets = Number.isFinite(maxTargetsRaw) && maxTargetsRaw >= 10
       ? Math.min(250, Math.round(maxTargetsRaw))
-      : 160;
+      : 100;
     const cacheKey = `${competitions.join('_')}_mt${maxTargets}`;
     const cached = labBacktestCache.get(cacheKey);
     if (!bypassCache && cached && Date.now() - cached.ts < LAB_BACKTEST_CACHE_TTL_MS) {
-      return res.json({ ...cached.payload, cacheHit: true });
+      return res.json({
+        ...cached.payload,
+        cacheHit: true,
+        cacheAgeSeconds: Math.round((Date.now() - cached.ts) / 1000),
+      });
     }
 
     const hist = await collectFinishedMatchesForLab({ bypassCache, competitions });
@@ -1964,6 +1968,7 @@ app.get('/api/lab/backtest', async (req, res) => {
       dataSource: 'football-data.org v4',
       competitionsRequested: competitions,
       cacheHit: false,
+      cacheAgeSeconds: 0,
     };
     labBacktestCache.set(cacheKey, { ts: Date.now(), payload });
     return res.json(payload);

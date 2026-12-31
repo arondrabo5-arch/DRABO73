@@ -2260,6 +2260,7 @@ export default function App() {
   // Diagnostic de connexion Render (6 endpoints officiels)
   const [serverStatus, setServerStatus] = useState<any>(null);
   const [renderDirectStatus, setRenderDirectStatus] = useState<any>(null);
+  const [lastDataOrigin, setLastDataOrigin] = useState<'live' | 'cache' | 'stale' | 'unknown'>('unknown');
   const [endpointDiagnostics, setEndpointDiagnostics] = useState<EndpointCheckResult[]>([]);
   const [isCheckingServer, setIsCheckingServer] = useState<boolean>(false);
   const [pingLatencyMs, setPingLatencyMs] = useState<number | null>(null);
@@ -2901,8 +2902,19 @@ export default function App() {
             }
             const footballConnected =
               json?.footballData?.connected !== false && json?.footballTokenConfigured !== false;
+            const isStale = Boolean(json?.stale === true || json?.footballData?.stale === true);
+            const isCache = Boolean(json?.cacheHit === true || json?.source === 'cache');
+            const diagState =
+              res.status === 200 && footballConnected
+                ? isStale
+                  ? 'STALE_DATA'
+                  : isCache
+                    ? 'CACHE_LOCAL'
+                    : 'LIVE'
+                : 'API_KEY_ERROR';
             setRenderDirectStatus({
               ok: res.status === 200 && footballConnected,
+              state: diagState,
               httpStatus: res.status,
               target: chosenTarget,
               url: base || 'LOCAL (/api)',
@@ -2939,6 +2951,17 @@ export default function App() {
         } else {
           epOk = false;
           msg = `HTTP ${res.status} • ${parsedCheck.errorMessage}`;
+          if (ep === '/api/status') {
+            setRenderDirectStatus({
+              ok: false,
+              state: res.status >= 500 || res.status === 0 ? 'NETWORK_ERROR' : 'API_KEY_ERROR',
+              httpStatus: res.status,
+              target: chosenTarget,
+              url: base || 'LOCAL (/api)',
+              latencyMs,
+              testedAt: formatOuagaSyncClock()
+            });
+          }
         }
         checks.push({
           endpoint: ep,
@@ -2949,6 +2972,18 @@ export default function App() {
           testedAt: formatOuagaSyncClock()
         });
       } catch (err: any) {
+        if (ep === '/api/status') {
+          setRenderDirectStatus({
+            ok: false,
+            state: 'NETWORK_ERROR',
+            httpStatus: 0,
+            target: chosenTarget,
+            url: base || 'LOCAL (/api)',
+            errorMessage: err?.message || 'Réseau indisponible',
+            latencyMs: Math.round(performance.now() - start),
+            testedAt: formatOuagaSyncClock()
+          });
+        }
         checks.push({
           endpoint: ep,
           status: 0,
@@ -3151,7 +3186,15 @@ export default function App() {
                   setServerTodayOuagaKey(srvUpcomingToday);
                 }
                 upcomingList = upJson.matches.filter(isValidMatchRecord);
-                if (upJson.source === 'cache') upcomingSourceTag = 'cache';
+                if (upJson.stale === true) {
+                  upcomingSourceTag = 'périmé';
+                  setLastDataOrigin('stale');
+                } else if (upJson.source === 'cache' || upJson.cacheHit === true) {
+                  upcomingSourceTag = 'cache';
+                  setLastDataOrigin('cache');
+                } else {
+                  setLastDataOrigin('live');
+                }
               } else {
                 upcomingErrorMessage =
                   upJson?.message ||
@@ -4779,22 +4822,31 @@ export default function App() {
                 <div className="bg-[#0b0b0e] p-3 rounded-xl border border-[#262114] space-y-2 mb-4">
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-gray-400">Serveur Render :</span>
-                    {renderDirectStatus ? (
-                      renderDirectStatus.ok ? (
+                    {(() => {
+                      const dataAgeMs = lastMatchesFetchAtRef.current > 0 ? Date.now() - lastMatchesFetchAtRef.current : 0;
+                      const isDataStale = lastDataOrigin === 'stale' || (lastMatchesFetchAtRef.current > 0 && dataAgeMs > 30 * 60 * 1000);
+                      if (!renderDirectStatus) {
+                        return <span className="font-mono text-[#f5d77f] font-bold">Vérification...</span>;
+                      }
+                      if (renderDirectStatus.state === 'NETWORK_ERROR' || renderDirectStatus.httpStatus === 0) {
+                        return <span className="font-mono text-red-400 font-bold">ERREUR RÉSEAU</span>;
+                      }
+                      if (!renderDirectStatus.ok) {
+                        return <span className="font-mono text-red-400 font-bold">CLÉ API / ERREUR ({renderDirectStatus.httpStatus})</span>;
+                      }
+                      if (isDataStale || renderDirectStatus.state === 'STALE_DATA') {
+                        return <span className="font-mono text-amber-300 font-bold">DONNÉES PÉRIMÉES</span>;
+                      }
+                      if (lastDataOrigin === 'cache' || renderDirectStatus.state === 'CACHE_LOCAL') {
+                        return <span className="font-mono text-sky-300 font-bold">CACHE LOCAL (HTTP {renderDirectStatus.httpStatus})</span>;
+                      }
+                      return (
                         <span className="font-mono text-[#10b981] font-bold flex items-center gap-1.5">
                           <span className="w-2 h-2 rounded-full bg-[#10b981]" />
-                          En ligne (HTTP {renderDirectStatus.httpStatus} • {pingLatencyMs ?? renderDirectStatus.latencyMs} ms)
+                          SERVEUR LIVE (HTTP {renderDirectStatus.httpStatus} • {pingLatencyMs ?? renderDirectStatus.latencyMs} ms)
                         </span>
-                      ) : (
-                        <span className="font-mono text-red-400 font-bold">
-                          Hors ligne / Erreur
-                        </span>
-                      )
-                    ) : (
-                      <span className="font-mono text-[#f5d77f] font-bold">
-                        Vérification...
-                      </span>
-                    )}
+                      );
+                    })()}
                   </div>
                   <div className="text-[11px] font-mono text-gray-400 truncate">
                     https://drabo73-we6c.onrender.com
@@ -4807,9 +4859,9 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 9 Raccourcis Rapides de navigation du smartphone */}
+                {/* 10 Raccourcis Rapides de navigation du smartphone */}
                 <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-gray-400 mb-2">9 Écrans de l&apos;application :</div>
+                  <div className="text-xs font-bold text-gray-400 mb-2">10 Écrans de l&apos;application :</div>
                   <div className="grid grid-cols-3 gap-1.5 text-[11px]">
                     <button
                       onClick={() => navigateToPhoneScreen('home')}
@@ -9483,16 +9535,51 @@ export default function App() {
                   <div className="text-xs text-gray-400 mb-1">
                     Cible testée ({renderDirectStatus?.target === 'local' ? 'LOCAL' : 'RENDER'})
                   </div>
-                  {renderDirectStatus ? (
-                    <div className={`text-sm font-bold flex items-center gap-1.5 ${renderDirectStatus.ok ? 'text-[#10b981]' : 'text-red-400'}`}>
-                      <span className={`w-2.5 h-2.5 rounded-full ${renderDirectStatus.ok ? 'bg-[#10b981]' : 'bg-red-500'}`} />
-                      {renderDirectStatus.ok
-                        ? `Connecté (HTTP ${renderDirectStatus.httpStatus})`
-                        : `Clé API / Flux en erreur (HTTP ${renderDirectStatus.httpStatus || 0})`}
-                    </div>
-                  ) : (
-                    <div className="text-sm font-bold text-[#f5d77f]">Vérification...</div>
-                  )}
+                  {(() => {
+                    if (!renderDirectStatus) {
+                      return <div className="text-sm font-bold text-[#f5d77f]">Vérification...</div>;
+                    }
+                    const dataAgeMs = lastMatchesFetchAtRef.current > 0 ? Date.now() - lastMatchesFetchAtRef.current : 0;
+                    const isDataStale = lastDataOrigin === 'stale' || (lastMatchesFetchAtRef.current > 0 && dataAgeMs > 30 * 60 * 1000);
+                    if (renderDirectStatus.state === 'NETWORK_ERROR' || renderDirectStatus.httpStatus === 0) {
+                      return (
+                        <div className="text-sm font-bold flex items-center gap-1.5 text-red-400">
+                          <span className="w-2.5 h-2.5 rounded-full bg-red-500" />
+                          ERREUR RÉSEAU (HTTP 0)
+                        </div>
+                      );
+                    }
+                    if (!renderDirectStatus.ok) {
+                      return (
+                        <div className="text-sm font-bold flex items-center gap-1.5 text-red-400">
+                          <span className="w-2.5 h-2.5 rounded-full bg-red-500" />
+                          Clé API / Flux en erreur (HTTP {renderDirectStatus.httpStatus})
+                        </div>
+                      );
+                    }
+                    if (isDataStale || renderDirectStatus.state === 'STALE_DATA') {
+                      return (
+                        <div className="text-sm font-bold flex items-center gap-1.5 text-amber-300">
+                          <span className="w-2.5 h-2.5 rounded-full bg-amber-400" />
+                          DONNÉES PÉRIMÉES (HTTP {renderDirectStatus.httpStatus})
+                        </div>
+                      );
+                    }
+                    if (lastDataOrigin === 'cache' || renderDirectStatus.state === 'CACHE_LOCAL') {
+                      return (
+                        <div className="text-sm font-bold flex items-center gap-1.5 text-sky-300">
+                          <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
+                          CACHE LOCAL (HTTP {renderDirectStatus.httpStatus})
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="text-sm font-bold flex items-center gap-1.5 text-[#10b981]">
+                        <span className="w-2.5 h-2.5 rounded-full bg-[#10b981]" />
+                        SERVEUR LIVE (HTTP {renderDirectStatus.httpStatus})
+                      </div>
+                    );
+                  })()}
                   <div className="text-[11px] text-gray-500 font-mono mt-1 truncate">
                     {renderDirectStatus?.url || 'https://drabo73-we6c.onrender.com'}
                   </div>

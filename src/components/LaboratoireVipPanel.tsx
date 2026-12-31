@@ -68,6 +68,7 @@ interface LabComparatorSummary {
   agreementLabel: 'FORT' | 'MODÉRÉ' | 'DIVERGENT' | 'CONTRADICTOIRE' | 'INSUFFISANT';
   favoriteVotes: { home: number; draw: number; away: number };
   unanimousFavorite: '1' | 'N' | '2' | null;
+  jensenShannonDivergence?: number | null;
   disagreements: string[];
 }
 
@@ -102,6 +103,12 @@ interface CombinedFinalReport {
   isProbability: false;
   confidenceLabel: string;
   modelWeights: Array<{ id: string; name: string; rawWeight: number; normalizedWeightPct: number; reason: string }>;
+  calibrationApplied?: {
+    temperature1N2: number;
+    temperatureO25: number;
+    temperatureBtts: number;
+    note: string;
+  };
   doubleCountingMitigationNote: string;
   strengths: string[];
   weaknesses: string[];
@@ -152,36 +159,79 @@ interface EngineBacktestMetrics {
   brier1N2: number | null;
   logLoss1N2: number | null;
   hitRate1N2Pct: number | null;
+  brierSkillScore1N2?: number | null;
   brierOver2_5: number | null;
   brierBtts: number | null;
   avgCalibrationGapPct: number | null;
+  ecePct?: number | null;
   note: string;
+}
+
+interface SimpleBaselineMetrics {
+  name: string;
+  evaluatedCount: number;
+  brier1N2: number | null;
+  logLoss1N2: number | null;
+  hitRate1N2Pct: number | null;
+  brierOver2_5: number | null;
+  brierBtts: number | null;
 }
 
 interface MultiEngineBacktestPayload {
   status: string;
+  engineVersion?: string;
   generatedAtUtc: string;
   dataSource?: string;
+  cacheHit?: boolean;
+  cacheAgeSeconds?: number;
   totalFinishedMatchesInput: number;
   eligibleTargetsCount: number;
   zeroFutureLeakageGuaranteed: boolean;
   sampleAdequateForConclusions: boolean;
   minimumRecommendedMatches: number;
+  superiorityClaimAllowed?: boolean;
+  bestSingleEngineId?: string | null;
+  bestSingleEngineBrier1N2?: number | null;
+  combinedVsBestSingleDeltaBrier?: number | null;
+  baselineReference?: SimpleBaselineMetrics;
+  baselineComparisonSummary?: string;
   engines: EngineBacktestMetrics[];
   byCompetition: Array<{
     competitionCode: string;
     matchesCount: number;
+    baselineBrier1N2?: number | null;
     poissonBrier1N2: number | null;
     combinedBrier1N2: number | null;
+    brierSkillScore1N2?: number | null;
     combinedHitRate1N2Pct: number | null;
+    combinedLogLoss1N2?: number | null;
   }>;
   byMarket: Array<{
     market: string;
     evaluatedCount: number;
+    baselineBrier?: number | null;
     poissonBrier: number | null;
     combinedBrier: number | null;
+    combinedLogLoss?: number | null;
     combinedHitRatePct: number | null;
   }>;
+  handicapMarketsSummary?: {
+    asianHandicap0: { settledCount: number; pushCount: number; pushRatePct: number | null; hitRatePct: number | null; brier: number | null };
+    asianHandicapMinus05: { count: number; hitRatePct: number | null; brier: number | null };
+    europeanHandicapMinus1: { count: number; hitRatePct: number | null; brier: number | null };
+  };
+  exactScoreSummary?: {
+    count: number;
+    top1HitPct: number | null;
+    top3HitPct: number | null;
+    top5HitPct: number | null;
+    top10HitPct: number | null;
+    exactLogLoss: number | null;
+    uniqueTop1Scores: number;
+    top1Share11Pct: number | null;
+  };
+  dynamicWeightsSnapshot?: Array<{ id: string; normalizedWeightPct: number; pastLogLoss: number | null; correlationPenalty: number; method: string }>;
+  calibrationTemperatures?: Record<string, number>;
   warning: string | null;
   disclaimer: string;
 }
@@ -204,9 +254,21 @@ interface LaboratoireVipPanelProps {
 const LAB_HISTORY_KEY = 'drabo73_lab_history_v1';
 const LAB_HISTORY_MAX = 30;
 
+function cleanTeamLabel(raw: string): string {
+  const words = raw.trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
+  const out: string[] = [];
+  for (const w of words) {
+    if (out.length === 0 || out[out.length - 1].toLowerCase() !== w.toLowerCase()) {
+      out.push(w);
+    }
+  }
+  return out.join(' ');
+}
+
 function extractTeamName(team: LabSelectableMatch['homeTeam']): string {
   if (!team) return '';
-  return typeof team === 'string' ? team : String(team.name || '');
+  const raw = typeof team === 'string' ? team : String(team.name || '');
+  return cleanTeamLabel(raw);
 }
 
 function extractCompCode(comp: LabSelectableMatch['competition']): string {
@@ -305,11 +367,25 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
   const [backtestError, setBacktestError] = useState<string | null>(null);
   const [backtestData, setBacktestData] = useState<MultiEngineBacktestPayload | null>(null);
 
-  useEffect(() => {
-    if (!selectedMatchId && selectableMatches.length > 0 && selectableMatches[0]?.id) {
-      setSelectedMatchId(String(selectableMatches[0].id));
+  const uniqueSelectableMatches = useMemo(() => {
+    const seen = new Set<string>();
+    const out: LabSelectableMatch[] = [];
+    for (const m of selectableMatches) {
+      const idKey = String(m.id || '').trim();
+      const pairKey = `${extractTeamName(m.homeTeam).toLowerCase()}|${extractTeamName(m.awayTeam).toLowerCase()}|${String(m.utcDate || '').slice(0, 10)}`;
+      if (!idKey || seen.has(idKey) || seen.has(pairKey)) continue;
+      seen.add(idKey);
+      seen.add(pairKey);
+      out.push(m);
     }
-  }, [selectableMatches, selectedMatchId]);
+    return out;
+  }, [selectableMatches]);
+
+  useEffect(() => {
+    if (!selectedMatchId && uniqueSelectableMatches.length > 0 && uniqueSelectableMatches[0]?.id) {
+      setSelectedMatchId(String(uniqueSelectableMatches[0].id));
+    }
+  }, [uniqueSelectableMatches, selectedMatchId]);
 
   const baseUrl = useMemo(() => (apiBaseUrl || '').replace(/\/+$/, ''), [apiBaseUrl]);
 
@@ -561,9 +637,9 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
             {inputMode === 'OFFICIAL' ? (
               <div className="space-y-1">
                 <label className="text-[9.5px] text-gray-300 font-semibold block">
-                  Sélectionner un match ({selectableMatches.length} disponible{selectableMatches.length > 1 ? 's' : ''})
+                  Sélectionner un match ({uniqueSelectableMatches.length} disponible{uniqueSelectableMatches.length > 1 ? 's' : ''})
                 </label>
-                {selectableMatches.length === 0 ? (
+                {uniqueSelectableMatches.length === 0 ? (
                   <div className="text-[9.5px] text-amber-300 bg-amber-950/30 border border-amber-800/40 rounded-lg p-2">
                     Aucun match officiel chargé actuellement. Ouvrez l’onglet Football ou passez en Saisie manuelle.
                   </div>
@@ -573,7 +649,7 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     onChange={(e) => setSelectedMatchId(e.target.value)}
                     className="w-full bg-[#0d0d12] border border-[#2f291c] rounded-lg px-2.5 py-2 text-[10px] text-white"
                   >
-                    {selectableMatches.map((m) => (
+                    {uniqueSelectableMatches.map((m) => (
                       <option key={String(m.id)} value={String(m.id)}>
                         [{extractCompCode(m.competition) || '—'}] {extractTeamName(m.homeTeam)} vs {extractTeamName(m.awayTeam)}
                       </option>
@@ -826,20 +902,28 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     {activeResult.comparator.agreementLabel}
                   </span>
                 </div>
-                <div className="grid grid-cols-3 gap-1.5 text-[9px] text-center">
+                <div className="grid grid-cols-4 gap-1 text-[8.5px] text-center">
                   <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
-                    <div className="text-gray-400">Votes 1 / N / 2</div>
+                    <div className="text-gray-400">Votes 1/N/2</div>
                     <div className="font-bold text-white">
-                      {activeResult.comparator.favoriteVotes.home} / {activeResult.comparator.favoriteVotes.draw} / {activeResult.comparator.favoriteVotes.away}
+                      {activeResult.comparator.favoriteVotes.home}/{activeResult.comparator.favoriteVotes.draw}/{activeResult.comparator.favoriteVotes.away}
                     </div>
                   </div>
                   <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
-                    <div className="text-gray-400">Écart max (1)</div>
+                    <div className="text-gray-400">Écart max</div>
                     <div className="font-bold text-amber-300">{formatPct(activeResult.comparator.maxSpread1Pct)}</div>
                   </div>
                   <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
-                    <div className="text-gray-400">Écart-type (1)</div>
+                    <div className="text-gray-400">Éc.-type</div>
                     <div className="font-bold text-white">{formatPct(activeResult.comparator.stdDev1Pct)}</div>
+                  </div>
+                  <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
+                    <div className="text-gray-400">JSD</div>
+                    <div className="font-bold text-[#f5d77f]">
+                      {activeResult.comparator.jensenShannonDivergence !== null && activeResult.comparator.jensenShannonDivergence !== undefined
+                        ? activeResult.comparator.jensenShannonDivergence.toFixed(3)
+                        : '—'}
+                    </div>
                   </div>
                 </div>
                 {activeResult.comparator.disagreements.length > 0 && (
@@ -976,10 +1060,32 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     </div>
                   </div>
 
+                  {rep.prob1 !== null && rep.probX !== null && rep.prob2 !== null && (
+                    <div className="grid grid-cols-3 gap-1.5 text-center text-[9px]">
+                      <div className="bg-[#0e0e14] border border-[#242016] rounded py-1">
+                        <span className="text-gray-400">1X : </span>
+                        <span className="font-bold text-emerald-300">{formatPct(rep.prob1 + rep.probX)}</span>
+                      </div>
+                      <div className="bg-[#0e0e14] border border-[#242016] rounded py-1">
+                        <span className="text-gray-400">12 : </span>
+                        <span className="font-bold text-white">{formatPct(rep.prob1 + rep.prob2)}</span>
+                      </div>
+                      <div className="bg-[#0e0e14] border border-[#242016] rounded py-1">
+                        <span className="text-gray-400">X2 : </span>
+                        <span className="font-bold text-emerald-300">{formatPct(rep.probX + rep.prob2)}</span>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="bg-[#101016] border border-[#2a2417] rounded-lg p-2 flex items-center justify-between gap-2">
                     <div>
                       <div className="text-[8.5px] text-gray-400">Indice de confiance indépendant (≠ probabilité)</div>
                       <div className="text-[10px] font-bold text-white">{rep.confidenceLabel}</div>
+                      {rep.calibrationApplied && (
+                        <div className="text-[7.5px] text-gray-400 mt-0.5">
+                          Calibration T : 1N2={rep.calibrationApplied.temperature1N2.toFixed(2)} • O2.5={rep.calibrationApplied.temperatureO25.toFixed(2)} • BTTS={rep.calibrationApplied.temperatureBtts.toFixed(2)}
+                        </div>
+                      )}
                     </div>
                     <div className="text-[14px] font-black text-[#f5d77f]">{rep.independentConfidenceScore}/100</div>
                   </div>
@@ -1259,32 +1365,106 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                 </div>
               </div>
 
+              {(backtestData.engineVersion || backtestData.cacheHit !== undefined) && (
+                <div className="flex items-center justify-between text-[7.5px] text-gray-400 px-1">
+                  <span>{backtestData.engineVersion || 'Lab V2.1'}</span>
+                  <span className={backtestData.cacheHit ? 'text-sky-300 font-bold' : 'text-emerald-300 font-bold'}>
+                    {backtestData.cacheHit
+                      ? `CACHE (${backtestData.cacheAgeSeconds ?? 0}s)`
+                      : 'CALCUL LIVE'}
+                  </span>
+                </div>
+              )}
+
+              {/* Référence simple + garde-fou d'honnêteté */}
+              {backtestData.baselineReference && (
+                <div className="bg-[#12121a] border border-[#2a2417] rounded-xl p-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[8.5px]">
+                    <span className="font-black text-gray-200">Référence simple (baseline)</span>
+                    <span className={`font-bold px-1.5 py-0.5 rounded border text-[7.5px] ${
+                      backtestData.superiorityClaimAllowed
+                        ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60'
+                        : 'bg-amber-950/60 text-amber-300 border-amber-700/60'
+                    }`}>
+                      {backtestData.superiorityClaimAllowed ? 'SUPÉRIORITÉ PROUVÉE' : 'PRUDENCE REQUISE'}
+                    </span>
+                  </div>
+                  <div className="text-[8px] text-gray-300">
+                    Brier {formatNum(backtestData.baselineReference.brier1N2, 4)} • LL {formatNum(backtestData.baselineReference.logLoss1N2, 4)} • Hit {formatPct(backtestData.baselineReference.hitRate1N2Pct)} • O2.5 {formatNum(backtestData.baselineReference.brierOver2_5, 4)} • BTTS {formatNum(backtestData.baselineReference.brierBtts, 4)}
+                  </div>
+                  {backtestData.baselineComparisonSummary && (
+                    <div className="text-[8px] text-[#f5d77f] leading-snug">{backtestData.baselineComparisonSummary}</div>
+                  )}
+                </div>
+              )}
+
               {/* Tableau par moteur */}
               <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2 space-y-1.5 overflow-x-auto">
-                <div className="text-[9px] font-black text-[#f5d77f]">Par moteur (plus bas Brier/LogLoss = mieux calibré)</div>
-                <table className="w-full text-[8px] border-collapse min-w-[300px]">
+                <div className="text-[9px] font-black text-[#f5d77f]">Par moteur (BSS &gt; 0 = bat la référence simple)</div>
+                <table className="w-full text-[7.5px] border-collapse min-w-[330px]">
                   <thead>
                     <tr className="text-gray-400 border-b border-[#242016]">
                       <th className="text-left py-1 pr-1">Moteur</th>
-                      <th className="text-right px-1">Couv.</th>
-                      <th className="text-right px-1">Brier</th>
-                      <th className="text-right px-1">LL</th>
-                      <th className="text-right pl-1">Cal.</th>
+                      <th className="text-right px-0.5">n</th>
+                      <th className="text-right px-0.5">Brier</th>
+                      <th className="text-right px-0.5">BSS</th>
+                      <th className="text-right px-0.5">LL</th>
+                      <th className="text-right pl-0.5">ECE</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {backtestData.engines.map((em) => (
-                      <tr key={em.id} className={`border-b border-[#1c1a14] ${em.id === 'COMBINED_LAB' ? 'bg-[#1f1b10] font-bold text-[#f5d77f]' : 'text-gray-200'}`}>
-                        <td className="py-1 pr-1 truncate max-w-[125px]">{em.name}</td>
-                        <td className="text-right px-1">{em.coveragePct.toFixed(0)}%</td>
-                        <td className="text-right px-1">{formatNum(em.brier1N2, 4)}</td>
-                        <td className="text-right px-1">{formatNum(em.logLoss1N2, 4)}</td>
-                        <td className="text-right pl-1">{em.avgCalibrationGapPct !== null ? `${em.avgCalibrationGapPct.toFixed(1)}%` : '—'}</td>
-                      </tr>
-                    ))}
+                    {backtestData.engines.map((em) => {
+                      const bss = em.brierSkillScore1N2;
+                      return (
+                        <tr key={em.id} className={`border-b border-[#1c1a14] ${em.id === 'COMBINED_LAB' ? 'bg-[#1f1b10] font-bold text-[#f5d77f]' : 'text-gray-200'}`}>
+                          <td className="py-1 pr-1 truncate max-w-[115px]">{em.name}</td>
+                          <td className="text-right px-0.5">{em.evaluatedCount}</td>
+                          <td className="text-right px-0.5">{formatNum(em.brier1N2, 4)}</td>
+                          <td className={`text-right px-0.5 ${bss !== null && bss !== undefined ? (bss > 0 ? 'text-emerald-300' : 'text-red-300') : ''}`}>
+                            {bss !== null && bss !== undefined ? `${bss > 0 ? '+' : ''}${(bss * 100).toFixed(1)}%` : '—'}
+                          </td>
+                          <td className="text-right px-0.5">{formatNum(em.logLoss1N2, 4)}</td>
+                          <td className="text-right pl-0.5">{em.ecePct !== null && em.ecePct !== undefined ? `${em.ecePct.toFixed(1)}%` : (em.avgCalibrationGapPct !== null ? `${em.avgCalibrationGapPct.toFixed(1)}%` : '—')}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
+
+              {/* Pondération Simplex dynamique */}
+              {backtestData.dynamicWeightsSnapshot && backtestData.dynamicWeightsSnapshot.length > 0 && (
+                <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2 space-y-1">
+                  <div className="text-[9px] font-black text-[#f5d77f]">Poids adaptatifs (Simplex-LogLoss)</div>
+                  <div className="grid grid-cols-2 gap-1 text-[8px]">
+                    {backtestData.dynamicWeightsSnapshot.map((w) => (
+                      <div key={w.id} className="bg-[#0e0e14] rounded px-2 py-1 border border-[#221f18] flex items-center justify-between gap-1">
+                        <span className="text-gray-300 truncate">{w.id.replace('_ANALYSIS', '').replace('_DIXON_COLES', '-DC')}</span>
+                        <span className="font-black text-[#f5d77f] shrink-0">{w.normalizedWeightPct.toFixed(1)}%</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Scores exacts & Handicaps */}
+              {(backtestData.exactScoreSummary || backtestData.handicapMarketsSummary) && (
+                <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2 space-y-1 text-[8px]">
+                  <div className="text-[9px] font-black text-[#f5d77f]">Scores exacts &amp; Handicaps</div>
+                  {backtestData.exactScoreSummary && backtestData.exactScoreSummary.count > 0 && (
+                    <div className="text-gray-300">
+                      Scores ({backtestData.exactScoreSummary.count}M) : Top1 {formatPct(backtestData.exactScoreSummary.top1HitPct)} • Top3 {formatPct(backtestData.exactScoreSummary.top3HitPct)} • Top5 {formatPct(backtestData.exactScoreSummary.top5HitPct)} • Top10 {formatPct(backtestData.exactScoreSummary.top10HitPct)} • {backtestData.exactScoreSummary.uniqueTop1Scores} scores #1 distincts
+                    </div>
+                  )}
+                  {backtestData.handicapMarketsSummary && (
+                    <div className="text-gray-400">
+                      AH0 ({backtestData.handicapMarketsSummary.asianHandicap0.settledCount}R/{backtestData.handicapMarketsSummary.asianHandicap0.pushCount}P) : {formatPct(backtestData.handicapMarketsSummary.asianHandicap0.hitRatePct)}
+                      {' • '}AH-0.5 : {formatPct(backtestData.handicapMarketsSummary.asianHandicapMinus05.hitRatePct)}
+                      {' • '}EH-1 : {formatPct(backtestData.handicapMarketsSummary.europeanHandicapMinus1.hitRatePct)}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Par marché */}
               {backtestData.byMarket.length > 0 && (
@@ -1294,7 +1474,7 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     <div key={mk.market} className="flex items-center justify-between text-[8px] bg-[#0e0e14] rounded px-2 py-1 border border-[#221f18]">
                       <span className="font-semibold text-white">{mk.market} ({mk.evaluatedCount}M)</span>
                       <span className="text-gray-300">
-                        DC {formatNum(mk.poissonBrier, 4)} • Lab {formatNum(mk.combinedBrier, 4)}
+                        {mk.baselineBrier !== null && mk.baselineBrier !== undefined ? `Base ${formatNum(mk.baselineBrier, 4)} • ` : ''}DC {formatNum(mk.poissonBrier, 4)} • Lab {formatNum(mk.combinedBrier, 4)}
                       </span>
                     </div>
                   ))}
@@ -1309,7 +1489,11 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     <div key={c.competitionCode} className="flex items-center justify-between text-[8px] bg-[#0e0e14] rounded px-2 py-1 border border-[#221f18]">
                       <span className="font-semibold text-white">{c.competitionCode} ({c.matchesCount}M)</span>
                       <span className="text-gray-300">
-                        DC {formatNum(c.poissonBrier1N2, 4)} • Lab {formatNum(c.combinedBrier1N2, 4)} • {formatPct(c.combinedHitRate1N2Pct)}
+                        Lab {formatNum(c.combinedBrier1N2, 4)}
+                        {c.brierSkillScore1N2 !== null && c.brierSkillScore1N2 !== undefined
+                          ? ` • BSS ${c.brierSkillScore1N2 > 0 ? '+' : ''}${(c.brierSkillScore1N2 * 100).toFixed(1)}%`
+                          : ''}
+                        {` • ${formatPct(c.combinedHitRate1N2Pct)}`}
                       </span>
                     </div>
                   ))}
