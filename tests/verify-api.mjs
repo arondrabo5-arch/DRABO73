@@ -3418,7 +3418,7 @@ print(f"XML_OK:{len(xml_files)}")
     const strings402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
     assert.ok(strings402.includes('Version 4.0.2') && strings402.includes('MATCHS DU JOUR') && strings402.includes('PROCHAINS MATCHS'), 'strings.xml V4.0.2 doit inclure version + sections');
     const wf404 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
-    assert.ok(wf404.includes('versionCode = 16') && wf404.includes('versionName = "4.0.6"') && wf404.includes('v4.0.6-debug-apk'), 'public/android-apk.yml doit cibler v4.0.6 / versionCode 16');
+    assert.ok(wf404.includes('versionCode = 17') && wf404.includes('versionName = "4.0.6"') && wf404.includes('v4.0.7-debug-apk'), 'public/android-apk.yml doit cibler v4.0.7 / versionCode 17');
     const item402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/item_prono_ticket.xml'], { encoding: 'utf8' });
     const adapter402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     for (const vid of ['ivStadiumBanner', 'ivAreaFlag', 'ivHomeCrest', 'ivAwayCrest', 'tvHalfTimeScore', 'layoutPlayersStrip', 'tvMarket1N2', 'tvMarketDc', 'tvMarketOu', 'tvMarketBtts', 'tvMarketCorners']) {
