@@ -21,7 +21,7 @@ jobs:
           node-version: 22
           cache: npm
       - name: Install dependencies
-        run: npm ci
+        run: npm install
       - name: Test PandaScore pagination and quota protection
         run: npm run test:fifa
       - name: TypeScript lint
