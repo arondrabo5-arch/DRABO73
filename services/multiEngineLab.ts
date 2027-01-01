@@ -314,7 +314,7 @@ export interface MultiEngineBacktestResult {
   disclaimer: string;
 }
 
-const LAB_ENGINE_VERSION = 'DRABO73-LAB-V2.2-LIVE-SOURCES-ENSEMBLE';
+export const LAB_ENGINE_VERSION = 'DRABO73-LAB-V2.2-LIVE-SOURCES-ENSEMBLE';
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const round1 = (v: number) => Math.round(v * 10) / 10;

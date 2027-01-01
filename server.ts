@@ -12,6 +12,7 @@ import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import * as burkinaFasoService from './services/burkinaFasoService.ts';
 import { extractMatchFromScreenshot } from './server/screenshotAnalyzer.ts';
 import {
+  LAB_ENGINE_VERSION,
   runSevenEngineLabAnalysis,
   runMultiEngineBacktest,
   type RealOddsInput,
@@ -873,6 +874,7 @@ app.get('/api/health', (_req, res) => {
     application: 'DRABO73 VIP PRONOS',
     slogan: 'LA CONFIANCE RESTE',
     version: '4.0.7',
+    labEngineVersion: LAB_ENGINE_VERSION,
     backendEntry: 'server.ts',
     entrypoint: process.env.DRABO_LAUNCHER === 'server.js' ? 'server.js -> server.ts' : 'server.ts',
     server: 'server.ts',
@@ -903,7 +905,9 @@ app.get('/api/health', (_req, res) => {
       '/api/analyses/screenshot',
       '/api/lab/match/:matchId',
       '/api/lab/analyze',
+      '/api/lab/sources-status',
       '/api/lab/backtest',
+      '/api/github/render-status',
       '/api/custom-analysis',
       '/api/analyses/:matchId',
       '/api/teams/search',

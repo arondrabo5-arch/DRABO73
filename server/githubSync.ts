@@ -403,7 +403,12 @@ export async function checkRenderLiveStatus(): Promise<RenderDeployStatus> {
               : typeof (hJson['cache'] as Record<string, unknown> | undefined)?.['warmUpState'] === 'string'
                 ? ((hJson['cache'] as Record<string, unknown>)['warmUpState'] as string)
                 : null;
-          const mCount = hJson['matchesCount'] ?? hJson['totalMatches'] ?? hJson['matches'];
+          const warmUpCounts = hJson['warmUpCounts'] as Record<string, unknown> | undefined;
+          const mCount =
+            hJson['matchesCount'] ??
+            hJson['totalMatches'] ??
+            hJson['matches'] ??
+            warmUpCounts?.['upcomingMatches'];
           matchesLoaded = typeof mCount === 'number' ? mCount : null;
         }
       }
