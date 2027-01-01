@@ -78,7 +78,7 @@ export function FifaEsportsPanel() {
       setNote(data.note || '');
       setLastUpdated(data.fetchedAt || '');
     } catch {
-      setMatches([]);
+      if (!append) setMatches([]);
       setError('Connexion au serveur impossible. Réessayez lorsque le serveur est disponible.');
     } finally {
       setLoading(false);
