@@ -119,6 +119,14 @@ async function requestMatches(mode: string, query: Record<string, unknown>) {
     const resetHeader = response.headers.get('x-rate-limit-reset');
     if (remainingHeader !== null && Number.isFinite(Number(remainingHeader))) lastQuotaRemaining = Number(remainingHeader);
     if (resetHeader) lastQuotaReset = resetHeader;
+    if (lastQuotaRemaining === 0) {
+      const resetNumeric = Number(lastQuotaReset);
+      const resetDate = lastQuotaReset ? Date.parse(lastQuotaReset) : NaN;
+      const resetMs = Number.isFinite(resetNumeric) && resetNumeric > Date.now() / 1000
+        ? resetNumeric * 1000
+        : Number.isFinite(resetDate) && resetDate > Date.now() ? resetDate : Date.now() + 60_000;
+      quotaBlockedUntil = Math.max(quotaBlockedUntil, Math.min(resetMs, Date.now() + 60 * 60 * 1000));
+    }
     if (!response.ok) {
       const messages: Record<number, string> = {
         401: 'PandaScore refuse la clé API (HTTP 401). Vérifiez PANDASCORE_API_KEY sur Render.',
