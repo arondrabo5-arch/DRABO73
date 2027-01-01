@@ -1,0 +1,30 @@
+name: DRABO73 FIFA CI
+
+on:
+  push:
+    branches: [fifa-esports]
+  pull_request:
+    branches: [fifa-esports]
+
+permissions:
+  contents: read
+
+jobs:
+  fifa-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm install
+      - name: Test PandaScore pagination and quota protection
+        run: npm run test:fifa
+      - name: TypeScript lint
+        run: npm run lint
+      - name: Production build
+        run: npm run build

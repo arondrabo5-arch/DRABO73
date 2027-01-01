@@ -1,7 +1,7 @@
 {
   "name": "drabo73-vip-pronos",
   "private": true,
-  "version": "4.0.1",
+  "version": "4.0.8",
   "type": "module",
   "main": "server.ts",
   "scripts": {
@@ -13,7 +13,8 @@
     "start:node": "node server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit --noUnusedLocals"
+    "lint": "tsc --noEmit --noUnusedLocals",
+    "test:fifa": "node --import tsx --test tests/fifaService.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
