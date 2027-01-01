@@ -10,7 +10,7 @@ import { fileURLToPath } from 'url';
 import * as footballService from './services/footballService.ts';
 import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import * as burkinaFasoService from './services/burkinaFasoService.ts';
-import { extractMatchFromScreenshot } from './server/screenshotAnalyzer.ts';
+import { extractMatchFromScreenshot, getScreenshotOcrStatus } from './server/screenshotAnalyzer.ts';
 import {
   LAB_ENGINE_VERSION,
   runSevenEngineLabAnalysis,
@@ -903,6 +903,7 @@ app.get('/api/health', (_req, res) => {
       '/api/analyses',
       '/api/analyses/custom',
       '/api/analyses/screenshot',
+      '/api/analyses/screenshot/status',
       '/api/lab/match/:matchId',
       '/api/lab/analyze',
       '/api/lab/sources-status',
@@ -1474,26 +1475,49 @@ app.post('/api/custom-analysis', handleCustomAnalysisRequest);
  * 3. Si FOOTBALL_DATA_API_KEY n'est pas définie localement, renvoie EXTRACTED_ONLY afin que
  *    le client interroge immédiatement le serveur Render configuré (/api/analyses/custom).
  */
+/**
+ * État transparent du moteur OCR capture d'écran (aucun secret exposé).
+ */
+app.get('/api/analyses/screenshot/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({
+    status: 'OK',
+    success: true,
+    ocr: getScreenshotOcrStatus(),
+  });
+});
+
 app.post('/api/analyses/screenshot', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const isOwner = Boolean(verifyOwnerBearerToken(req));
     const body = req.body || {};
+    const forceRefresh = body.forceRefresh === true || body.forceRefresh === '1' || body.forceRefresh === 'true';
     const extraction = await extractMatchFromScreenshot({
       dataUrl: body.dataUrl,
       imageBase64: body.imageBase64,
       mimeType: body.mimeType,
+      forceRefresh,
     });
 
     if (extraction.ok === false) {
+      if (extraction.httpStatus === 429 && extraction.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(extraction.retryAfterSeconds));
+      }
       return res.status(extraction.httpStatus).json({
         status: 'ERROR',
         success: false,
         error: extraction.error,
         message: extraction.message,
+        retryAfterSeconds: extraction.retryAfterSeconds ?? null,
+        cooldownUntilUtc: extraction.cooldownUntilUtc ?? null,
+        quotaKind: extraction.quotaKind ?? null,
+        fallbackAttempted: Boolean(extraction.fallbackAttempted),
+        ocrStatus: getScreenshotOcrStatus(),
       });
     }
 
-    const { extracted, model } = extraction;
+    const { extracted, model, fromCache, fallbackUsed, imageHash } = extraction;
     if (!extracted.isFootballMatch || !extracted.homeTeam || !extracted.awayTeam) {
       return res.status(200).json({
         status: 'EXTRACTION_INCOMPLETE',
@@ -1501,9 +1525,12 @@ app.post('/api/analyses/screenshot', async (req, res) => {
         error: !extracted.isFootballMatch ? 'NOT_A_FOOTBALL_MATCH' : 'TEAMS_NOT_READABLE',
         extracted,
         model,
+        fromCache,
+        fallbackUsed,
+        imageHash,
         message: !extracted.isFootballMatch
           ? 'Cette image ne semble pas montrer clairement un match de football entre deux équipes.'
-          : 'Impossible de lire distinctement les deux équipes sur cette capture. Importez une capture plus nette ou corrigez les noms manuellement.',
+          : 'Impossible de lire distinctement les deux équipes sur cette capture. Importez une capture plus nette, relancez la lecture OCR ou saisissez les équipes manuellement.',
       });
     }
 
@@ -1516,6 +1543,9 @@ app.post('/api/analyses/screenshot', async (req, res) => {
         success: true,
         extracted,
         model,
+        fromCache,
+        fallbackUsed,
+        imageHash,
         needsClientAnalysis: true,
         analysisResult: null,
       });
@@ -1538,6 +1568,9 @@ app.post('/api/analyses/screenshot', async (req, res) => {
         success: true,
         extracted,
         model,
+        fromCache,
+        fallbackUsed,
+        imageHash,
         needsClientAnalysis: true,
         analysisResult: null,
         serverNote:
@@ -1550,6 +1583,9 @@ app.post('/api/analyses/screenshot', async (req, res) => {
       success: Boolean(analysisResult?.success),
       extracted,
       model,
+      fromCache,
+      fallbackUsed,
+      imageHash,
       needsClientAnalysis: false,
       analysisResult,
       ...(isOwner

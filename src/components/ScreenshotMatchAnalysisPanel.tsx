@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Upload,
@@ -12,6 +12,8 @@ import {
   ChevronDown,
   ChevronUp,
   Target,
+  Edit3,
+  Clock,
 } from 'lucide-react';
 import { CornersPoissonCard, type CornersDataProp } from './CornersPoissonCard';
 
@@ -296,21 +298,22 @@ async function compressImageToDataUrl(file: File): Promise<{ dataUrl: string; mi
     reader.readAsDataURL(file);
   });
 
-  // Si image déjà légère (< 1.2 Mo) et format standard, conserver directement pour préserver la netteté OCR
-  if (file.size <= 1.2 * 1024 * 1024 && allowed.has(fileMime)) {
-    return {
-      dataUrl: rawDataUrl,
-      mimeType: fileMime === 'image/jpg' ? 'image/jpeg' : fileMime,
-    };
-  }
-
+  // Redimensionner systématiquement à 1280px max pour réduire les tokens OCR tout en gardant le texte net.
   return await new Promise<{ dataUrl: string; mimeType: string }>((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1600;
+      const maxDim = 1280;
       let width = img.naturalWidth || img.width;
       let height = img.naturalHeight || img.height;
-      if (width > maxDim || height > maxDim) {
+      const needsResize = width > maxDim || height > maxDim;
+      if (!needsResize && file.size <= 450 * 1024 && allowed.has(fileMime)) {
+        resolve({
+          dataUrl: rawDataUrl,
+          mimeType: fileMime === 'image/jpg' ? 'image/jpeg' : fileMime,
+        });
+        return;
+      }
+      if (needsResize) {
         const ratio = Math.min(maxDim / width, maxDim / height);
         width = Math.max(1, Math.round(width * ratio));
         height = Math.max(1, Math.round(height * ratio));
@@ -326,7 +329,7 @@ async function compressImageToDataUrl(file: File): Promise<{ dataUrl: string; mi
       ctx.fillStyle = '#0d0d12';
       ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
       resolve({ dataUrl, mimeType: 'image/jpeg' });
     };
     img.onerror = () => reject(new Error('Le fichier sélectionné ne semble pas être une image valide.'));
@@ -532,12 +535,21 @@ export function ScreenshotMatchAnalysisPanel({
   targetLabel,
 }: ScreenshotMatchAnalysisPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const homeInputRef = useRef<HTMLInputElement | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewMimeType, setPreviewMimeType] = useState<string>('image/jpeg');
   const [fileName, setFileName] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [step, setStep] = useState<PipelineStep>('IDLE');
   const [stepNote, setStepNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [ocrErrorCode, setOcrErrorCode] = useState<string | null>(null);
+  const [ocrCooldownLeft, setOcrCooldownLeft] = useState<number>(0);
+  const [ocrQuotaKind, setOcrQuotaKind] = useState<string | null>(null);
+  const [ocrMeta, setOcrMeta] = useState<{ model?: string; fromCache?: boolean; fallbackUsed?: boolean } | null>(null);
+  const [ocrManualFallback, setOcrManualFallback] = useState<boolean>(false);
+  const [showManualForm, setShowManualForm] = useState<boolean>(false);
 
   const [extracted, setExtracted] = useState<ExtractedScreenshotMatch | null>(null);
   const [homeEdit, setHomeEdit] = useState('');
@@ -554,6 +566,14 @@ export function ScreenshotMatchAnalysisPanel({
   const [showAllExactScores, setShowAllExactScores] = useState(false);
   const [handicapSide, setHandicapSide] = useState<'home' | 'away'>('home');
   const [showFullHandicap, setShowFullHandicap] = useState(false);
+
+  useEffect(() => {
+    if (ocrCooldownLeft <= 0) return;
+    const id = window.setInterval(() => {
+      setOcrCooldownLeft((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [ocrCooldownLeft]);
 
   const fetchOfficialMatchup = async (params: {
     home: string;
@@ -639,10 +659,25 @@ export function ScreenshotMatchAnalysisPanel({
     }
   };
 
-  const processScreenshotDataUrl = async (dataUrl: string, mimeType: string) => {
+  const processScreenshotDataUrl = async (dataUrl: string, mimeType: string, options?: { forceRefresh?: boolean }) => {
+    if (ocrCooldownLeft > 0) {
+      setStep('ERROR');
+      setOcrErrorCode('GEMINI_QUOTA_EXCEEDED');
+      setShowManualForm(true);
+      setOcrManualFallback(true);
+      setErrorMsg(
+        `Quota OCR temporairement atteint. Patientez ${ocrCooldownLeft}s avant de relancer la lecture OCR, ou saisissez directement les deux équipes ci-dessous.`
+      );
+      return;
+    }
+
     setStep('OCR');
     setStepNote('Lecture de la capture d’écran (domicile, extérieur, championnat, date)...');
     setErrorMsg(null);
+    setOcrErrorCode(null);
+    setOcrQuotaKind(null);
+    setOcrMeta(null);
+    setOcrManualFallback(false);
     setResult(null);
     setAmbiguousState(null);
     setExtracted(null);
@@ -650,8 +685,13 @@ export function ScreenshotMatchAnalysisPanel({
     setSelectedAwayId(null);
 
     try {
-      const payload = JSON.stringify({ dataUrl, mimeType, autoAnalyze: true });
-      // Tente d'abord la route locale (même origine où GEMINI_API_KEY est configurée côté serveur)
+      const payload = JSON.stringify({
+        dataUrl,
+        mimeType,
+        autoAnalyze: true,
+        ...(options?.forceRefresh ? { forceRefresh: true } : {}),
+      });
+      // Tente d'abord la route locale (même origine où la clé serveur est configurée)
       let res = await fetch('/api/analyses/screenshot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -672,8 +712,11 @@ export function ScreenshotMatchAnalysisPanel({
 
       if (!json) {
         setStep('ERROR');
+        setOcrErrorCode('OCR_INVALID_RESPONSE');
+        setShowManualForm(true);
+        setOcrManualFallback(true);
         setErrorMsg(
-          `La route /api/analyses/screenshot a retourné une réponse inattendue (HTTP ${res.status}). Vérifiez que le serveur est bien démarré.`
+          `La route /api/analyses/screenshot a retourné une réponse inattendue (HTTP ${res.status}). Vous pouvez relancer la lecture OCR ou saisir les équipes manuellement.`
         );
         return;
       }
@@ -684,17 +727,56 @@ export function ScreenshotMatchAnalysisPanel({
         if (json.extracted.awayTeam) setAwayEdit(json.extracted.awayTeam);
       }
 
+      if (json.model || json.fromCache !== undefined || json.fallbackUsed !== undefined) {
+        setOcrMeta({
+          model: json.model,
+          fromCache: Boolean(json.fromCache),
+          fallbackUsed: Boolean(json.fallbackUsed),
+        });
+      }
+
+      if (res.status === 429 || json.error === 'GEMINI_QUOTA_EXCEEDED') {
+        const headerRetry = Number(res.headers.get('retry-after'));
+        const bodyRetry = Number(json.retryAfterSeconds);
+        const waitSec =
+          Number.isFinite(bodyRetry) && bodyRetry > 0
+            ? Math.ceil(bodyRetry)
+            : Number.isFinite(headerRetry) && headerRetry > 0
+              ? Math.ceil(headerRetry)
+              : 45;
+        setOcrCooldownLeft(waitSec);
+        setOcrErrorCode('GEMINI_QUOTA_EXCEEDED');
+        setOcrQuotaKind(json.quotaKind || null);
+        setOcrManualFallback(true);
+        setShowManualForm(true);
+        setStep('ERROR');
+        setErrorMsg(
+          json.message ||
+            `Quota OCR temporairement atteint. Patientez ${waitSec}s avant de relancer la lecture OCR, ou saisissez les équipes manuellement ci-dessous.`
+        );
+        return;
+      }
+
       if (!res.ok || json.status === 'ERROR') {
         setStep('ERROR');
-        setErrorMsg(json.message || `Impossible de lire la capture d’écran (HTTP ${res.status}).`);
+        setOcrErrorCode(json.error || 'GEMINI_OCR_FAILED');
+        setOcrManualFallback(true);
+        setShowManualForm(true);
+        setErrorMsg(
+          json.message ||
+            `Impossible de lire la capture d’écran (HTTP ${res.status}). Relancez la lecture OCR ou saisissez les équipes manuellement.`
+        );
         return;
       }
 
       if (json.status === 'EXTRACTION_INCOMPLETE') {
         setStep('ERROR');
+        setOcrErrorCode(json.error || 'TEAMS_NOT_READABLE');
+        setOcrManualFallback(true);
+        setShowManualForm(true);
         setErrorMsg(
           json.message ||
-            'Les deux équipes n’ont pas pu être identifiées avec certitude. Corrigez les noms ci-dessous puis lancez l’analyse.'
+            'Les deux équipes n’ont pas pu être identifiées avec certitude. Relancez la lecture OCR ou saisissez les noms ci-dessous.'
         );
         return;
       }
@@ -714,11 +796,12 @@ export function ScreenshotMatchAnalysisPanel({
         if (ar.error === 'RATE_LIMIT_EXCEEDED') {
           const waitSec = onRateLimit(null, ar);
           setStep('ERROR');
-          setErrorMsg(ar.message || `Limite HTTP 429 atteinte. Patientez ${waitSec}s.`);
+          setErrorMsg(ar.message || `Limite HTTP 429 atteinte sur football-data.org V4. Patientez ${waitSec}s.`);
           return;
         }
         if (ar.status === 'ERROR' || !ar.success) {
           setStep('ERROR');
+          setShowManualForm(true);
           setErrorMsg(ar.message || 'Équipes lues, mais analyse officielle impossible sur le serveur.');
           return;
         }
@@ -740,8 +823,16 @@ export function ScreenshotMatchAnalysisPanel({
       }
     } catch (err: any) {
       setStep('ERROR');
-      setErrorMsg(`Erreur réseau lors de l’analyse de la capture (${err?.message || 'connexion interrompue'}).`);
+      setOcrErrorCode('OCR_NETWORK_ERROR');
+      setOcrManualFallback(true);
+      setShowManualForm(true);
+      setErrorMsg(`Erreur réseau lors de la lecture OCR (${err?.message || 'connexion interrompue'}). Utilisez la saisie manuelle ou relancez l’OCR.`);
     }
+  };
+
+  const handleRetryOcr = () => {
+    if (!previewUrl || isBusy || ocrCooldownLeft > 0) return;
+    void processScreenshotDataUrl(previewUrl, previewMimeType, { forceRefresh: true });
   };
 
   const handleFileSelected = async (file: File | null | undefined) => {
@@ -751,9 +842,12 @@ export function ScreenshotMatchAnalysisPanel({
     try {
       const { dataUrl, mimeType } = await compressImageToDataUrl(file);
       setPreviewUrl(dataUrl);
+      setPreviewMimeType(mimeType);
       await processScreenshotDataUrl(dataUrl, mimeType);
     } catch (err: any) {
       setStep('ERROR');
+      setOcrErrorCode('IMAGE_LOAD_ERROR');
+      setShowManualForm(true);
       setErrorMsg(err?.message || 'Impossible de charger cette capture d’écran.');
     }
   };
@@ -767,8 +861,13 @@ export function ScreenshotMatchAnalysisPanel({
 
   const handleClear = () => {
     setPreviewUrl(null);
+    setPreviewMimeType('image/jpeg');
     setFileName(null);
     setExtracted(null);
+    setOcrErrorCode(null);
+    setOcrQuotaKind(null);
+    setOcrMeta(null);
+    setOcrManualFallback(false);
     setHomeEdit('');
     setAwayEdit('');
     setSelectedHomeId(null);
@@ -779,6 +878,27 @@ export function ScreenshotMatchAnalysisPanel({
     setStep('IDLE');
     setStepNote(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleManualAnalyze = () => {
+    const h = homeEdit.trim();
+    const a = awayEdit.trim();
+    if (h.length < 2 || a.length < 2) {
+      setErrorMsg('Saisissez au moins 2 caractères pour les deux équipes (domicile et extérieur).');
+      return;
+    }
+    if (!extracted) {
+      setOcrManualFallback(true);
+    }
+    void fetchOfficialMatchup({
+      home: h,
+      away: a,
+      homeId: selectedHomeId,
+      awayId: selectedAwayId,
+      homeAliases: extracted?.homeTeamAliases,
+      awayAliases: extracted?.awayTeamAliases,
+      competitionHint: extracted?.competitionCodeHint,
+    });
   };
 
   const handleSwapTeams = () => {
@@ -846,24 +966,39 @@ export function ScreenshotMatchAnalysisPanel({
         />
 
         {!previewUrl ? (
-          <button
-            type="button"
-            disabled={isBusy || cooldownSecondsLeft > 0}
-            onClick={() => fileInputRef.current?.click()}
-            className="w-full flex flex-col items-center justify-center gap-2 py-4 text-center disabled:opacity-50"
-          >
-            <div className="w-10 h-10 rounded-full bg-[#1f1b10] border border-[#d4af37]/50 flex items-center justify-center">
-              <Upload className="w-4 h-4 text-[#f3cf55]" />
-            </div>
-            <div>
-              <div className="text-[11px] font-black text-[#f3cf55]">
-                Importer une capture d’écran de match
+          <div className="space-y-2">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => fileInputRef.current?.click()}
+              className="w-full flex flex-col items-center justify-center gap-2 py-3.5 text-center disabled:opacity-50"
+            >
+              <div className="w-10 h-10 rounded-full bg-[#1f1b10] border border-[#d4af37]/50 flex items-center justify-center">
+                <Upload className="w-4 h-4 text-[#f3cf55]" />
               </div>
-              <div className="text-[9px] text-gray-400 mt-0.5">
-                PNG, JPEG ou WebP — lancement automatique de l’analyse complète
+              <div>
+                <div className="text-[11px] font-black text-[#f3cf55]">
+                  Importer une capture d’écran de match
+                </div>
+                <div className="text-[9px] text-gray-400 mt-0.5">
+                  PNG, JPEG ou WebP — lecture OCR optimisée + stats officielles Render
+                </div>
               </div>
+            </button>
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowManualForm(true);
+                  setTimeout(() => homeInputRef.current?.focus(), 60);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1d190f] border border-[#3a3019] text-[9px] font-bold text-[#e7cb6e] hover:border-[#d4af37]"
+              >
+                <Edit3 className="w-3 h-3" />
+                <span>Saisie manuelle (si OCR indisponible)</span>
+              </button>
             </div>
-          </button>
+          </div>
         ) : (
           <div className="flex items-start gap-2.5">
             <img
@@ -892,14 +1027,32 @@ export function ScreenshotMatchAnalysisPanel({
                 >
                   Changer d’image
                 </button>
+                <button
+                  type="button"
+                  disabled={isBusy || ocrCooldownLeft > 0}
+                  onClick={handleRetryOcr}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#231d0f] border border-[#d4af37]/70 text-[9px] font-bold text-[#f3cf55] hover:bg-[#2d2513] disabled:opacity-50"
+                >
+                  {ocrCooldownLeft > 0 ? (
+                    <>
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span>Relancer OCR ({ocrCooldownLeft}s)</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className={`w-3 h-3 shrink-0 ${step === 'OCR' ? 'animate-spin' : ''}`} />
+                      <span>Relancer la lecture OCR</span>
+                    </>
+                  )}
+                </button>
                 {homeEdit.trim().length >= 2 && awayEdit.trim().length >= 2 && (
                   <button
                     type="button"
                     disabled={isBusy || cooldownSecondsLeft > 0}
-                    onClick={() => void fetchOfficialMatchup({ home: homeEdit, away: awayEdit, homeId: selectedHomeId, awayId: selectedAwayId })}
+                    onClick={handleManualAnalyze}
                     className="px-2 py-1 rounded-lg bg-gradient-to-r from-[#b89122] via-[#e2c057] to-[#b89122] text-black text-[9px] font-black uppercase disabled:opacity-50"
                   >
-                    Relancer l’analyse
+                    {cooldownSecondsLeft > 0 ? `Stats (${cooldownSecondsLeft}s)` : 'Analyser ces équipes'}
                   </button>
                 )}
               </div>
@@ -909,53 +1062,70 @@ export function ScreenshotMatchAnalysisPanel({
                   <span>{stepNote || 'Analyse en cours...'}</span>
                 </div>
               )}
+              {ocrMeta?.model && !isBusy && (
+                <div className="text-[8px] text-gray-400">
+                  OCR : <span className="text-gray-200 font-semibold">{ocrMeta.model}</span>
+                  {ocrMeta.fromCache && <span className="ml-1 text-emerald-300 font-bold">• Cache (0 quota)</span>}
+                  {ocrMeta.fallbackUsed && <span className="ml-1 text-amber-300 font-bold">• Modèle secours</span>}
+                </div>
+              )}
             </div>
           </div>
         )}
       </div>
 
-      {/* Progression des étapes */}
-      {step !== 'IDLE' && (
-        <div className="grid grid-cols-3 gap-1.5 text-[8px] font-bold">
-          {[
-            { id: 'OCR', label: '1. Lecture OCR' },
-            { id: 'FETCH_STATS', label: '2. Stats Render' },
-            { id: 'DONE', label: '3. Rapport 10 pts' },
-          ].map((s) => {
-            const isDone =
-              (s.id === 'OCR' && (step === 'FETCH_STATS' || step === 'DONE' || Boolean(extracted))) ||
-              (s.id === 'FETCH_STATS' && step === 'DONE' && Boolean(result?.success)) ||
-              (s.id === 'DONE' && step === 'DONE' && Boolean(result?.success));
-            const isCurrent = step === s.id;
-            return (
-              <div
-                key={s.id}
-                className={`px-2 py-1 rounded-lg border text-center ${
-                  isDone
+      {/* Progression des 3 étapes conservées */}
+      <div className="grid grid-cols-3 gap-1.5 text-[8px] font-bold">
+        {[
+          { id: 'OCR', label: '1. Lecture OCR' },
+          { id: 'FETCH_STATS', label: '2. Stats Render' },
+          { id: 'DONE', label: '3. Rapport 10 pts' },
+        ].map((s) => {
+          const ocrFailedOrSkipped = s.id === 'OCR' && !extracted && (ocrManualFallback || Boolean(ocrErrorCode));
+          const isDone =
+            (s.id === 'OCR' && Boolean(extracted)) ||
+            (s.id === 'FETCH_STATS' && step === 'DONE' && Boolean(result?.success)) ||
+            (s.id === 'DONE' && step === 'DONE' && Boolean(result?.success));
+          const isCurrent = step === s.id;
+          return (
+            <div
+              key={s.id}
+              className={`px-2 py-1 rounded-lg border text-center ${
+                ocrFailedOrSkipped
+                  ? 'bg-amber-950/50 border-amber-600/50 text-amber-200'
+                  : isDone
                     ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
                     : isCurrent
                       ? 'bg-[#2a210e] border-[#d4af37] text-[#f3cf55]'
-                      : 'bg-[#0d0d12] border-[#262632] text-gray-500'
-                }`}
-              >
-                {s.label}
-              </div>
-            );
-          })}
-        </div>
-      )}
+                      : 'bg-[#0d0d12] border-[#262632] text-gray-400'
+              }`}
+            >
+              <div>{s.label}</div>
+              {ocrFailedOrSkipped && (
+                <div className="text-[7px] uppercase tracking-wide text-amber-300 mt-0.5">
+                  {ocrErrorCode === 'GEMINI_QUOTA_EXCEEDED' ? 'QUOTA / MANUEL' : 'INDISPONIBLE'}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
 
-      {/* Champs de vérification/correction des équipes extraites */}
-      {(extracted || previewUrl) && (
+      {/* Champs de vérification / saisie manuelle des équipes (toujours accessibles si OCR indisponible) */}
+      {(extracted || previewUrl || showManualForm || ocrManualFallback) && (
         <div className="bg-[#0d0d12] border border-[#2f2716] rounded-lg p-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[9px] font-black uppercase text-[#f3cf55]">
-              Équipes identifiées (modifiables si besoin)
+              {extracted ? 'Équipes identifiées (modifiables)' : 'Saisie manuelle des équipes'}
             </span>
-            {extracted && (
+            {extracted ? (
               <span className="text-[8px] font-mono text-gray-300">
                 Confiance OCR : <strong className="text-[#f3cf55]">{extracted.extractionConfidencePct}%</strong> • Dom/Ext :{' '}
                 <strong>{extracted.homeAwayCertainty}</strong>
+              </span>
+            ) : (
+              <span className="text-[8px] text-amber-300 font-bold">
+                OCR {ocrErrorCode === 'GEMINI_QUOTA_EXCEEDED' ? 'en pause quota' : 'non requis / indisponible'}
               </span>
             )}
           </div>
@@ -963,13 +1133,19 @@ export function ScreenshotMatchAnalysisPanel({
             <div>
               <label className="block text-[8px] font-bold text-[#e7cb6e] uppercase mb-0.5">Domicile</label>
               <input
+                ref={homeInputRef}
                 type="text"
                 value={homeEdit}
                 onChange={(e) => {
                   setHomeEdit(e.target.value);
                   setSelectedHomeId(null);
                 }}
-                placeholder="Équipe domicile"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && homeEdit.trim().length >= 2 && awayEdit.trim().length >= 2 && !isBusy && cooldownSecondsLeft === 0) {
+                    handleManualAnalyze();
+                  }
+                }}
+                placeholder="Ex: Arsenal"
                 className="w-full px-2 py-1.5 rounded-lg bg-[#121218] border border-[#3a3019] text-[10px] text-white focus:outline-none focus:border-[#d4af37]"
               />
             </div>
@@ -990,11 +1166,37 @@ export function ScreenshotMatchAnalysisPanel({
                   setAwayEdit(e.target.value);
                   setSelectedAwayId(null);
                 }}
-                placeholder="Équipe extérieur"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && homeEdit.trim().length >= 2 && awayEdit.trim().length >= 2 && !isBusy && cooldownSecondsLeft === 0) {
+                    handleManualAnalyze();
+                  }
+                }}
+                placeholder="Ex: Chelsea"
                 className="w-full px-2 py-1.5 rounded-lg bg-[#121218] border border-[#3a3019] text-[10px] text-white focus:outline-none focus:border-[#d4af37]"
               />
             </div>
           </div>
+
+          <button
+            type="button"
+            disabled={isBusy || cooldownSecondsLeft > 0 || homeEdit.trim().length < 2 || awayEdit.trim().length < 2}
+            onClick={handleManualAnalyze}
+            className="w-full py-1.5 rounded-lg bg-gradient-to-r from-[#b89122] via-[#e2c057] to-[#b89122] text-black text-[10px] font-black uppercase tracking-wide disabled:opacity-45 flex items-center justify-center gap-1.5"
+          >
+            {step === 'FETCH_STATS' ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <span>Récupération des stats Render...</span>
+              </>
+            ) : cooldownSecondsLeft > 0 ? (
+              <span>Patientez {cooldownSecondsLeft}s avant l’analyse</span>
+            ) : (
+              <>
+                <Target className="w-3.5 h-3.5" />
+                <span>Analyser via Stats Render → Rapport 10 pts</span>
+              </>
+            )}
+          </button>
 
           {extracted && (extracted.competition || extracted.matchDate || extracted.matchTime || extracted.visibleScore) && (
             <div className="flex flex-wrap gap-1.5 text-[8px] text-gray-300 pt-1 border-t border-[#1e1e28]">
@@ -1037,9 +1239,50 @@ export function ScreenshotMatchAnalysisPanel({
       )}
 
       {errorMsg && (
-        <div className="p-2 rounded-lg border bg-red-950/60 border-red-500/40 text-red-200 text-[10px] flex items-start gap-1.5">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span>{errorMsg}</span>
+        <div
+          className={`p-2.5 rounded-lg border text-[10px] space-y-1.5 ${
+            ocrErrorCode === 'GEMINI_QUOTA_EXCEEDED'
+              ? 'bg-amber-950/60 border-amber-500/50 text-amber-100'
+              : 'bg-red-950/60 border-red-500/40 text-red-200'
+          }`}
+        >
+          <div className="flex items-start gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-black uppercase text-[9px]">
+                {ocrErrorCode === 'GEMINI_QUOTA_EXCEEDED'
+                  ? `Quota OCR temporairement atteint${ocrQuotaKind === 'QUOTA_DAILY_OR_BILLING' ? ' (journalier / facturation)' : ''}`
+                  : ocrErrorCode === 'GEMINI_API_KEY_MISSING'
+                    ? 'Lecture OCR automatique indisponible'
+                    : 'Alerte lecture / analyse'}
+              </div>
+              <div className="leading-snug">{errorMsg}</div>
+            </div>
+          </div>
+          {previewUrl && ocrErrorCode && (
+            <div className="flex flex-wrap gap-1.5 pl-5">
+              <button
+                type="button"
+                disabled={isBusy || ocrCooldownLeft > 0}
+                onClick={handleRetryOcr}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1d190f] border border-[#d4af37]/70 text-[#f3cf55] text-[9px] font-bold disabled:opacity-50"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>{ocrCooldownLeft > 0 ? `Relancer OCR dans ${ocrCooldownLeft}s` : 'Relancer la lecture OCR'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowManualForm(true);
+                  setTimeout(() => homeInputRef.current?.focus(), 60);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-black/50 border border-[#3a3019] text-gray-200 text-[9px] font-bold"
+              >
+                <Edit3 className="w-3 h-3" />
+                <span>Saisir les équipes</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

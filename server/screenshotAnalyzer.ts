@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 
 export interface ScreenshotExtractionResult {
@@ -19,25 +20,163 @@ export interface ScreenshotExtractionResult {
   rawSourceType: 'SCREENSHOT_OCR_GEMINI';
 }
 
+export type OcrQuotaKind = 'RATE_LIMIT_MINUTE' | 'QUOTA_DAILY_OR_BILLING' | 'UNKNOWN_QUOTA' | null;
+
 export interface ScreenshotExtractionFailure {
   ok: false;
   httpStatus: number;
   error: string;
   message: string;
+  retryAfterSeconds?: number;
+  cooldownUntilUtc?: string | null;
+  quotaKind?: OcrQuotaKind;
+  fallbackAttempted?: boolean;
+  fromCache?: boolean;
 }
 
 export interface ScreenshotExtractionSuccess {
   ok: true;
   extracted: ScreenshotExtractionResult;
   model: string;
+  fromCache: boolean;
+  fallbackUsed: boolean;
+  imageHash: string;
+}
+
+export interface ScreenshotOcrStatusSnapshot {
+  configured: boolean;
+  status: 'DISPONIBLE' | 'COOLDOWN' | 'INDISPONIBLE';
+  primaryModel: string;
+  fallbackModel: string;
+  cooldownActive: boolean;
+  retryAfterSeconds: number;
+  cooldownUntilUtc: string | null;
+  lastQuotaKind: OcrQuotaKind;
+  lastError: string | null;
+  lastErrorMessage: string | null;
+  cacheEntries: number;
+  cacheTtlSeconds: number;
+  inFlightCount: number;
+  stats: {
+    apiCalls: number;
+    cacheHits: number;
+    coalescedHits: number;
+    fallbackSuccesses: number;
+    quotaErrors: number;
+  };
+}
+
+interface CachedOcrEntry {
+  extracted: ScreenshotExtractionResult;
+  model: string;
+  fallbackUsed: boolean;
+  expiresAt: number;
+}
+
+interface MinimalOcrInteractionClient {
+  interactions: {
+    create: (params: any) => Promise<{ output_text?: string }>;
+  };
 }
 
 const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_DECODED_BYTES = 6 * 1024 * 1024; // 6 Mo max après décodage base64
-const SCREENSHOT_MODEL = 'gemini-helium';
+const PRIMARY_OCR_MODEL = 'gemini-helium';
+const FALLBACK_OCR_MODEL = 'gemini-3.5-flash-lite';
+const OCR_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes (évite tout appel redondant pour la même capture)
+const OCR_CACHE_MAX_ENTRIES = 60;
+const DEFAULT_RPM_COOLDOWN_SEC = 45;
+const DEFAULT_DAILY_COOLDOWN_SEC = 180;
+const MIN_COOLDOWN_SEC = 10;
+const MAX_COOLDOWN_SEC = 300;
 const SUPPORTED_COMP_CODES = new Set([
   'PL', 'FL1', 'PD', 'SA', 'BL1', 'PPL', 'DED', 'ELC', 'CL', 'BSA', 'CLI', 'EC', 'WC',
 ]);
+
+// État runtime partagé serveur (aucune clé stockée en clair : uniquement empreinte SHA-256)
+let ocrKeyFingerprint = '';
+let cooldownUntilMs = 0;
+let lastQuotaKind: OcrQuotaKind = null;
+let lastErrorCode: string | null = null;
+let lastErrorMessage: string | null = null;
+const ocrCache = new Map<string, CachedOcrEntry>();
+const inFlightOcr = new Map<string, Promise<ScreenshotExtractionSuccess | ScreenshotExtractionFailure>>();
+const ocrStats = {
+  apiCalls: 0,
+  cacheHits: 0,
+  coalescedHits: 0,
+  fallbackSuccesses: 0,
+  quotaErrors: 0,
+};
+
+function computeKeyFingerprint(apiKey: string): string {
+  if (!apiKey) return '';
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
+}
+
+function syncKeyFingerprint(apiKey: string): void {
+  const next = computeKeyFingerprint(apiKey);
+  if (next !== ocrKeyFingerprint) {
+    ocrKeyFingerprint = next;
+    cooldownUntilMs = 0;
+    lastQuotaKind = null;
+    lastErrorCode = null;
+    lastErrorMessage = null;
+  }
+}
+
+function pruneOcrCache(nowMs: number): void {
+  for (const [k, v] of ocrCache.entries()) {
+    if (v.expiresAt <= nowMs) ocrCache.delete(k);
+  }
+  while (ocrCache.size > OCR_CACHE_MAX_ENTRIES) {
+    const oldestKey = ocrCache.keys().next().value;
+    if (!oldestKey) break;
+    ocrCache.delete(oldestKey);
+  }
+}
+
+export function resetScreenshotOcrStateForTests(): void {
+  ocrKeyFingerprint = '';
+  cooldownUntilMs = 0;
+  lastQuotaKind = null;
+  lastErrorCode = null;
+  lastErrorMessage = null;
+  ocrCache.clear();
+  inFlightOcr.clear();
+  ocrStats.apiCalls = 0;
+  ocrStats.cacheHits = 0;
+  ocrStats.coalescedHits = 0;
+  ocrStats.fallbackSuccesses = 0;
+  ocrStats.quotaErrors = 0;
+}
+
+export function getScreenshotOcrStatus(nowMs = Date.now()): ScreenshotOcrStatusSnapshot {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  syncKeyFingerprint(apiKey);
+  pruneOcrCache(nowMs);
+  const configured = Boolean(apiKey);
+  const remainingSec = cooldownUntilMs > nowMs ? Math.ceil((cooldownUntilMs - nowMs) / 1000) : 0;
+  const cooldownActive = remainingSec > 0;
+  return {
+    configured,
+    status: !configured ? 'INDISPONIBLE' : cooldownActive ? 'COOLDOWN' : 'DISPONIBLE',
+    primaryModel: PRIMARY_OCR_MODEL,
+    fallbackModel: FALLBACK_OCR_MODEL,
+    cooldownActive,
+    retryAfterSeconds: remainingSec,
+    cooldownUntilUtc: cooldownActive ? new Date(cooldownUntilMs).toISOString() : null,
+    lastQuotaKind: cooldownActive ? lastQuotaKind : null,
+    lastError: configured ? lastErrorCode : 'GEMINI_API_KEY_MISSING',
+    lastErrorMessage: configured
+      ? lastErrorMessage
+      : 'Service OCR automatique indisponible (clé serveur absente). Utilisez la saisie manuelle des équipes.',
+    cacheEntries: ocrCache.size,
+    cacheTtlSeconds: Math.round(OCR_CACHE_TTL_MS / 1000),
+    inFlightCount: inFlightOcr.size,
+    stats: { ...ocrStats },
+  };
+}
 
 const EXTRACTION_SCHEMA = {
   type: 'object',
@@ -152,7 +291,7 @@ export function normalizeUploadedImage(input: {
   imageBase64?: unknown;
   mimeType?: unknown;
 }):
-  | { ok: true; mimeType: string; base64Data: string; decodedBytes: number }
+  | { ok: true; mimeType: string; base64Data: string; decodedBytes: number; imageHash: string }
   | ScreenshotExtractionFailure {
   let rawMime = typeof input.mimeType === 'string' ? input.mimeType.trim().toLowerCase() : '';
   let rawBase64 = '';
@@ -210,120 +349,169 @@ export function normalizeUploadedImage(input: {
     };
   }
 
+  const imageHash = crypto.createHash('sha256').update(rawMime).update(':').update(rawBase64).digest('hex');
+
   return {
     ok: true,
     mimeType: rawMime,
     base64Data: rawBase64,
     decodedBytes,
+    imageHash,
   };
 }
 
-export async function extractMatchFromScreenshot(input: {
-  dataUrl?: unknown;
-  imageBase64?: unknown;
-  mimeType?: unknown;
-}): Promise<ScreenshotExtractionSuccess | ScreenshotExtractionFailure> {
-  const normalized = normalizeUploadedImage(input);
-  if (normalized.ok === false) return normalized;
+function classifyGeminiError(err: any): {
+  kind: 'AUTH' | 'QUOTA' | 'TRANSIENT' | 'OTHER';
+  quotaKind: OcrQuotaKind;
+  retryAfterSec: number | null;
+  rawMsg: string;
+} {
+  const rawMsg = String(err?.message || err || 'Erreur inconnue');
+  const upperMsg = rawMsg.toUpperCase();
+  const status = Number(err?.status || err?.statusCode || err?.code || 0);
 
-  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
+  const isAuth =
+    status === 401 ||
+    status === 403 ||
+    upperMsg.includes('API_KEY_INVALID') ||
+    upperMsg.includes('PERMISSION_DENIED') ||
+    upperMsg.includes('UNAUTHENTICATED');
+  if (isAuth) {
+    return { kind: 'AUTH', quotaKind: null, retryAfterSec: null, rawMsg };
+  }
+
+  const isQuota =
+    status === 429 ||
+    upperMsg.includes('RESOURCE_EXHAUSTED') ||
+    upperMsg.includes('TOO MANY REQUESTS') ||
+    upperMsg.includes('RATE_LIMIT') ||
+    upperMsg.includes('QUOTA');
+  if (isQuota) {
+    let quotaKind: OcrQuotaKind = 'UNKNOWN_QUOTA';
+    if (
+      upperMsg.includes('PER_DAY') ||
+      upperMsg.includes('PERDAY') ||
+      upperMsg.includes('DAILY') ||
+      upperMsg.includes('BILLING') ||
+      upperMsg.includes('FREE_TIER') ||
+      upperMsg.includes('LIMIT: 0')
+    ) {
+      quotaKind = 'QUOTA_DAILY_OR_BILLING';
+    } else if (
+      upperMsg.includes('PER_MINUTE') ||
+      upperMsg.includes('PERMINUTE') ||
+      upperMsg.includes('RPM') ||
+      upperMsg.includes('TPM') ||
+      upperMsg.includes('RATE_LIMIT')
+    ) {
+      quotaKind = 'RATE_LIMIT_MINUTE';
+    }
+
+    let retryAfterSec: number | null = null;
+    const headerRetry = err?.headers?.get?.('retry-after') ?? err?.headers?.['retry-after'] ?? err?.retryAfterSeconds;
+    if (headerRetry !== undefined && headerRetry !== null) {
+      const parsed = Number(headerRetry);
+      if (Number.isFinite(parsed) && parsed > 0) retryAfterSec = Math.ceil(parsed);
+    }
+    if (retryAfterSec === null) {
+      const matchDelay = rawMsg.match(/retry(?:\s*in|\s*after|Delay["'\s:]+)\s*(\d+(?:\.\d+)?)\s*s/i);
+      if (matchDelay) {
+        const parsed = Number(matchDelay[1]);
+        if (Number.isFinite(parsed) && parsed > 0) retryAfterSec = Math.ceil(parsed);
+      }
+    }
+    return { kind: 'QUOTA', quotaKind, retryAfterSec, rawMsg };
+  }
+
+  const isTransient =
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    upperMsg.includes('UNAVAILABLE') ||
+    upperMsg.includes('DEADLINE_EXCEEDED') ||
+    upperMsg.includes('OVERLOADED') ||
+    upperMsg.includes('ECONNRESET') ||
+    upperMsg.includes('FETCH FAILED');
+  if (isTransient) {
+    return { kind: 'TRANSIENT', quotaKind: null, retryAfterSec: null, rawMsg };
+  }
+
+  return { kind: 'OTHER', quotaKind: null, retryAfterSec: null, rawMsg };
+}
+
+function buildQuotaFailure(
+  quotaKind: OcrQuotaKind,
+  retryAfterSeconds: number,
+  fallbackAttempted: boolean,
+): ScreenshotExtractionFailure {
+  const safeSec = Math.max(MIN_COOLDOWN_SEC, Math.min(MAX_COOLDOWN_SEC, Math.ceil(retryAfterSeconds)));
+  const cooldownUntilIso = new Date(Date.now() + safeSec * 1000).toISOString();
+  const message =
+    quotaKind === 'QUOTA_DAILY_OR_BILLING'
+      ? `Quota OCR temporairement épuisé (plafond journalier ou niveau de facturation atteint). Patientez ${safeSec}s avant de relancer la lecture OCR, ou saisissez directement les deux équipes ci-dessous pour obtenir l'analyse officielle Render.`
+      : `Quota OCR temporairement atteint (limite de requêtes par minute). Patientez ${safeSec}s avant de relancer la lecture OCR, ou saisissez directement les deux équipes ci-dessous.`;
+
+  return {
+    ok: false,
+    httpStatus: 429,
+    error: 'GEMINI_QUOTA_EXCEEDED',
+    message,
+    retryAfterSeconds: safeSec,
+    cooldownUntilUtc: cooldownUntilIso,
+    quotaKind,
+    fallbackAttempted,
+    fromCache: false,
+  };
+}
+
+function parseInteractionOutput(
+  interaction: { output_text?: string },
+): { ok: true; extracted: ScreenshotExtractionResult } | ScreenshotExtractionFailure {
+  const rawText = typeof interaction.output_text === 'string' ? interaction.output_text.trim() : '';
+  if (!rawText) {
     return {
       ok: false,
-      httpStatus: 503,
-      error: 'GEMINI_API_KEY_MISSING',
-      message:
-        'La clé GEMINI_API_KEY n’est pas configurée sur ce serveur. Ajoutez-la dans Settings > Secrets pour activer la lecture automatique des captures d’écran.',
+      httpStatus: 502,
+      error: 'EMPTY_OCR_RESPONSE',
+      message: 'Le service de lecture d’image n’a retourné aucune donnée exploitable. Réessayez avec une capture plus nette ou utilisez la saisie manuelle.',
     };
   }
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
-  const systemInstruction = [
-    'Tu es un lecteur OCR strict spécialisé dans les captures d’écran de matchs de football.',
-    'RÈGLE ABSOLUE : lis UNIQUEMENT ce qui est réellement visible sur l’image.',
-    'Ne devine JAMAIS une équipe, un score, une date, un championnat, une statistique, une composition, un corner ou une cote.',
-    'Dans la convention football standard, l’équipe à gauche ou en haut est l’équipe à domicile (homeTeam), et celle à droite ou en bas est l’équipe à l’extérieur (awayTeam), sauf mention contraire explicite (ex: "vs", "@", "(Dom)/(Ext)").',
-    'ANTI-CONFUSION STRICTE : ne confonds jamais deux clubs proches (ex: Manchester City vs Manchester United, Inter Milan vs AC Milan, Real Madrid vs Real Betis vs Real Sociedad, Atlético Madrid vs Athletic Club, Borussia Dortmund vs Borussia Mönchengladbach, Sporting CP vs Sporting Gijón, Olympique Lyonnais vs Olympique de Marseille).',
-    'Si une abréviation ou un surnom clair est affiché (ex: "PSG", "BVB", "Man Utd", "Barça", "OM", "OL", "Juve"), renseigne homeTeam/awayTeam avec le texte visible exact et ajoute jusqu’à 3 appellations officielles internationales strictement non ambiguës dans homeTeamAliases / awayTeamAliases. Laisse vide si le moindre doute existe.',
-    'Pour competitionCodeHint, utilise UNIQUEMENT l’un des 13 codes officiels (PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC) si le championnat est clairement visible, sinon null.',
-    'Si l’image n’est pas un match de football ou ne montre pas deux équipes lisibles, mets isFootballMatch à false et laisse les champs manquants à null.',
-  ].join('\n');
-
-  const userPrompt =
-    'Analyse cette capture d’écran de match de football et extrais strictement les informations visibles : équipe à domicile, équipe à l’extérieur, appellations officielles non ambiguës éventuelles, championnat, code championnat éventuel, date, heure, score éventuel, statut éventuel, certitude domicile/extérieur, confiance OCR, notes factuelles visibles et avertissements. Réponds uniquement au format JSON conforme au schéma.';
-
+  let parsed: Record<string, unknown>;
   try {
-    const interaction = await ai.interactions.create({
-      model: SCREENSHOT_MODEL,
-      system_instruction: systemInstruction,
-      input: [
-        {
-          type: 'image',
-          mime_type: normalized.mimeType,
-          data: normalized.base64Data,
-        },
-        {
-          type: 'text',
-          text: userPrompt,
-        },
-      ],
-      generation_config: {
-        thinking_level: 'low',
-      },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: EXTRACTION_SCHEMA,
-      },
-    });
-
-    const rawText = typeof interaction.output_text === 'string' ? interaction.output_text.trim() : '';
-    if (!rawText) {
-      return {
-        ok: false,
-        httpStatus: 502,
-        error: 'EMPTY_OCR_RESPONSE',
-        message: 'Le service de lecture d’image n’a retourné aucune donnée exploitable. Réessayez avec une capture plus nette.',
-      };
+    const candidate = JSON.parse(rawText);
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      throw new Error('JSON non-objet');
     }
+    parsed = candidate as Record<string, unknown>;
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 502,
+      error: 'INVALID_OCR_JSON',
+      message: 'Réponse structurée invalide lors de la lecture de la capture. Réessayez avec une image plus lisible ou saisissez les équipes manuellement.',
+    };
+  }
 
-    let parsed: Record<string, unknown>;
-    try {
-      const candidate = JSON.parse(rawText);
-      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
-        throw new Error('JSON non-objet');
-      }
-      parsed = candidate as Record<string, unknown>;
-    } catch {
-      return {
-        ok: false,
-        httpStatus: 502,
-        error: 'INVALID_OCR_JSON',
-        message: 'Réponse structurée invalide lors de la lecture de la capture. Réessayez avec une image plus lisible.',
-      };
-    }
+  const rawCertainty = String(parsed.homeAwayCertainty || '').toUpperCase();
+  const homeAwayCertainty: 'HIGH' | 'MEDIUM' | 'LOW' =
+    rawCertainty === 'HIGH' || rawCertainty === 'MEDIUM' ? rawCertainty : 'LOW';
 
-    const rawCertainty = String(parsed.homeAwayCertainty || '').toUpperCase();
-    const homeAwayCertainty: 'HIGH' | 'MEDIUM' | 'LOW' =
-      rawCertainty === 'HIGH' || rawCertainty === 'MEDIUM' ? rawCertainty : 'LOW';
+  const rawConf = Number(parsed.extractionConfidencePct);
+  const extractionConfidencePct = Number.isFinite(rawConf)
+    ? Math.max(0, Math.min(100, Math.round(rawConf)))
+    : 0;
 
-    const rawConf = Number(parsed.extractionConfidencePct);
-    const extractionConfidencePct = Number.isFinite(rawConf)
-      ? Math.max(0, Math.min(100, Math.round(rawConf)))
-      : 0;
+  const rawCompHint = sanitizeNullableText(parsed.competitionCodeHint, 8);
+  const competitionCodeHint =
+    rawCompHint && SUPPORTED_COMP_CODES.has(rawCompHint.toUpperCase())
+      ? rawCompHint.toUpperCase()
+      : null;
 
-    const rawCompHint = sanitizeNullableText(parsed.competitionCodeHint, 8);
-    const competitionCodeHint =
-      rawCompHint && SUPPORTED_COMP_CODES.has(rawCompHint.toUpperCase())
-        ? rawCompHint.toUpperCase()
-        : null;
-
-    const extracted: ScreenshotExtractionResult = {
+  return {
+    ok: true,
+    extracted: {
       isFootballMatch: Boolean(parsed.isFootballMatch),
       homeTeam: sanitizeNullableText(parsed.homeTeam, 80),
       awayTeam: sanitizeNullableText(parsed.awayTeam, 80),
@@ -340,49 +528,219 @@ export async function extractMatchFromScreenshot(input: {
       visibleNotes: sanitizeStringArray(parsed.visibleNotes, 6, 160),
       warnings: sanitizeStringArray(parsed.warnings, 6, 160),
       rawSourceType: 'SCREENSHOT_OCR_GEMINI',
-    };
+    },
+  };
+}
 
-    return {
-      ok: true,
-      extracted,
-      model: SCREENSHOT_MODEL,
-    };
-  } catch (err: any) {
-    const rawMsg = String(err?.message || err || 'Erreur inconnue');
-    const upperMsg = rawMsg.toUpperCase();
-    const isAuthOrKeyError =
-      err?.status === 401 ||
-      err?.status === 403 ||
-      upperMsg.includes('API_KEY_INVALID') ||
-      upperMsg.includes('PERMISSION_DENIED') ||
-      upperMsg.includes('UNAUTHENTICATED');
-    const isQuotaError =
-      err?.status === 429 || upperMsg.includes('RESOURCE_EXHAUSTED') || upperMsg.includes('QUOTA');
+export async function extractMatchFromScreenshot(input: {
+  dataUrl?: unknown;
+  imageBase64?: unknown;
+  mimeType?: unknown;
+  forceRefresh?: boolean;
+  clientOverride?: MinimalOcrInteractionClient;
+  nowMs?: number;
+}): Promise<ScreenshotExtractionSuccess | ScreenshotExtractionFailure> {
+  const nowMs = input.nowMs ?? Date.now();
+  const normalized = normalizeUploadedImage(input);
+  if (normalized.ok === false) return normalized;
 
-    if (isAuthOrKeyError) {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  syncKeyFingerprint(apiKey);
+
+  // 1. Cache SHA-256 : même image = zéro appel Gemini supplémentaire (sauf relance explicite forceRefresh)
+  pruneOcrCache(nowMs);
+  if (!input.forceRefresh) {
+    const cached = ocrCache.get(normalized.imageHash);
+    if (cached && cached.expiresAt > nowMs) {
+      ocrStats.cacheHits += 1;
       return {
-        ok: false,
-        httpStatus: 502,
-        error: 'GEMINI_KEY_REJECTED',
-        message:
-          'Clé GEMINI_API_KEY invalide ou non autorisée. Vérifiez la variable GEMINI_API_KEY dans Settings > Secrets.',
+        ok: true,
+        extracted: cached.extracted,
+        model: cached.model,
+        fromCache: true,
+        fallbackUsed: cached.fallbackUsed,
+        imageHash: normalized.imageHash,
       };
     }
+  }
 
-    if (isQuotaError) {
-      return {
-        ok: false,
-        httpStatus: 429,
-        error: 'GEMINI_QUOTA_EXCEEDED',
-        message: 'Quota temporairement atteint pour la lecture automatique des captures. Patientez quelques instants avant de réessayer.',
-      };
-    }
-
+  // 2. Clé absente -> refus immédiat et honnête (aucune donnée inventée)
+  if (!apiKey && !input.clientOverride) {
+    lastErrorCode = 'GEMINI_API_KEY_MISSING';
+    lastErrorMessage =
+      'Lecture OCR automatique indisponible (clé serveur absente). Saisissez directement les équipes domicile et extérieur.';
     return {
       ok: false,
-      httpStatus: 502,
-      error: 'GEMINI_OCR_FAILED',
-      message: `Impossible de lire la capture d’écran (${rawMsg.slice(0, 180)}).`,
+      httpStatus: 503,
+      error: 'GEMINI_API_KEY_MISSING',
+      message:
+        'La lecture automatique OCR est indisponible sur ce serveur (clé serveur non configurée). Utilisez la saisie manuelle des équipes ci-dessous pour récupérer les statistiques officielles.',
     };
+  }
+
+  // 3. Disjoncteur anti-spam en cas de cooldown 429 actif
+  if (cooldownUntilMs > nowMs) {
+    const remainingSec = Math.ceil((cooldownUntilMs - nowMs) / 1000);
+    return buildQuotaFailure(lastQuotaKind, remainingSec, true);
+  }
+
+  // 4. Coalescence des requêtes identiques déjà en cours (évite les doubles-clics / requêtes concurrentes)
+  const existingFlight = inFlightOcr.get(normalized.imageHash);
+  if (existingFlight) {
+    ocrStats.coalescedHits += 1;
+    return existingFlight;
+  }
+
+  const ai: MinimalOcrInteractionClient =
+    input.clientOverride ??
+    new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+  // Consigne compacte pour réduire la consommation de tokens par requête OCR
+  const systemInstruction = [
+    'Lecteur OCR strict de captures de matchs de football.',
+    'Lis UNIQUEMENT ce qui est visible. Ne devine jamais équipe, score, date, ligue, stats, compo, corners ou cotes.',
+    'Convention : gauche/haut = homeTeam, droite/bas = awayTeam (sauf mention explicite).',
+    'Anti-confusion : distingue strictement clubs proches (Man City/Man Utd, Inter/AC Milan, Real Madrid/Betis/Sociedad, Atlético/Athletic, Dortmund/Mönchengladbach, OL/OM).',
+    'Pour abréviations claires (PSG, BVB, Barça, OM, OL, Juve, Man Utd), garde le texte visible exact et ajoute max 3 alias officiels non ambiguës.',
+    'competitionCodeHint uniquement parmi PL, FL1, PD, SA, BL1, PPL, DED, ELC, CL, BSA, CLI, EC, WC sinon null.',
+    'Si non-match ou illisible : isFootballMatch=false et champs absents à null.',
+  ].join('\n');
+
+  const userPrompt = 'Extrais en JSON strict les infos visibles de cette capture de match de football.';
+
+  const runAttempt = async (modelName: string) => {
+    ocrStats.apiCalls += 1;
+    return ai.interactions.create({
+      model: modelName,
+      system_instruction: systemInstruction,
+      input: [
+        {
+          type: 'image',
+          mime_type: normalized.mimeType,
+          data: normalized.base64Data,
+        },
+        {
+          type: 'text',
+          text: userPrompt,
+        },
+      ],
+      generation_config: {
+        // Mode "minimal" pour réduire fortement les tokens de raisonnement inutiles sur un OCR pur
+        thinking_level: 'minimal',
+      },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: EXTRACTION_SCHEMA,
+      },
+    });
+  };
+
+  const executionPromise = (async (): Promise<ScreenshotExtractionSuccess | ScreenshotExtractionFailure> => {
+    const modelsToTry = [PRIMARY_OCR_MODEL, FALLBACK_OCR_MODEL];
+    let lastClassified: ReturnType<typeof classifyGeminiError> | null = null;
+    let fallbackAttempted = false;
+
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const modelName = modelsToTry[i];
+      if (i > 0) fallbackAttempted = true;
+      try {
+        const interaction = await runAttempt(modelName);
+        const parsed = parseInteractionOutput(interaction);
+        if (parsed.ok === false) {
+          lastErrorCode = parsed.error;
+          lastErrorMessage = parsed.message;
+          return parsed;
+        }
+        // Succès : effacer tout cooldown précédent et mémoriser en cache SHA-256
+        cooldownUntilMs = 0;
+        lastQuotaKind = null;
+        lastErrorCode = null;
+        lastErrorMessage = null;
+        if (i > 0) ocrStats.fallbackSuccesses += 1;
+        ocrCache.set(normalized.imageHash, {
+          extracted: parsed.extracted,
+          model: modelName,
+          fallbackUsed: i > 0,
+          expiresAt: Date.now() + OCR_CACHE_TTL_MS,
+        });
+        pruneOcrCache(Date.now());
+        return {
+          ok: true,
+          extracted: parsed.extracted,
+          model: modelName,
+          fromCache: false,
+          fallbackUsed: i > 0,
+          imageHash: normalized.imageHash,
+        };
+      } catch (err: any) {
+        const classified = classifyGeminiError(err);
+        lastClassified = classified;
+
+        if (classified.kind === 'AUTH') {
+          lastErrorCode = 'GEMINI_KEY_REJECTED';
+          lastErrorMessage =
+            'Lecture OCR indisponible (accès refusé par le fournisseur). Utilisez la saisie manuelle des équipes ci-dessous.';
+          return {
+            ok: false,
+            httpStatus: 502,
+            error: 'GEMINI_KEY_REJECTED',
+            message:
+              'La clé du service OCR n’est pas autorisée ou est invalide. Utilisez la saisie manuelle des équipes domicile et extérieur.',
+            fallbackAttempted,
+          };
+        }
+
+        if (classified.kind === 'QUOTA') {
+          ocrStats.quotaErrors += 1;
+          // Essayer une seule fois le modèle léger de secours (quota séparé) avant d'ouvrir le disjoncteur
+          if (i < modelsToTry.length - 1) {
+            continue;
+          }
+          const retrySec =
+            classified.retryAfterSec ??
+            (classified.quotaKind === 'QUOTA_DAILY_OR_BILLING'
+              ? DEFAULT_DAILY_COOLDOWN_SEC
+              : DEFAULT_RPM_COOLDOWN_SEC);
+          const safeSec = Math.max(MIN_COOLDOWN_SEC, Math.min(MAX_COOLDOWN_SEC, Math.ceil(retrySec)));
+          cooldownUntilMs = Date.now() + safeSec * 1000;
+          lastQuotaKind = classified.quotaKind;
+          lastErrorCode = 'GEMINI_QUOTA_EXCEEDED';
+          const fail = buildQuotaFailure(classified.quotaKind, safeSec, fallbackAttempted);
+          lastErrorMessage = fail.message;
+          return fail;
+        }
+
+        if (classified.kind === 'TRANSIENT' && i < modelsToTry.length - 1) {
+          // Bref backoff avant tentative unique sur le modèle de secours
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+
+        lastErrorCode = 'GEMINI_OCR_FAILED';
+        lastErrorMessage = `Lecture OCR temporairement indisponible (${classified.rawMsg.slice(0, 140)}).`;
+        return {
+          ok: false,
+          httpStatus: 502,
+          error: 'GEMINI_OCR_FAILED',
+          message: `Impossible de lire la capture d’écran (${classified.rawMsg.slice(0, 160)}). Relancez la lecture OCR ou saisissez les équipes manuellement.`,
+          fallbackAttempted,
+        };
+      }
+    }
+
+    const fallbackRetry = lastClassified?.retryAfterSec ?? DEFAULT_RPM_COOLDOWN_SEC;
+    return buildQuotaFailure(lastClassified?.quotaKind ?? 'UNKNOWN_QUOTA', fallbackRetry, fallbackAttempted);
+  })();
+
+  inFlightOcr.set(normalized.imageHash, executionPromise);
+  try {
+    return await executionPromise;
+  } finally {
+    inFlightOcr.delete(normalized.imageHash);
   }
 }
