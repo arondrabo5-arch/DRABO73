@@ -42,15 +42,17 @@ export function FifaEsportsPanel() {
   const [note, setNote] = useState('');
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [lastUpdated, setLastUpdated] = useState('');
+  const [nextPage, setNextPage] = useState(2);
+  const [hasMore, setHasMore] = useState(false);
 
-  const load = useCallback(async (selected: Mode = mode) => {
+  const load = useCallback(async (selected: Mode = mode, page = 1, append = false) => {
     setLoading(true);
-    setError('');
+    if (!append) setError('');
     try {
       const diagnosticResponse = await fetch('/api/fifa/diagnostic', { headers: { Accept: 'application/json' } });
       const diagnostic = await diagnosticResponse.json().catch(() => null);
       if (diagnostic && typeof diagnostic.keyConfigured === 'boolean') setConfigured(diagnostic.keyConfigured);
-      const response = await fetch(`/api/fifa/matches/${selected}?per_page=10`, {
+      const response = await fetch(`/api/fifa/matches/${selected}?per_page=10&page=${page}`, {
         headers: { Accept: 'application/json' }
       });
       const data = await response.json().catch(() => null);
@@ -60,7 +62,19 @@ export function FifaEsportsPanel() {
         setNote(data?.note || '');
         return;
       }
-      setMatches(Array.isArray(data.matches) ? data.matches : []);
+      const incoming: FifaMatch[] = Array.isArray(data.matches) ? data.matches : [];
+      setMatches((previous) => {
+        const merged = append ? [...previous, ...incoming] : incoming;
+        const seen = new Set<string>();
+        return merged.filter((match) => {
+          const key = String(match.id ?? `${match.name}|${match.scheduledAt ?? ''}`);
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+      });
+      setHasMore(data.hasMore === true);
+      setNextPage(page + 1);
       setNote(data.note || '');
       setLastUpdated(data.fetchedAt || '');
     } catch {
@@ -71,7 +85,7 @@ export function FifaEsportsPanel() {
     }
   }, [mode]);
 
-  useEffect(() => { void load(mode); }, [mode, load]);
+  useEffect(() => { setMatches([]); setNextPage(2); setHasMore(false); void load(mode, 1, false); }, [mode, load]);
 
   return (
     <section className="p-3.5 space-y-3.5 text-white">
@@ -103,7 +117,7 @@ export function FifaEsportsPanel() {
 
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs font-bold text-gray-300">{matches.length} rencontre(s) retournée(s)</p>
-        <button type="button" onClick={() => void load(mode)} disabled={loading}
+        <button type="button" onClick={() => { setNextPage(2); setHasMore(false); void load(mode, 1, false); }} disabled={loading}
           className="rounded-lg border border-[#8a6c20] px-3 py-2 text-xs font-bold text-[#f5d77f] disabled:opacity-50">
           {loading ? 'Actualisation…' : 'Actualiser'}
         </button>
@@ -142,6 +156,11 @@ export function FifaEsportsPanel() {
           <p className="mt-2 border-t border-[#28251d] pt-2 text-[9px] text-gray-500">Données PandaScore • Statistiques détaillées : {match.detailedStats ? 'disponibles selon le match' : 'non communiquées'}</p>
         </article>
       ))}
+      {hasMore && !error && <button type="button" onClick={() => void load(mode, nextPage, true)} disabled={loading}
+        className="w-full rounded-xl border border-[#8a6c20] px-3 py-3 text-xs font-black text-[#f5d77f] disabled:opacity-50">
+        {loading ? 'Chargement…' : 'Charger les rencontres suivantes'}
+      </button>}
+      {!hasMore && matches.length > 0 && <p className="text-center text-[10px] text-gray-500">Fin des résultats retournés par PandaScore.</p>}
       {lastUpdated && <p className="text-right text-[9px] text-gray-500">Dernière réponse fournisseur : {dateLabel(lastUpdated)}</p>}
       <p className="rounded-lg bg-[#111116] p-3 text-[10px] leading-relaxed text-gray-500">
         Les cotes bookmaker et probabilités de pronostic ne sont pas fournies par cette intégration. Aucun score, résultat ou pronostic n'est inventé.
