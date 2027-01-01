@@ -42,36 +42,50 @@ export function FifaEsportsPanel() {
   const [note, setNote] = useState('');
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [lastUpdated, setLastUpdated] = useState('');
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
 
-  const load = useCallback(async (selected: Mode = mode) => {
+  const load = useCallback(async (selected: Mode = mode, requestedPage = 1, append = false) => {
     setLoading(true);
     setError('');
     try {
       const diagnosticResponse = await fetch('/api/fifa/diagnostic', { headers: { Accept: 'application/json' } });
       const diagnostic = await diagnosticResponse.json().catch(() => null);
       if (diagnostic && typeof diagnostic.keyConfigured === 'boolean') setConfigured(diagnostic.keyConfigured);
-      const response = await fetch(`/api/fifa/matches/${selected}?per_page=10`, {
+      const response = await fetch(`/api/fifa/matches/${selected}?per_page=10&page=${requestedPage}`, {
         headers: { Accept: 'application/json' }
       });
       const data = await response.json().catch(() => null);
       if (!response.ok || !data || data.success !== true) {
-        setMatches([]);
+        if (!append) setMatches([]);
         setError(data?.message || `Impossible de récupérer les données PandaScore (HTTP ${response.status}).`);
         setNote(data?.note || '');
         return;
       }
-      setMatches(Array.isArray(data.matches) ? data.matches : []);
+      const incoming = Array.isArray(data.matches) ? data.matches : [];
+      setMatches((previous) => {
+        if (!append) return incoming;
+        const seen = new Set(previous.map((match) => String(match.id)));
+        return [...previous, ...incoming.filter((match: FifaMatch) => !seen.has(String(match.id)))];
+      });
+      setPage(requestedPage);
+      setHasMore(incoming.length === 10);
       setNote(data.note || '');
       setLastUpdated(data.fetchedAt || '');
     } catch {
-      setMatches([]);
+      if (!append) setMatches([]);
       setError('Connexion au serveur impossible. Réessayez lorsque le serveur est disponible.');
     } finally {
       setLoading(false);
     }
   }, [mode]);
 
-  useEffect(() => { void load(mode); }, [mode, load]);
+  useEffect(() => { void load(mode, 1, false); }, [mode, load]);
+
+  useEffect(() => {
+    const refresh = setInterval(() => { void load(mode, 1, false); }, 180_000);
+    return () => clearInterval(refresh);
+  }, [mode, load]);
 
   return (
     <section className="p-3.5 space-y-3.5 text-white">
@@ -103,12 +117,13 @@ export function FifaEsportsPanel() {
 
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs font-bold text-gray-300">{matches.length} rencontre(s) retournée(s)</p>
-        <button type="button" onClick={() => void load(mode)} disabled={loading}
+        <button type="button" onClick={() => void load(mode, 1, false)} disabled={loading}
           className="rounded-lg border border-[#8a6c20] px-3 py-2 text-xs font-bold text-[#f5d77f] disabled:opacity-50">
           {loading ? 'Actualisation…' : 'Actualiser'}
         </button>
       </div>
 
+      {hasMore && !loading && !error && <div className="text-center text-[10px] text-gray-500">Page {page} • 10 matchs maximum par requête</div>}
       {loading && <div className="rounded-xl border border-[#29251b] bg-[#141419] p-4 text-center text-xs text-gray-300">Chargement des données PandaScore…</div>}
       {!loading && error && (
         <div className="rounded-xl border border-amber-800/70 bg-amber-950/30 p-4">
@@ -142,7 +157,8 @@ export function FifaEsportsPanel() {
           <p className="mt-2 border-t border-[#28251d] pt-2 text-[9px] text-gray-500">Données PandaScore • Statistiques détaillées : {match.detailedStats ? 'disponibles selon le match' : 'non communiquées'}</p>
         </article>
       ))}
-      {lastUpdated && <p className="text-right text-[9px] text-gray-500">Dernière réponse fournisseur : {dateLabel(lastUpdated)}</p>}
+      {hasMore && !loading && !error && <button type="button" onClick={() => void load(mode, page + 1, true)} className="w-full rounded-xl border border-[#8a6c20] px-3 py-3 text-xs font-bold text-[#f5d77f]">Charger les 10 rencontres suivantes</button>}
+      {lastUpdated && <p className="text-right text-[9px] text-gray-500">Dernière réponse fournisseur : {dateLabel(lastUpdated)} • Actualisation auto. 3 min</p>}
       <p className="rounded-lg bg-[#111116] p-3 text-[10px] leading-relaxed text-gray-500">
         Les cotes bookmaker et probabilités de pronostic ne sont pas fournies par cette intégration. Aucun score, résultat ou pronostic n'est inventé.
       </p>
