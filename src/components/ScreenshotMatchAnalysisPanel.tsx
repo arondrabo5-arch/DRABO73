@@ -757,6 +757,25 @@ export function ScreenshotMatchAnalysisPanel({
         return;
       }
 
+      // OCR may succeed while the local analysis endpoint fails with HTTP 200.
+      // If both team names were extracted, continue with the configured Render API
+      // instead of incorrectly reporting that the screenshot itself could not be read.
+      if (
+        json.extracted?.homeTeam &&
+        json.extracted?.awayTeam &&
+        (!res.ok || json.status === 'ERROR' || json.success === false)
+      ) {
+        setStepNote('Capture lue : récupération des statistiques officielles via Render...');
+        await fetchOfficialMatchup({
+          home: json.extracted.homeTeam,
+          away: json.extracted.awayTeam,
+          homeAliases: json.extracted.homeTeamAliases,
+          awayAliases: json.extracted.awayTeamAliases,
+          competitionHint: json.extracted.competitionCodeHint,
+        });
+        return;
+      }
+
       if (!res.ok || json.status === 'ERROR') {
         setStep('ERROR');
         setOcrErrorCode(json.error || 'GEMINI_OCR_FAILED');
