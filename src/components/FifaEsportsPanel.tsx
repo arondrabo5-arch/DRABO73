@@ -57,7 +57,7 @@ export function FifaEsportsPanel() {
       });
       const data = await response.json().catch(() => null);
       if (!response.ok || !data || data.success !== true) {
-        setMatches([]);
+        if (!append) setMatches([]);
         setError(data?.message || `Impossible de récupérer les données PandaScore (HTTP ${response.status}).`);
         setNote(data?.note || '');
         return;
