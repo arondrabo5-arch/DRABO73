@@ -20,7 +20,7 @@ test('PandaScore: pagination, cache et protection du quota', async () => {
       });
     }) as typeof fetch;
 
-    const page = await getFifaMatches('past', { page: 2, per_page: 2 });
+    const page: any = await getFifaMatches('past', { page: 2, per_page: 2 });
     assert.equal(page.status, 'OK');
     assert.equal(page.page, 2);
     assert.equal(page.perPage, 2);
@@ -28,7 +28,7 @@ test('PandaScore: pagination, cache et protection du quota', async () => {
     assert.equal(page.matches.length, 2);
     assert.equal(page.quota.remaining, 17);
 
-    const cached = await getFifaMatches('past', { page: 2, per_page: 2 });
+    const cached: any = await getFifaMatches('past', { page: 2, per_page: 2 });
     assert.equal(cached.source, 'cache');
     assert.equal(calls, 1);
 
@@ -40,12 +40,12 @@ test('PandaScore: pagination, cache et protection du quota', async () => {
       });
     }) as typeof fetch;
 
-    const limited = await getFifaMatches('running', { page: 1, per_page: 5 });
+    const limited: any = await getFifaMatches('running', { page: 1, per_page: 5 });
     assert.equal(limited.error, 'PANDASCORE_RATE_LIMIT');
     assert.equal(limited.httpStatus, 429);
     assert.ok(limited.retryAfterSeconds >= 15);
 
-    const blocked = await getFifaMatches('upcoming', { page: 3, per_page: 5 });
+    const blocked: any = await getFifaMatches('upcoming', { page: 3, per_page: 5 });
     assert.equal(blocked.error, 'PANDASCORE_RATE_LIMIT');
     assert.equal(calls, 2);
   } finally {
