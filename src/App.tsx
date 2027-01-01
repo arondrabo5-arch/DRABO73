@@ -4,11 +4,11 @@
  */
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { GitHubConnectPanel } from './components/GitHubConnectPanel';
+const GitHubConnectPanel = React.lazy(() => import('./components/GitHubConnectPanel').then((module) => ({ default: module.GitHubConnectPanel })));
 import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat } from './components/CornersPoissonCard';
 import { PromoCodesBar } from './components/PromoCodesBar';
 const FifaEsportsPanel = React.lazy(() => import('./components/FifaEsportsPanel').then((module) => ({ default: module.FifaEsportsPanel })));
-import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
+const CustomMatchAnalysisPanel = React.lazy(() => import('./components/CustomMatchAnalysisPanel').then((module) => ({ default: module.CustomMatchAnalysisPanel })));
 import {
   Download,
   Smartphone,
@@ -5072,12 +5072,14 @@ export default function App() {
                         </div>
 
                         {(analysisTabMode === 'ALL' || analysisTabMode === 'CUSTOM') && (
-                          <CustomMatchAnalysisPanel
-                            apiBaseUrl={effectiveBaseUrl}
-                            cooldownSecondsLeft={cooldownSecondsLeft}
-                            onRateLimit={registerRateLimit}
-                            targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
-                          />
+                          <React.Suspense fallback={<div className="p-4 text-center text-xs text-gray-400">Chargement de l'analyse…</div>}>
+                            <CustomMatchAnalysisPanel
+                              apiBaseUrl={effectiveBaseUrl}
+                              cooldownSecondsLeft={cooldownSecondsLeft}
+                              onRateLimit={registerRateLimit}
+                              targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                            />
+                          </React.Suspense>
                         )}
 
                         {/* Carte spéciale CORNERS VIP (API-Football v3 — zéro donnée inventée) */}
@@ -7624,7 +7626,9 @@ export default function App() {
 
               {/* PANNEAU OFFICIEL GITHUB OAUTH 2.0 & SYNCHRONISATION RÉELLE */}
               <div className="mb-5">
-                <GitHubConnectPanel onStatusChange={handleGithubStatusChange} />
+                <React.Suspense fallback={<div className="p-4 text-center text-xs text-gray-400">Chargement de GitHub…</div>}>
+                    <GitHubConnectPanel onStatusChange={handleGithubStatusChange} />
+                  </React.Suspense>
               </div>
 
               {/* RAPPEL DE TRANSPARENCE TECHNIQUE */}
