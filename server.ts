@@ -2713,9 +2713,9 @@ async function startServer() {
   }
 
   app.listen(PORT, () => {
-    console.log(`[DRABO73 VIP PRONOS V4.0.1] Serveur actif sur le port ${PORT}`);
+    console.log(`[DRABO73 FIFA ESPORTS V4.0.8] Serveur actif sur le port ${PORT}`);
     console.log(`[DRABO73 VIP PRONOS] Slogan : LA CONFIANCE RESTE`);
-    console.log(`[DRABO73 VIP PRONOS] Serveur Render : https://drabo73-we6c.onrender.com`);
+    console.log(`[DRABO73 VIP PRONOS] Serveur FIFA Render : https://drabo73-fifa-esports.onrender.com`);
   });
 }
 
