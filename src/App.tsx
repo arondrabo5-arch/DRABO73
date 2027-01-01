@@ -7,7 +7,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GitHubConnectPanel } from './components/GitHubConnectPanel';
 import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat } from './components/CornersPoissonCard';
 import { PromoCodesBar } from './components/PromoCodesBar';
-import { FifaEsportsPanel } from './components/FifaEsportsPanel';
+const FifaEsportsPanel = React.lazy(() => import('./components/FifaEsportsPanel').then((module) => ({ default: module.FifaEsportsPanel })));
 import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
 import {
   Download,
@@ -4524,7 +4524,7 @@ export default function App() {
                     })()}
 
                     {/* 2. FOOTBALL — MATCHS OFFICIELS PAR DATE & CHAMPIONNAT (football-data.org v4) */}
-                    {phoneScreen === 'fifa' && <FifaEsportsPanel />}
+                    {phoneScreen === 'fifa' && <React.Suspense fallback={<div className="p-4 text-center text-xs text-gray-400">Chargement FIFA ESPORTS…</div>}><FifaEsportsPanel /></React.Suspense>}
 
         {phoneScreen === 'matches' && (() => {
                       const combinedMap = new Map<number, RealMatch>();
