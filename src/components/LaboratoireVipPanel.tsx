@@ -26,6 +26,42 @@ interface ExactScoreEntry {
   probabilityPct: number;
 }
 
+interface EngineSourceDiagnostic {
+  source: string;
+  lastFetchedAtUtc: string | null;
+  dataCount: number;
+  dataUnit: string;
+  error: string | null;
+  status: LabAvailability;
+}
+
+interface PartialSignalEntry {
+  code: string;
+  id: string;
+  name: string;
+  shortName: string;
+  status: 'PARTIEL';
+  prob1: number | null;
+  probX: number | null;
+  prob2: number | null;
+  favorite: '1' | 'N' | '2' | null;
+  reason: string;
+}
+
+interface CoreEngineDivergencePair {
+  pairLabel: string;
+  engineA: { code: string; id: string; shortName: string; status: LabAvailability; fav: '1' | 'N' | '2' };
+  engineB: { code: string; id: string; shortName: string; status: LabAvailability; fav: '1' | 'N' | '2' };
+  delta1Pct: number;
+  deltaXPct: number;
+  delta2Pct: number;
+  maxDeltaPct: number;
+  jsd: number;
+  sameFavorite: boolean;
+  severity: 'ALIGNÉ' | 'MODÉRÉ' | 'DIVERGENT' | 'OPPOSÉ';
+  explanation: string;
+}
+
 interface EnginePredictionCard {
   id: string;
   code: string;
@@ -51,6 +87,7 @@ interface EnginePredictionCard {
   summaryNote: string;
   strengths: string[];
   limitations: string[];
+  sourceDiagnostic?: EngineSourceDiagnostic;
   diagnostics: Record<string, unknown>;
 }
 
@@ -60,6 +97,7 @@ interface LabComparatorSummary {
   partialEnginesCount?: number;
   totalEnginesCount: number;
   enginesUsed: string[];
+  partialEnginesUsed?: string[];
   statusCounts?: { disponible: number; partial: number; unavailable: number };
   unavailableEngines?: Array<{ code: string; id: string; name: string; reason: string }>;
   agreementBasisNote?: string;
@@ -73,17 +111,41 @@ interface LabComparatorSummary {
   agreementLabel: 'FORT' | 'MODÉRÉ' | 'DIVERGENT' | 'CONTRADICTOIRE' | 'INSUFFISANT';
   favoriteVotes: { home: number; draw: number; away: number };
   unanimousFavorite: '1' | 'N' | '2' | null;
+  primaryConsensus?: {
+    basis: 'DISPONIBLE_UNIQUEMENT';
+    enginesCount: number;
+    enginesIds: string[];
+    votes: { home: number; draw: number; away: number };
+    favorite: '1' | 'N' | '2' | null;
+    meanProb1Pct: number | null;
+    meanProbXPct: number | null;
+    meanProb2Pct: number | null;
+  };
+  partialSignalsSummary?: {
+    enginesCount: number;
+    votes: { home: number; draw: number; away: number };
+    meanProb1Pct: number | null;
+    meanProbXPct: number | null;
+    meanProb2Pct: number | null;
+    differsFromPrimaryConsensus: boolean;
+    signals: PartialSignalEntry[];
+  };
+  crossGroupDivergences?: string[];
+  coreEngineDivergences?: CoreEngineDivergencePair[];
   jensenShannonDivergence?: number | null;
   disagreements: string[];
 }
 
 interface LabDataSourcesStatusUI {
-  h2h?: { status: LabAvailability; provider: string; fetchedFromApi: boolean; officialMatchesAdded: number; reason: string };
-  xg?: { status: LabAvailability; provider: string; configured: boolean; reason: string };
-  odds?: { status: LabAvailability; provider: string; configured: boolean; bookmakersCount: number; reason: string };
+  h2h?: { status: LabAvailability; provider: string; fetchedFromApi: boolean; officialMatchesAdded: number; fetchedAtUtc?: string | null; reason: string };
+  xg?: { status: LabAvailability; provider: string; configured: boolean; fetchedAtUtc?: string | null; reason: string };
+  odds?: { status: LabAvailability; provider: string; configured: boolean; bookmakersCount: number; fetchedAtUtc?: string | null; reason: string };
 }
 
 interface CombinedFinalReport {
+  consensusBasis?: 'DISPONIBLE_UNIQUEMENT';
+  primaryEnginesUsedCount?: number;
+  partialSignalsCount?: number;
   decision: 'SOUTENU' | 'PRUDENT' | 'PAS DE SÉLECTION';
   recommendedOutcome: '1' | 'N' | '2' | '1X' | 'X2' | '12' | null;
   recommendedLabel: string;
@@ -955,41 +1017,102 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
             </div>
           ) : (
             <>
-              <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2.5 space-y-1.5">
+              <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-[10px] font-black text-[#f5d77f]">
                     {activeResult.comparator.fullyAvailableEnginesCount !== undefined
-                      ? `${activeResult.comparator.fullyAvailableEnginesCount} DISPONIBLE • ${activeResult.comparator.partialEnginesCount ?? 0} PARTIEL / 7`
+                      ? `Consensus principal : ${activeResult.comparator.fullyAvailableEnginesCount} DISPONIBLE`
                       : `Accord : ${activeResult.comparator.availableEnginesCount}/7 moteurs actifs`}
                   </div>
                   <span className={`text-[8.5px] font-black px-2 py-0.5 rounded border ${agreementBadgeClass(activeResult.comparator.agreementLabel)}`}>
                     {activeResult.comparator.agreementLabel}
                   </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1 text-[8.5px] text-center">
-                  <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
-                    <div className="text-gray-400">Votes 1/N/2</div>
-                    <div className="font-bold text-white">
-                      {activeResult.comparator.favoriteVotes.home}/{activeResult.comparator.favoriteVotes.draw}/{activeResult.comparator.favoriteVotes.away}
+
+                {/* BLOC 1 : Consensus principal (DISPONIBLE uniquement) */}
+                <div className="bg-[#0e0e14] border border-emerald-800/40 rounded-lg p-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[8.5px]">
+                    <span className="font-black text-emerald-300">
+                      1. Consensus principal (DISPONIBLE uniquement)
+                    </span>
+                    <span className="text-gray-300 font-bold">
+                      Fav. : {activeResult.comparator.primaryConsensus?.favorite ?? activeResult.comparator.unanimousFavorite ?? 'Partagé'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1 text-[8.5px] text-center">
+                    <div className="bg-[#14141c] rounded p-1 border border-[#242016]">
+                      <div className="text-gray-400">Votes 1/N/2</div>
+                      <div className="font-bold text-white">
+                        {activeResult.comparator.primaryConsensus?.votes.home ?? activeResult.comparator.favoriteVotes.home}/
+                        {activeResult.comparator.primaryConsensus?.votes.draw ?? activeResult.comparator.favoriteVotes.draw}/
+                        {activeResult.comparator.primaryConsensus?.votes.away ?? activeResult.comparator.favoriteVotes.away}
+                      </div>
+                    </div>
+                    <div className="bg-[#14141c] rounded p-1 border border-[#242016]">
+                      <div className="text-gray-400">Écart max</div>
+                      <div className="font-bold text-amber-300">{formatPct(activeResult.comparator.maxSpread1Pct)}</div>
+                    </div>
+                    <div className="bg-[#14141c] rounded p-1 border border-[#242016]">
+                      <div className="text-gray-400">Éc.-type</div>
+                      <div className="font-bold text-white">{formatPct(activeResult.comparator.stdDev1Pct)}</div>
+                    </div>
+                    <div className="bg-[#14141c] rounded p-1 border border-[#242016]">
+                      <div className="text-gray-400">JSD</div>
+                      <div className="font-bold text-[#f5d77f]">
+                        {activeResult.comparator.jensenShannonDivergence !== null && activeResult.comparator.jensenShannonDivergence !== undefined
+                          ? activeResult.comparator.jensenShannonDivergence.toFixed(3)
+                          : '—'}
+                      </div>
                     </div>
                   </div>
-                  <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
-                    <div className="text-gray-400">Écart max</div>
-                    <div className="font-bold text-amber-300">{formatPct(activeResult.comparator.maxSpread1Pct)}</div>
-                  </div>
-                  <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
-                    <div className="text-gray-400">Éc.-type</div>
-                    <div className="font-bold text-white">{formatPct(activeResult.comparator.stdDev1Pct)}</div>
-                  </div>
-                  <div className="bg-[#0e0e14] rounded p-1 border border-[#242016]">
-                    <div className="text-gray-400">JSD</div>
-                    <div className="font-bold text-[#f5d77f]">
-                      {activeResult.comparator.jensenShannonDivergence !== null && activeResult.comparator.jensenShannonDivergence !== undefined
-                        ? activeResult.comparator.jensenShannonDivergence.toFixed(3)
-                        : '—'}
+                  {activeResult.comparator.primaryConsensus && activeResult.comparator.primaryConsensus.meanProb1Pct !== null && (
+                    <div className="flex items-center justify-between text-[8px] text-gray-300 pt-0.5">
+                      <span>Moyenne complète ({activeResult.comparator.primaryConsensus.enginesCount} moteur{activeResult.comparator.primaryConsensus.enginesCount > 1 ? 's' : ''})</span>
+                      <span className="font-bold text-[#f5d77f]">
+                        {formatPct(activeResult.comparator.primaryConsensus.meanProb1Pct)} / {formatPct(activeResult.comparator.primaryConsensus.meanProbXPct)} / {formatPct(activeResult.comparator.primaryConsensus.meanProb2Pct)}
+                      </span>
                     </div>
-                  </div>
+                  )}
                 </div>
+
+                {/* BLOC 2 : Signaux complémentaires (PARTIEL — hors vote principal) */}
+                {activeResult.comparator.partialSignalsSummary && (
+                  <div className="bg-[#0e0e14] border border-amber-700/40 rounded-lg p-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-[8.5px]">
+                      <span className="font-black text-amber-300">
+                        2. Signaux complémentaires (PARTIEL — hors vote principal)
+                      </span>
+                      <span className="text-[7.5px] font-bold px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/50 text-amber-200">
+                        {activeResult.comparator.partialSignalsSummary.enginesCount} moteur{activeResult.comparator.partialSignalsSummary.enginesCount > 1 ? 's' : ''}
+                      </span>
+                    </div>
+                    {activeResult.comparator.partialSignalsSummary.enginesCount === 0 ? (
+                      <div className="text-[8px] text-gray-400">Aucun moteur partiel actif sur ce match.</div>
+                    ) : (
+                      <div className="space-y-1">
+                        {activeResult.comparator.partialSignalsSummary.signals.map((sig) => (
+                          <div key={sig.id} className="bg-[#14141c] border border-[#2a2417] rounded px-2 py-1 text-[8px] space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-white truncate">
+                                [{sig.code}] {sig.shortName}
+                              </span>
+                              <span className="font-bold text-amber-300 shrink-0">
+                                {formatPct(sig.prob1)} / {formatPct(sig.probX)} / {formatPct(sig.prob2)} (fav. {sig.favorite ?? '—'})
+                              </span>
+                            </div>
+                            <div className="text-[7.5px] text-gray-400 line-clamp-2">{sig.reason}</div>
+                          </div>
+                        ))}
+                        {activeResult.comparator.partialSignalsSummary.differsFromPrimaryConsensus && (
+                          <div className="text-[7.5px] text-amber-200 font-bold">
+                            ⚠ Au moins un signal PARTIEL diffère du favori du consensus principal.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {activeResult.comparator.statusCounts && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[8px] font-bold">
                     <span className="px-1.5 py-0.5 rounded border bg-emerald-950/60 text-emerald-300 border-emerald-700/50">
@@ -1027,8 +1150,16 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     ))}
                   </div>
                 )}
+                {activeResult.comparator.crossGroupDivergences && activeResult.comparator.crossGroupDivergences.length > 0 && (
+                  <div className="bg-amber-950/35 border border-amber-700/50 rounded-lg p-2 space-y-0.5 text-[8px] text-amber-200">
+                    <div className="font-black text-amber-300">Écarts Consensus principal vs Signaux partiels</div>
+                    {activeResult.comparator.crossGroupDivergences.map((d, idx) => (
+                      <div key={idx}>• {d}</div>
+                    ))}
+                  </div>
+                )}
                 {activeResult.comparator.disagreements.length > 0 && (
-                  <div className="bg-amber-950/30 border border-amber-800/40 rounded-lg p-2 space-y-0.5 text-[8.5px] text-amber-200">
+                  <div className="bg-red-950/25 border border-red-800/40 rounded-lg p-2 space-y-0.5 text-[8.5px] text-red-200">
                     {activeResult.comparator.disagreements.map((d, idx) => (
                       <div key={idx}>• {d}</div>
                     ))}
@@ -1036,8 +1167,56 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                 )}
               </div>
 
+              {/* ANALYSE DES DIVERGENCES : POISSON / ML / MONTE-CARLO / ELO */}
+              {activeResult.comparator.coreEngineDivergences && activeResult.comparator.coreEngineDivergences.length > 0 && (
+                <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2.5 space-y-1.5">
+                  <div className="text-[9.5px] font-black text-[#f5d77f]">
+                    Analyse des divergences : Poisson / ML / Monte-Carlo / Elo
+                  </div>
+                  <div className="space-y-1.5">
+                    {activeResult.comparator.coreEngineDivergences.map((pair) => {
+                      const sevCls =
+                        pair.severity === 'ALIGNÉ'
+                          ? 'bg-emerald-950/60 text-emerald-300 border-emerald-700/50'
+                          : pair.severity === 'MODÉRÉ'
+                            ? 'bg-amber-950/60 text-amber-300 border-amber-700/50'
+                            : 'bg-red-950/60 text-red-300 border-red-800/50';
+                      return (
+                        <div key={pair.pairLabel} className="bg-[#0e0e14] border border-[#242016] rounded-lg p-2 space-y-1 text-[8px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-white truncate">{pair.pairLabel}</span>
+                            <span className={`text-[7px] font-black px-1.5 py-0.5 rounded border shrink-0 ${sevCls}`}>
+                              {pair.severity}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[7.5px] text-gray-300">
+                            <span>Δ1: <strong className="text-[#f5d77f]">{pair.delta1Pct.toFixed(1)} pts</strong></span>
+                            <span>ΔN: <strong>{pair.deltaXPct.toFixed(1)} pts</strong></span>
+                            <span>Δ2: <strong className="text-[#f5d77f]">{pair.delta2Pct.toFixed(1)} pts</strong></span>
+                            <span>JSD: <strong>{pair.jsd.toFixed(3)}</strong></span>
+                            <span>Fav.: <strong>{pair.engineA.fav} vs {pair.engineB.fav}</strong></span>
+                          </div>
+                          <div className="text-[7.5px] text-gray-400 leading-snug">{pair.explanation}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {activeResult.engines.map((eng) => {
                 const isExpanded = expandedScoresEngineId === eng.id;
+                const mlVal = eng.id === 'MACHINE_LEARNING'
+                  ? (eng.diagnostics?.chronologicalValidation as {
+                      sampleCount?: number;
+                      brier?: number | null;
+                      logLoss?: number | null;
+                      baselineBrier?: number | null;
+                      baselineLogLoss?: number | null;
+                      brierSkillScore?: number | null;
+                      validationStatus?: string;
+                    } | undefined)
+                  : undefined;
                 return (
                   <div
                     key={eng.id}
@@ -1087,6 +1266,45 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                           </div>
                         </div>
                         <div className="text-[8.5px] text-gray-300 leading-snug">{eng.summaryNote}</div>
+
+                        {/* Validation chronologique dédiée Moteur B (ML vs référence naïve) */}
+                        {mlVal && mlVal.sampleCount !== undefined && (
+                          <div className="bg-[#0e0e14] border border-[#2a2417] rounded-lg p-1.5 text-[7.5px] space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-[#f5d77f]">Validation chronologique 80/20 (n={mlVal.sampleCount})</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded border font-black text-[7px] ${
+                                  mlVal.validationStatus === 'VALIDÉ_SUPÉRIEUR'
+                                    ? 'bg-emerald-950/60 text-emerald-300 border-emerald-700/50'
+                                    : 'bg-amber-950/60 text-amber-300 border-amber-700/50'
+                                }`}
+                              >
+                                {mlVal.validationStatus || 'NON_ÉVALUÉ'}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-4 gap-1 text-center text-gray-300">
+                              <div className="bg-[#14141c] rounded py-0.5">
+                                <div className="text-[6.5px] text-gray-400">Brier ML</div>
+                                <div className="font-bold text-white">{mlVal.brier !== null && mlVal.brier !== undefined ? mlVal.brier.toFixed(4) : '—'}</div>
+                              </div>
+                              <div className="bg-[#14141c] rounded py-0.5">
+                                <div className="text-[6.5px] text-gray-400">Réf. naïve</div>
+                                <div className="font-bold text-gray-200">{mlVal.baselineBrier !== null && mlVal.baselineBrier !== undefined ? mlVal.baselineBrier.toFixed(4) : '—'}</div>
+                              </div>
+                              <div className="bg-[#14141c] rounded py-0.5">
+                                <div className="text-[6.5px] text-gray-400">BSS</div>
+                                <div className={`font-bold ${(mlVal.brierSkillScore ?? -1) > 0 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                                  {mlVal.brierSkillScore !== null && mlVal.brierSkillScore !== undefined ? `${(mlVal.brierSkillScore * 100).toFixed(1)}%` : '—'}
+                                </div>
+                              </div>
+                              <div className="bg-[#14141c] rounded py-0.5">
+                                <div className="text-[6.5px] text-gray-400">LogLoss</div>
+                                <div className="font-bold text-white">{mlVal.logLoss !== null && mlVal.logLoss !== undefined ? mlVal.logLoss.toFixed(4) : '—'}</div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
                         {eng.top10Scores.length > 0 && (
                           <div>
                             <button
@@ -1112,6 +1330,32 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     ) : (
                       <div className="text-[8.5px] text-red-200 bg-red-950/30 border border-red-900/40 rounded-lg p-2">
                         {eng.unavailableReason || 'Données réelles insuffisantes ou indisponibles.'}
+                      </div>
+                    )}
+
+                    {/* Diagnostic source uniforme */}
+                    {eng.sourceDiagnostic && (
+                      <div className="bg-[#0c0c11] border border-[#221f18] rounded-lg px-2 py-1.5 text-[7.5px] text-gray-400 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate"><strong className="text-gray-300">Source :</strong> {eng.sourceDiagnostic.source}</span>
+                          <span className="shrink-0 font-bold text-gray-200">
+                            {eng.sourceDiagnostic.dataCount} {eng.sourceDiagnostic.dataUnit}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            <strong className="text-gray-300">Maj UTC :</strong>{' '}
+                            {eng.sourceDiagnostic.lastFetchedAtUtc ? eng.sourceDiagnostic.lastFetchedAtUtc.slice(0, 19).replace('T', ' ') : 'Non récupéré'}
+                          </span>
+                          <span className={`font-black shrink-0 ${eng.sourceDiagnostic.status === 'DISPONIBLE' ? 'text-emerald-300' : eng.sourceDiagnostic.status === 'PARTIEL' ? 'text-amber-300' : 'text-red-300'}`}>
+                            {eng.sourceDiagnostic.status}
+                          </span>
+                        </div>
+                        {eng.sourceDiagnostic.error && (
+                          <div className="text-amber-200/90 leading-snug">
+                            <strong className="text-amber-300">Diagnostic :</strong> {eng.sourceDiagnostic.error}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1229,7 +1473,49 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                   <div className="text-[9px] text-gray-200 leading-snug bg-[#101016] border border-[#242016] rounded-lg p-2">
                     {rep.conclusion}
                   </div>
+                  <div className="flex items-center justify-between text-[7.5px] text-gray-400 pt-0.5">
+                    <span>
+                      Base : <strong className="text-emerald-300">{rep.primaryEnginesUsedCount ?? activeResult.comparator.fullyAvailableEnginesCount ?? activeResult.comparator.availableEnginesCount} moteur(s) DISPONIBLE</strong> (consensus principal)
+                    </span>
+                    <span className="text-amber-300 font-bold">
+                      {rep.partialSignalsCount ?? activeResult.comparator.partialEnginesCount ?? 0} signal/signaux PARTIEL hors vote
+                    </span>
+                  </div>
                 </div>
+
+                {/* Signaux complémentaires PARTIEL (affichés séparément du consensus principal) */}
+                {activeResult.comparator.partialSignalsSummary && activeResult.comparator.partialSignalsSummary.enginesCount > 0 && (
+                  <div className="bg-[#14141c] border border-amber-700/45 rounded-xl p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-[9.5px] font-black text-amber-300">
+                        Signaux complémentaires (PARTIEL — exclus du consensus principal)
+                      </div>
+                      <span className="text-[7.5px] font-black px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/50 text-amber-200 shrink-0">
+                        {activeResult.comparator.partialSignalsSummary.enginesCount} PARTIEL
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      {activeResult.comparator.partialSignalsSummary.signals.map((sig) => (
+                        <div key={sig.id} className="bg-[#0e0e14] border border-[#2a2417] rounded-lg px-2 py-1.5 text-[8px] space-y-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-white truncate">[{sig.code}] {sig.name}</span>
+                            <span className="font-black text-amber-300 shrink-0">
+                              {formatPct(sig.prob1)} / {formatPct(sig.probX)} / {formatPct(sig.prob2)} (fav. {sig.favorite ?? '—'})
+                            </span>
+                          </div>
+                          <div className="text-[7.5px] text-gray-400">{sig.reason}</div>
+                        </div>
+                      ))}
+                    </div>
+                    {activeResult.comparator.crossGroupDivergences && activeResult.comparator.crossGroupDivergences.length > 0 && (
+                      <div className="bg-amber-950/35 border border-amber-800/40 rounded p-1.5 text-[7.5px] text-amber-200 space-y-0.5">
+                        {activeResult.comparator.crossGroupDivergences.map((msg, i) => (
+                          <div key={i}>• {msg}</div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Top 10 scores exacts cohérents */}
                 {rep.coherentTop10Scores.length > 0 && (

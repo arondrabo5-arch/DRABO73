@@ -127,7 +127,20 @@ assert.equal(engGYes.available, true, 'Engine G must activate with real odds');
 assert.ok(engGYes.diagnostics.powerExponentK >= 1.0, 'Power method exponent k must be >= 1.0');
 // La méthode Puissance réduit légèrement la proba de l'outsider (6.50) vs le prorata naïf
 assert.ok(engGYes.prob2 <= engGYes.diagnostics.proportionalBaseline.p2, 'Power method must mitigate favorite-longshot bias on longshot');
-assert.equal(resWithExt.comparator.availableEnginesCount, 7, 'All 7 engines active when xG + odds + H2H present');
+assert.equal(
+  resWithExt.comparator.fullyAvailableEnginesCount + resWithExt.comparator.partialEnginesCount,
+  7,
+  'All 7 engines active (DISPONIBLE + PARTIEL) when xG + odds + H2H present',
+);
+assert.equal(resWithExt.comparator.statusCounts.unavailable, 0, 'No engine should be INDISPONIBLE when xG + odds + H2H present');
+assert.equal(
+  resWithExt.comparator.availableEnginesCount,
+  resWithExt.comparator.fullyAvailableEnginesCount,
+  'Primary consensus availableEnginesCount must count DISPONIBLE engines only',
+);
+assert.equal(resWithExt.comparator.partialSignalsSummary.enginesCount, resWithExt.comparator.partialEnginesCount);
+assert.ok(resWithExt.comparator.partialEnginesCount >= 1, 'Engine E (Elo without tactical stats) must stay PARTIEL');
+assert.equal(resWithExt.combinedReport.consensusBasis, 'DISPONIBLE_UNIQUEMENT');
 assert.ok(resWithExt.comparator.jensenShannonDivergence !== null && resWithExt.comparator.jensenShannonDivergence >= 0, 'JSD must be computed');
 assert.equal(resWithExt.combinedReport.isProbability, false, 'Confidence score must declare isProbability: false');
 assert.equal(resWithExt.combinedReport.coherentTop10Scores.length, 10, 'Combined report must output Top 10 coherent scores');

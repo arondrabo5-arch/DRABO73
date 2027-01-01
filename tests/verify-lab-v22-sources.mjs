@@ -149,11 +149,33 @@ async function main() {
   assert.equal(byCode.A.available, true);
   assert.ok(Number.isFinite(byCode.A.diagnostics.expectedTotalGoals));
 
-  // Engine B (chronological validation)
+  // Engine B (chronological validation vs naive baseline — no artificial quality score)
   assert.equal(byCode.B.available, true);
-  assert.ok(byCode.B.diagnostics.chronologicalValidation.sampleCount > 0);
-  assert.ok(Number.isFinite(byCode.B.diagnostics.chronologicalValidation.brier));
-  assert.ok(Number.isFinite(byCode.B.diagnostics.chronologicalValidation.logLoss));
+  const mlVal = byCode.B.diagnostics.chronologicalValidation;
+  assert.ok(mlVal.sampleCount > 0);
+  assert.ok(Number.isFinite(mlVal.brier));
+  assert.ok(Number.isFinite(mlVal.logLoss));
+  assert.ok(Number.isFinite(mlVal.baselineBrier));
+  assert.ok(Number.isFinite(mlVal.baselineLogLoss));
+  assert.ok(['VALIDÉ_SUPÉRIEUR', 'SOUS_RÉFÉRENCE', 'ÉCHANTILLON_INSUFFISANT'].includes(mlVal.validationStatus));
+  if (mlVal.validationStatus === 'SOUS_RÉFÉRENCE') {
+    assert.ok(byCode.B.qualityScore <= 45, `ML under baseline MUST be capped <= 45, got ${byCode.B.qualityScore}`);
+    assert.equal(byCode.B.dataAvailabilityStatus, 'PARTIEL', 'ML under baseline MUST be PARTIEL');
+  } else if (mlVal.validationStatus === 'ÉCHANTILLON_INSUFFISANT') {
+    assert.ok(byCode.B.qualityScore <= 50, `ML short validation MUST be capped <= 50, got ${byCode.B.qualityScore}`);
+  }
+
+  // Uniform sourceDiagnostic on ALL 7 engines
+  for (const e of lab.engines) {
+    assert.ok(e.sourceDiagnostic, `Engine ${e.code} MUST expose sourceDiagnostic`);
+    assert.equal(typeof e.sourceDiagnostic.source, 'string');
+    assert.ok(e.sourceDiagnostic.source.length > 0);
+    assert.ok(e.sourceDiagnostic.lastFetchedAtUtc === null || typeof e.sourceDiagnostic.lastFetchedAtUtc === 'string');
+    assert.ok(Number.isFinite(e.sourceDiagnostic.dataCount));
+    assert.equal(typeof e.sourceDiagnostic.dataUnit, 'string');
+    assert.ok(e.sourceDiagnostic.error === null || typeof e.sourceDiagnostic.error === 'string');
+    assert.equal(e.sourceDiagnostic.status, e.dataAvailabilityStatus);
+  }
 
   // Engine C & G strictly INDISPONIBLE without real data
   assert.equal(byCode.C.available, false);
@@ -182,17 +204,25 @@ async function main() {
     byCode.F.diagnostics.matchesCount,
   );
 
-  // Comparator honesty: unavailable engines (C, G) are excluded from votes, and PARTIEL != DISPONIBLE!
+  // Comparator honesty: ONLY DISPONIBLE engines vote in primaryConsensus; PARTIEL is strictly separate!
   const comp = compareSevenEngines(lab.engines);
   assert.equal(comp.statusCounts.disponible + comp.statusCounts.partial + comp.statusCounts.unavailable, 7);
   assert.equal(comp.fullyAvailableEnginesCount, comp.statusCounts.disponible);
   assert.equal(comp.partialEnginesCount, comp.statusCounts.partial);
-  assert.equal(comp.fullyAvailableEnginesCount + comp.partialEnginesCount, comp.availableEnginesCount);
-  assert.equal(comp.availableEnginesCount, comp.favoriteVotes.home + comp.favoriteVotes.draw + comp.favoriteVotes.away);
+  assert.equal(comp.availableEnginesCount, comp.fullyAvailableEnginesCount, 'Primary availableEnginesCount MUST count DISPONIBLE only');
+  assert.equal(comp.primaryConsensus.basis, 'DISPONIBLE_UNIQUEMENT');
+  assert.equal(comp.primaryConsensus.enginesCount, comp.fullyAvailableEnginesCount);
+  assert.equal(comp.fullyAvailableEnginesCount, comp.favoriteVotes.home + comp.favoriteVotes.draw + comp.favoriteVotes.away);
+  assert.equal(comp.partialSignalsSummary.enginesCount, comp.partialEnginesCount);
+  assert.ok(comp.partialSignalsSummary.signals.some((s) => s.code === 'E'), 'Engine E (PARTIEL) MUST appear in partialSignalsSummary');
+  assert.ok(comp.coreEngineDivergences.length >= 6, `Expected >=6 pairwise divergences among A/B/D/E, got ${comp.coreEngineDivergences.length}`);
   assert.ok(comp.unavailableEngines.some((u) => u.code === 'C'));
   assert.ok(comp.unavailableEngines.some((u) => u.code === 'G'));
-  assert.match(comp.agreementBasisNote, /PARTIEL/);
-  assert.match(comp.agreementBasisNote, /exclu\(s\)/);
+  assert.match(comp.agreementBasisNote, /DISPONIBLE\(S\) dans le consensus principal/);
+  assert.match(comp.agreementBasisNote, /PARTIEL\(S\) affiché\(s\) séparément/);
+  assert.equal(lab.combinedReport.consensusBasis, 'DISPONIBLE_UNIQUEMENT');
+  assert.equal(lab.combinedReport.primaryEnginesUsedCount, comp.fullyAvailableEnginesCount);
+  assert.equal(lab.combinedReport.partialSignalsCount, comp.partialEnginesCount);
 
   // Explicit 'matchs' wording (never ambiguous '172M'!)
   assert.match(byCode.B.summaryNote, /\d+ matchs passés/);

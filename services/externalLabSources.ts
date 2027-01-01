@@ -19,6 +19,7 @@ export interface ExternalOddsLookupResult {
   bookmakersCount: number;
   reason: string;
   capturedAtUtc: string | null;
+  fetchedAtUtc: string | null;
   fromCache: boolean;
 }
 
@@ -32,6 +33,7 @@ export interface ExternalXgLookupResult {
   homeFixturesWithXg: number;
   awayFixturesWithXg: number;
   reason: string;
+  fetchedAtUtc: string | null;
   fromCache: boolean;
 }
 
@@ -40,6 +42,7 @@ export interface ExternalH2hSourceSummary {
   provider: string;
   fetchedFromApi: boolean;
   officialMatchesAdded: number;
+  fetchedAtUtc: string | null;
   reason: string;
 }
 
@@ -225,6 +228,7 @@ export async function fetchRealOddsForMatch(params: {
       bookmakersCount: 0,
       reason: `Clé serveur ${envVar} absente : aucune cote bookmaker récupérée (zéro cote inventée).`,
       capturedAtUtc: null,
+      fetchedAtUtc: null,
       fromCache: false,
     };
   }
@@ -240,6 +244,7 @@ export async function fetchRealOddsForMatch(params: {
       bookmakersCount: 0,
       reason: oddsCooldown.reason || 'Quota The Odds API temporairement atteint (cooldown actif).',
       capturedAtUtc: null,
+      fetchedAtUtc: new Date().toISOString(),
       fromCache: false,
     };
   }
@@ -259,6 +264,7 @@ export async function fetchRealOddsForMatch(params: {
         ? `Compétition ${code} non mappée sur The Odds API v4 (aucune cote fabriquée).`
         : 'Compétition inconnue : impossible de cibler les cotes bookmakers officielles.',
       capturedAtUtc: null,
+      fetchedAtUtc: new Date().toISOString(),
       fromCache: false,
     };
   }
@@ -286,6 +292,7 @@ export async function fetchRealOddsForMatch(params: {
           bookmakersCount: 0,
           reason: oddsCooldown.reason,
           capturedAtUtc: null,
+          fetchedAtUtc: new Date().toISOString(),
           fromCache: false,
         };
       }
@@ -302,6 +309,7 @@ export async function fetchRealOddsForMatch(params: {
           bookmakersCount: 0,
           reason: oddsCooldown.reason,
           capturedAtUtc: null,
+          fetchedAtUtc: new Date().toISOString(),
           fromCache: false,
         };
       }
@@ -316,6 +324,7 @@ export async function fetchRealOddsForMatch(params: {
           bookmakersCount: 0,
           reason: `The Odds API a retourné HTTP ${res.status} (aucune cote utilisée).`,
           capturedAtUtc: null,
+          fetchedAtUtc: new Date().toISOString(),
           fromCache: false,
         };
       }
@@ -333,6 +342,7 @@ export async function fetchRealOddsForMatch(params: {
         bookmakersCount: 0,
         reason: `Erreur réseau vers The Odds API v4 (${err?.message || 'timeout'}).`,
         capturedAtUtc: null,
+        fetchedAtUtc: new Date().toISOString(),
         fromCache: false,
       };
     }
@@ -361,6 +371,7 @@ export async function fetchRealOddsForMatch(params: {
       bookmakersCount: 0,
       reason: `Aucune cote 1N2 trouvée pour ${params.homeTeamName} vs ${params.awayTeamName} sur ${provider}.`,
       capturedAtUtc: null,
+      fetchedAtUtc: new Date().toISOString(),
       fromCache,
     };
   }
@@ -408,6 +419,7 @@ export async function fetchRealOddsForMatch(params: {
       bookmakersCount: 0,
       reason: `Marché 1N2 incomplet sur ${provider} pour ce match.`,
       capturedAtUtc: null,
+      fetchedAtUtc: new Date().toISOString(),
       fromCache,
     };
   }
@@ -439,6 +451,7 @@ export async function fetchRealOddsForMatch(params: {
     bookmakersCount: o1s.length,
     reason: `${o1s.length} bookmaker(s) réel(s) récupéré(s) via ${provider}.`,
     capturedAtUtc: chosen.capturedAtUtc,
+    fetchedAtUtc: new Date().toISOString(),
     fromCache,
   };
 }
@@ -578,6 +591,7 @@ export async function fetchRealXgForMatch(params: {
       homeFixturesWithXg: 0,
       awayFixturesWithXg: 0,
       reason: `Clé serveur ${envVar} absente : aucun Expected Goal (xG) réel récupéré (buts réels jamais utilisés comme xG).`,
+      fetchedAtUtc: null,
       fromCache: false,
     };
   }
@@ -593,6 +607,7 @@ export async function fetchRealXgForMatch(params: {
       homeFixturesWithXg: 0,
       awayFixturesWithXg: 0,
       reason: xgCooldown.reason || 'Source API-Football v3 temporairement suspendue ou en cooldown.',
+      fetchedAtUtc: new Date().toISOString(),
       fromCache: false,
     };
   }
@@ -610,6 +625,7 @@ export async function fetchRealXgForMatch(params: {
         homeFixturesWithXg: h.samples.length,
         awayFixturesWithXg: 0,
         reason: xgCooldown.reason || 'API-Football v3 indisponible (quota/compte).',
+        fetchedAtUtc: new Date().toISOString(),
         fromCache: false,
       };
     }
@@ -626,6 +642,7 @@ export async function fetchRealXgForMatch(params: {
         homeFixturesWithXg: h.samples.length,
         awayFixturesWithXg: a.samples.length,
         reason: `xG réels insuffisants (${h.samples.length} matchs Dom / ${a.samples.length} matchs Ext avec expected_goals ; min. 3 matchs/équipe requis).`,
+        fetchedAtUtc: new Date().toISOString(),
         fromCache: h.fromCache && a.fromCache,
       };
     }
@@ -651,6 +668,7 @@ export async function fetchRealXgForMatch(params: {
       homeFixturesWithXg: h.samples.length,
       awayFixturesWithXg: a.samples.length,
       reason: `xG officiels extraits de ${h.samples.length} matchs Dom / ${a.samples.length} matchs Ext via API-Football v3.`,
+      fetchedAtUtc: new Date().toISOString(),
       fromCache: h.fromCache && a.fromCache,
     };
   } catch (err: any) {
@@ -664,6 +682,7 @@ export async function fetchRealXgForMatch(params: {
       homeFixturesWithXg: 0,
       awayFixturesWithXg: 0,
       reason: `Erreur réseau API-Football v3 (${err?.message || 'timeout'}).`,
+      fetchedAtUtc: new Date().toISOString(),
       fromCache: false,
     };
   }

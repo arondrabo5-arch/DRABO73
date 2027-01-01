@@ -1759,10 +1759,12 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
       provider: 'football-data.org v4 (/head2head)',
       fetchedFromApi: false,
       officialMatchesAdded: 0,
+      fetchedAtUtc: null,
       reason: 'Endpoint /head2head non disponible (utilisation du seul historique chargé).',
     };
     try {
       const h2hRes: any = await footballService.getMatchHeadToHead(matchId);
+      const h2hFetchedAt = new Date().toISOString();
       if (h2hRes?.status === 'OK' && Array.isArray(h2hRes.head2head?.matches)) {
         officialH2hMatches = h2hRes.head2head.matches;
         h2hSourceSummary = {
@@ -1770,14 +1772,17 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
           provider: 'football-data.org v4 (/head2head)',
           fetchedFromApi: true,
           officialMatchesAdded: officialH2hMatches.length,
+          fetchedAtUtc: h2hFetchedAt,
           reason: officialH2hMatches.length > 0
             ? `${officialH2hMatches.length} confrontation(s) officielle(s) récupérée(s).`
             : 'Aucune confrontation antérieure officielle retournée par football-data.org v4.',
         };
       } else if (h2hRes?.error) {
+        h2hSourceSummary.fetchedAtUtc = h2hFetchedAt;
         h2hSourceSummary.reason = h2hRes.message || `H2H officiel indisponible (${h2hRes.error}).`;
       }
     } catch (h2hErr: any) {
+      h2hSourceSummary.fetchedAtUtc = new Date().toISOString();
       h2hSourceSummary.reason = `H2H officiel inaccessible (${h2hErr?.message || 'erreur réseau'}).`;
     }
 
@@ -1793,6 +1798,7 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
           homeFixturesWithXg: realXg.matchesSample ?? 0,
           awayFixturesWithXg: realXg.matchesSample ?? 0,
           reason: `xG réels fournis (${realXg.source || 'saisie manuelle'}).`,
+          fetchedAtUtc: new Date().toISOString(),
           fromCache: false,
         }
       : await fetchRealXgForMatch({
@@ -1813,6 +1819,7 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
           bookmakersCount: 1,
           reason: `Cotes réelles fournies (${realOdds.bookmaker || 'saisie manuelle'}).`,
           capturedAtUtc: realOdds.capturedAtUtc || null,
+          fetchedAtUtc: realOdds.capturedAtUtc || new Date().toISOString(),
           fromCache: false,
         }
       : await fetchRealOddsForMatch({
@@ -1837,6 +1844,16 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
       realOdds: autoOddsRes.odds,
       realXg: autoXgRes.xg,
       monteCarloSims,
+      sourceDiagnosticsMeta: {
+        h2hFetchedAtUtc: h2hSourceSummary.fetchedAtUtc,
+        h2hError: h2hSourceSummary.fetchedFromApi && h2hSourceSummary.officialMatchesAdded > 0 ? null : h2hSourceSummary.reason,
+        xgFetchedAtUtc: autoXgRes.fetchedAtUtc,
+        xgError: autoXgRes.ok ? null : autoXgRes.reason,
+        xgMatchesCount: autoXgRes.xg?.matchesSample ?? (autoXgRes.homeFixturesWithXg + autoXgRes.awayFixturesWithXg),
+        oddsFetchedAtUtc: autoOddsRes.fetchedAtUtc,
+        oddsError: autoOddsRes.ok ? null : autoOddsRes.reason,
+        oddsBookmakersCount: autoOddsRes.bookmakersCount,
+      },
     });
 
     const { xg: _xgOmit, ...xgStatus } = autoXgRes;
@@ -2000,6 +2017,7 @@ app.post('/api/lab/analyze', async (req, res) => {
       provider: matchPayload.id ? 'football-data.org v4 (/head2head)' : 'Historique officiel football-data.org V4',
       fetchedFromApi: false,
       officialMatchesAdded: 0,
+      fetchedAtUtc: null,
       reason: matchPayload.id
         ? 'Endpoint /head2head non appelé.'
         : 'Duel personnalisé sans matchId officiel (seul l’historique chargé est exploité).',
@@ -2007,6 +2025,7 @@ app.post('/api/lab/analyze', async (req, res) => {
     if (matchPayload.id) {
       try {
         const h2hRes: any = await footballService.getMatchHeadToHead(String(matchPayload.id));
+        const h2hFetchedAt = new Date().toISOString();
         if (h2hRes?.status === 'OK' && Array.isArray(h2hRes.head2head?.matches)) {
           officialH2hMatches = h2hRes.head2head.matches;
           h2hSourceSummary = {
@@ -2014,14 +2033,17 @@ app.post('/api/lab/analyze', async (req, res) => {
             provider: 'football-data.org v4 (/head2head)',
             fetchedFromApi: true,
             officialMatchesAdded: officialH2hMatches.length,
+            fetchedAtUtc: h2hFetchedAt,
             reason: officialH2hMatches.length > 0
               ? `${officialH2hMatches.length} confrontation(s) officielle(s) récupérée(s).`
               : 'Aucune confrontation antérieure officielle retournée.',
           };
         } else if (h2hRes?.error) {
+          h2hSourceSummary.fetchedAtUtc = h2hFetchedAt;
           h2hSourceSummary.reason = h2hRes.message || `H2H officiel indisponible (${h2hRes.error}).`;
         }
       } catch (h2hErr: any) {
+        h2hSourceSummary.fetchedAtUtc = new Date().toISOString();
         h2hSourceSummary.reason = `H2H officiel inaccessible (${h2hErr?.message || 'erreur réseau'}).`;
       }
     }
@@ -2038,6 +2060,7 @@ app.post('/api/lab/analyze', async (req, res) => {
           homeFixturesWithXg: realXg.matchesSample ?? 0,
           awayFixturesWithXg: realXg.matchesSample ?? 0,
           reason: `xG réels fournis (${realXg.source || 'saisie manuelle'}).`,
+          fetchedAtUtc: new Date().toISOString(),
           fromCache: false,
         }
       : await fetchRealXgForMatch({
@@ -2058,6 +2081,7 @@ app.post('/api/lab/analyze', async (req, res) => {
           bookmakersCount: 1,
           reason: `Cotes réelles fournies (${realOdds.bookmaker || 'saisie manuelle'}).`,
           capturedAtUtc: realOdds.capturedAtUtc || null,
+          fetchedAtUtc: realOdds.capturedAtUtc || new Date().toISOString(),
           fromCache: false,
         }
       : await fetchRealOddsForMatch({
@@ -2076,6 +2100,16 @@ app.post('/api/lab/analyze', async (req, res) => {
       realOdds: autoOddsRes.odds,
       realXg: autoXgRes.xg,
       monteCarloSims,
+      sourceDiagnosticsMeta: {
+        h2hFetchedAtUtc: h2hSourceSummary.fetchedAtUtc,
+        h2hError: h2hSourceSummary.fetchedFromApi && h2hSourceSummary.officialMatchesAdded > 0 ? null : h2hSourceSummary.reason,
+        xgFetchedAtUtc: autoXgRes.fetchedAtUtc,
+        xgError: autoXgRes.ok ? null : autoXgRes.reason,
+        xgMatchesCount: autoXgRes.xg?.matchesSample ?? (autoXgRes.homeFixturesWithXg + autoXgRes.awayFixturesWithXg),
+        oddsFetchedAtUtc: autoOddsRes.fetchedAtUtc,
+        oddsError: autoOddsRes.ok ? null : autoOddsRes.reason,
+        oddsBookmakersCount: autoOddsRes.bookmakersCount,
+      },
     });
 
     const { xg: _xgOmit, ...xgStatus } = autoXgRes;
