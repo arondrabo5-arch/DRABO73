@@ -56,8 +56,13 @@ interface EnginePredictionCard {
 
 interface LabComparatorSummary {
   availableEnginesCount: number;
+  fullyAvailableEnginesCount?: number;
+  partialEnginesCount?: number;
   totalEnginesCount: number;
   enginesUsed: string[];
+  statusCounts?: { disponible: number; partial: number; unavailable: number };
+  unavailableEngines?: Array<{ code: string; id: string; name: string; reason: string }>;
+  agreementBasisNote?: string;
   meanProb1Pct: number | null;
   meanProbXPct: number | null;
   meanProb2Pct: number | null;
@@ -70,6 +75,12 @@ interface LabComparatorSummary {
   unanimousFavorite: '1' | 'N' | '2' | null;
   jensenShannonDivergence?: number | null;
   disagreements: string[];
+}
+
+interface LabDataSourcesStatusUI {
+  h2h?: { status: LabAvailability; provider: string; fetchedFromApi: boolean; officialMatchesAdded: number; reason: string };
+  xg?: { status: LabAvailability; provider: string; configured: boolean; reason: string };
+  odds?: { status: LabAvailability; provider: string; configured: boolean; bookmakersCount: number; reason: string };
 }
 
 interface CombinedFinalReport {
@@ -107,12 +118,41 @@ interface CombinedFinalReport {
     temperature1N2: number;
     temperatureO25: number;
     temperatureBtts: number;
-    note: string;
+    method?: string;
+    note?: string;
   };
   doubleCountingMitigationNote: string;
+  confidenceBreakdown?: {
+    engineCoveragePts: number;
+    meanQualityPts: number;
+    agreementPenaltyPts: number;
+    jsdPenaltyPts: number;
+    appliedPenaltyPts: number;
+    totalScore: number;
+    formula: string;
+  };
+  mathAudit?: {
+    weightsSumPct: number;
+    weightedProb1CheckPct: number | null;
+    weightedProbXCheckPct: number | null;
+    weightedProb2CheckPct: number | null;
+    maxDeltaVsCombinedPct: number | null;
+    sumCheck1N2Pct: number | null;
+    temperatureApplied1N2: number;
+    doubleCountingMitigated: boolean;
+    correlationPenaltyAppliedCount: number;
+  };
   strengths: string[];
   weaknesses: string[];
   disagreements: string[];
+  divergenceAlert?: {
+    active: boolean;
+    severity: 'NONE' | 'MODÉRÉE' | 'FORTE';
+    label: 'ALERTE DIVERGENCE' | null;
+    blocked: boolean;
+    confidenceCapApplied: number | null;
+    reason: string | null;
+  };
   conclusion: string;
   disclaimer: string;
 }
@@ -232,6 +272,26 @@ interface MultiEngineBacktestPayload {
   };
   dynamicWeightsSnapshot?: Array<{ id: string; normalizedWeightPct: number; pastLogLoss: number | null; correlationPenalty: number; method: string }>;
   calibrationTemperatures?: Record<string, number>;
+  calibrationBins?: Array<{
+    rangeLabel: string;
+    count: number;
+    avgPredictedPct: number | null;
+    actualHitRatePct: number | null;
+    gapPct: number | null;
+  }>;
+  dataPeriod?: {
+    fromUtc: string | null;
+    toUtc: string | null;
+    evaluatedFromUtc: string | null;
+    evaluatedToUtc: string | null;
+    spanDays: number | null;
+  };
+  roiSummary?: {
+    status: string;
+    roiPct: number | null;
+    reason: string;
+  };
+  correlationMatrix?: Record<string, Record<string, number>>;
   warning: string | null;
   disclaimer: string;
 }
@@ -358,6 +418,7 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
   const [isRunning, setIsRunning] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [activeResult, setActiveResult] = useState<LabFullAnalysisResult | null>(null);
+  const [activeSourcesStatus, setActiveSourcesStatus] = useState<LabDataSourcesStatusUI | null>(null);
   const [activeHistoryCount, setActiveHistoryCount] = useState<number>(0);
   const [expandedScoresEngineId, setExpandedScoresEngineId] = useState<string | null>(null);
 
@@ -470,6 +531,7 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
       const labResult: LabFullAnalysisResult = data.lab;
       const usedCount = Number(data.finishedHistoryUsedCount || 0);
       setActiveResult(labResult);
+      setActiveSourcesStatus(data.dataSourcesStatus || null);
       setActiveHistoryCount(usedCount);
 
       const entry: LabHistoryEntry = {
@@ -702,9 +764,9 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                 onChange={(e) => setMonteCarloSims(Number(e.target.value))}
                 className="bg-[#0d0d12] border border-[#2f291c] rounded-lg px-2 py-1 text-[10px] text-[#f5d77f]"
               >
-                <option value={5000}>5 000</option>
-                <option value={10000}>10 000</option>
+                <option value={10000}>10 000 (min.)</option>
                 <option value={15000}>15 000</option>
+                <option value={20000}>20 000</option>
               </select>
             </div>
 
@@ -896,7 +958,9 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
               <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-[10px] font-black text-[#f5d77f]">
-                    Accord : {activeResult.comparator.availableEnginesCount}/7 moteurs actifs
+                    {activeResult.comparator.fullyAvailableEnginesCount !== undefined
+                      ? `${activeResult.comparator.fullyAvailableEnginesCount} DISPONIBLE • ${activeResult.comparator.partialEnginesCount ?? 0} PARTIEL / 7`
+                      : `Accord : ${activeResult.comparator.availableEnginesCount}/7 moteurs actifs`}
                   </div>
                   <span className={`text-[8.5px] font-black px-2 py-0.5 rounded border ${agreementBadgeClass(activeResult.comparator.agreementLabel)}`}>
                     {activeResult.comparator.agreementLabel}
@@ -926,6 +990,43 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     </div>
                   </div>
                 </div>
+                {activeResult.comparator.statusCounts && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[8px] font-bold">
+                    <span className="px-1.5 py-0.5 rounded border bg-emerald-950/60 text-emerald-300 border-emerald-700/50">
+                      {activeResult.comparator.statusCounts.disponible} DISPONIBLE
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded border bg-amber-950/60 text-amber-300 border-amber-700/50">
+                      {activeResult.comparator.statusCounts.partial} PARTIEL
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded border bg-red-950/60 text-red-300 border-red-800/50">
+                      {activeResult.comparator.statusCounts.unavailable} INDISPONIBLE
+                    </span>
+                  </div>
+                )}
+                {activeResult.comparator.agreementBasisNote && (
+                  <div className="text-[8px] text-gray-300 leading-snug">
+                    {activeResult.comparator.agreementBasisNote}
+                  </div>
+                )}
+                {activeSourcesStatus && (
+                  <div className="grid grid-cols-3 gap-1 pt-1 text-[8px]">
+                    {[
+                      { label: 'H2H officiel', src: activeSourcesStatus.h2h },
+                      { label: 'xG réel', src: activeSourcesStatus.xg },
+                      { label: 'Cotes bookmakers', src: activeSourcesStatus.odds },
+                    ].map((it) => (
+                      <div key={it.label} className="bg-[#0e0e14] border border-[#242016] rounded p-1.5 space-y-0.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-bold text-gray-200 truncate">{it.label}</span>
+                          <span className={`text-[7px] font-black px-1 py-0.2 rounded border shrink-0 ${availabilityBadgeClass(it.src?.status || 'INDISPONIBLE')}`}>
+                            {it.src?.status || 'INDISPONIBLE'}
+                          </span>
+                        </div>
+                        <div className="text-[7px] text-gray-400 leading-tight line-clamp-2">{it.src?.reason || 'Non configuré'}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {activeResult.comparator.disagreements.length > 0 && (
                   <div className="bg-amber-950/30 border border-amber-800/40 rounded-lg p-2 space-y-0.5 text-[8.5px] text-amber-200">
                     {activeResult.comparator.disagreements.map((d, idx) => (
@@ -1090,6 +1191,41 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     <div className="text-[14px] font-black text-[#f5d77f]">{rep.independentConfidenceScore}/100</div>
                   </div>
 
+                  {rep.confidenceBreakdown && (
+                    <div className="grid grid-cols-3 gap-1 text-center text-[7.5px]">
+                      <div className="bg-[#0e0e14] border border-[#242016] rounded p-1">
+                        <div className="text-gray-400">Qualité (×0.65)</div>
+                        <div className="font-bold text-white">+{rep.confidenceBreakdown.meanQualityPts.toFixed(1)}</div>
+                      </div>
+                      <div className="bg-[#0e0e14] border border-[#242016] rounded p-1">
+                        <div className="text-gray-400">Couverture</div>
+                        <div className="font-bold text-emerald-300">+{rep.confidenceBreakdown.engineCoveragePts.toFixed(1)}</div>
+                      </div>
+                      <div className="bg-[#0e0e14] border border-[#242016] rounded p-1">
+                        <div className="text-gray-400">Pénalité désaccord</div>
+                        <div className="font-bold text-amber-300">-{rep.confidenceBreakdown.appliedPenaltyPts.toFixed(1)}</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {rep.divergenceAlert?.active && (
+                    <div
+                      className={`rounded-lg p-2 border text-[9px] font-bold leading-snug ${
+                        rep.divergenceAlert.blocked
+                          ? 'bg-red-950/50 border-red-700/70 text-red-200'
+                          : 'bg-amber-950/50 border-amber-700/70 text-amber-200'
+                      }`}
+                    >
+                      <div>
+                        ⚠ {rep.divergenceAlert.label || 'ALERTE DIVERGENCE'} ({rep.divergenceAlert.severity})
+                        {rep.divergenceAlert.blocked ? ' — SÉLECTION VIP BLOQUÉE' : ' — CONFIANCE RÉDUITE'}
+                      </div>
+                      {rep.divergenceAlert.reason && (
+                        <div className="font-normal mt-0.5">{rep.divergenceAlert.reason}</div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="text-[9px] text-gray-200 leading-snug bg-[#101016] border border-[#242016] rounded-lg p-2">
                     {rep.conclusion}
                   </div>
@@ -1191,6 +1327,31 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                     ))}
                   </div>
                   <div className="text-[8px] text-gray-400 leading-snug">{rep.doubleCountingMitigationNote}</div>
+                  {rep.mathAudit && (
+                    <div className="bg-[#0e0e14] border border-[#242016] rounded-lg p-2 space-y-1 text-[7.5px]">
+                      <div className="font-bold text-[#f5d77f]">Vérification mathématique</div>
+                      <div className="flex justify-between text-gray-300">
+                        <span>Somme des poids / 1N2</span>
+                        <span className="font-bold text-white">
+                          {rep.mathAudit.weightsSumPct.toFixed(1)}% / {rep.mathAudit.sumCheck1N2Pct !== null ? `${rep.mathAudit.sumCheck1N2Pct.toFixed(1)}%` : '—'}
+                        </span>
+                      </div>
+                      {rep.mathAudit.weightedProb1CheckPct !== null && (
+                        <div className="flex justify-between text-gray-300">
+                          <span>Somme pondérée brute (avant T)</span>
+                          <span className="font-semibold text-gray-200">
+                            {rep.mathAudit.weightedProb1CheckPct.toFixed(1)}% / {rep.mathAudit.weightedProbXCheckPct?.toFixed(1)}% / {rep.mathAudit.weightedProb2CheckPct?.toFixed(1)}%
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex justify-between text-gray-400">
+                        <span>Écart calibration T={rep.mathAudit.temperatureApplied1N2.toFixed(2)} • Anti-corr</span>
+                        <span>
+                          {rep.mathAudit.maxDeltaVsCombinedPct !== null ? `${rep.mathAudit.maxDeltaVsCombinedPct.toFixed(1)} pts` : '—'} • {rep.mathAudit.doubleCountingMitigated ? `${rep.mathAudit.correlationPenaltyAppliedCount} pén.` : 'Non'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Forces, limites & désaccords */}
@@ -1376,6 +1537,31 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                 </div>
               )}
 
+              {backtestData.dataPeriod && (
+                <div className="bg-[#12121a] border border-[#242016] rounded-lg px-2 py-1.5 text-[7.5px] text-gray-300 space-y-0.5">
+                  <div>
+                    <span className="text-[#f5d77f] font-bold">Période source : </span>
+                    {backtestData.dataPeriod.fromUtc ? backtestData.dataPeriod.fromUtc.slice(0, 10) : '—'} → {backtestData.dataPeriod.toUtc ? backtestData.dataPeriod.toUtc.slice(0, 10) : '—'}
+                    {backtestData.dataPeriod.spanDays !== null ? ` (${backtestData.dataPeriod.spanDays} j)` : ''}
+                  </div>
+                  {backtestData.dataPeriod.evaluatedFromUtc && (
+                    <div className="text-gray-400">
+                      Cibles évaluées : {backtestData.dataPeriod.evaluatedFromUtc.slice(0, 10)} → {backtestData.dataPeriod.evaluatedToUtc?.slice(0, 10)}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {backtestData.roiSummary && (
+                <div className="bg-[#12121a] border border-amber-800/40 rounded-lg px-2 py-1.5 text-[7.5px]">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-amber-300">ROI historique</span>
+                    <span className="font-black text-amber-200">{backtestData.roiSummary.roiPct !== null ? `${backtestData.roiSummary.roiPct.toFixed(1)}%` : 'INDISPONIBLE'}</span>
+                  </div>
+                  <div className="text-gray-400 mt-0.5 leading-snug">{backtestData.roiSummary.reason}</div>
+                </div>
+              )}
+
               {/* Référence simple + garde-fou d'honnêteté */}
               {backtestData.baselineReference && (
                 <div className="bg-[#12121a] border border-[#2a2417] rounded-xl p-2 space-y-1">
@@ -1453,7 +1639,7 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                   <div className="text-[9px] font-black text-[#f5d77f]">Scores exacts &amp; Handicaps</div>
                   {backtestData.exactScoreSummary && backtestData.exactScoreSummary.count > 0 && (
                     <div className="text-gray-300">
-                      Scores ({backtestData.exactScoreSummary.count}M) : Top1 {formatPct(backtestData.exactScoreSummary.top1HitPct)} • Top3 {formatPct(backtestData.exactScoreSummary.top3HitPct)} • Top5 {formatPct(backtestData.exactScoreSummary.top5HitPct)} • Top10 {formatPct(backtestData.exactScoreSummary.top10HitPct)} • {backtestData.exactScoreSummary.uniqueTop1Scores} scores #1 distincts
+                      Scores ({backtestData.exactScoreSummary.count} matchs) : Top1 {formatPct(backtestData.exactScoreSummary.top1HitPct)} • Top3 {formatPct(backtestData.exactScoreSummary.top3HitPct)} • Top5 {formatPct(backtestData.exactScoreSummary.top5HitPct)} • Top10 {formatPct(backtestData.exactScoreSummary.top10HitPct)} • {backtestData.exactScoreSummary.uniqueTop1Scores} scores #1 distincts
                     </div>
                   )}
                   {backtestData.handicapMarketsSummary && (
@@ -1472,7 +1658,7 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                   <div className="text-[9px] font-black text-[#f5d77f]">Par marché</div>
                   {backtestData.byMarket.map((mk) => (
                     <div key={mk.market} className="flex items-center justify-between text-[8px] bg-[#0e0e14] rounded px-2 py-1 border border-[#221f18]">
-                      <span className="font-semibold text-white">{mk.market} ({mk.evaluatedCount}M)</span>
+                      <span className="font-semibold text-white">{mk.market} ({mk.evaluatedCount} matchs)</span>
                       <span className="text-gray-300">
                         {mk.baselineBrier !== null && mk.baselineBrier !== undefined ? `Base ${formatNum(mk.baselineBrier, 4)} • ` : ''}DC {formatNum(mk.poissonBrier, 4)} • Lab {formatNum(mk.combinedBrier, 4)}
                       </span>
@@ -1487,7 +1673,7 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                   <div className="text-[9px] font-black text-[#f5d77f]">Par compétition</div>
                   {backtestData.byCompetition.map((c) => (
                     <div key={c.competitionCode} className="flex items-center justify-between text-[8px] bg-[#0e0e14] rounded px-2 py-1 border border-[#221f18]">
-                      <span className="font-semibold text-white">{c.competitionCode} ({c.matchesCount}M)</span>
+                      <span className="font-semibold text-white">{c.competitionCode} ({c.matchesCount} matchs)</span>
                       <span className="text-gray-300">
                         Lab {formatNum(c.combinedBrier1N2, 4)}
                         {c.brierSkillScore1N2 !== null && c.brierSkillScore1N2 !== undefined
@@ -1499,6 +1685,69 @@ export const LaboratoireVipPanel: React.FC<LaboratoireVipPanelProps> = ({
                   ))}
                 </div>
               )}
+
+              {/* Calibration par tranches */}
+              {backtestData.calibrationBins && backtestData.calibrationBins.length > 0 && (
+                <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2 space-y-1">
+                  <div className="text-[9px] font-black text-[#f5d77f]">Calibration Combiné (tranches de fiabilité)</div>
+                  <div className="grid grid-cols-5 gap-1 text-center text-[7.5px]">
+                    {backtestData.calibrationBins.map((bin) => (
+                      <div key={bin.rangeLabel} className="bg-[#0e0e14] border border-[#221f18] rounded p-1">
+                        <div className="text-gray-400">{bin.rangeLabel}</div>
+                        <div className="font-bold text-white">{bin.count} matchs</div>
+                        <div className="text-[#f5d77f]">
+                          {bin.avgPredictedPct !== null ? `${bin.avgPredictedPct.toFixed(0)}%` : '—'} / {bin.actualHitRatePct !== null ? `${bin.actualHitRatePct.toFixed(0)}%` : '—'}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Matrice de corrélation hors échantillon */}
+              {backtestData.correlationMatrix && Object.keys(backtestData.correlationMatrix).length > 0 && (() => {
+                const keys = Object.keys(backtestData.correlationMatrix);
+                const shortKey = (k: string) =>
+                  k === 'POISSON_DIXON_COLES' ? 'PDC' :
+                  k === 'MONTE_CARLO' ? 'MC' :
+                  k === 'MACHINE_LEARNING' ? 'ML' :
+                  k === 'TACTICAL_ANALYSIS' ? 'TAC' :
+                  k.slice(0, 3);
+                return (
+                  <div className="bg-[#14141c] border border-[#2a2417] rounded-xl p-2 space-y-1 overflow-x-auto">
+                    <div className="text-[9px] font-black text-[#f5d77f]">Matrice de corrélation (hors échantillon)</div>
+                    <table className="w-full text-[7.5px] border-collapse">
+                      <thead>
+                        <tr className="text-gray-400 border-b border-[#242016]">
+                          <th className="text-left py-0.5 pr-1">Moteur</th>
+                          {keys.map((col) => (
+                            <th key={col} className="text-center px-1">{shortKey(col)}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {keys.map((row) => (
+                          <tr key={row} className="border-b border-[#1c1a14] text-gray-200">
+                            <td className="py-0.5 pr-1 font-bold text-gray-300">{shortKey(row)}</td>
+                            {keys.map((col) => {
+                              const val = backtestData.correlationMatrix?.[row]?.[col];
+                              const cls =
+                                row === col ? 'text-gray-500' :
+                                val !== undefined && val >= 0.85 ? 'text-amber-300 font-bold' :
+                                val !== undefined && val >= 0.6 ? 'text-white' : 'text-emerald-300';
+                              return (
+                                <td key={col} className={`text-center px-1 ${cls}`}>
+                                  {val !== undefined ? val.toFixed(2) : '—'}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              })()}
 
               <div className="text-[8px] text-gray-500 text-center px-1">{backtestData.disclaimer}</div>
             </>

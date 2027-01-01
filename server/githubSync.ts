@@ -12,6 +12,7 @@ export const ALLOWED_SYNC_REPOS = new Set<string>([
   DEFAULT_GITHUB_REPO,
   DEFAULT_GITHUB_ANDROID_REPO,
 ]);
+export const RENDER_LIVE_BASE_URL = 'https://drabo73-we6c.onrender.com';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const SAFE_SLUG_RE = /^[A-Za-z0-9._-]+$/;
@@ -31,6 +32,14 @@ const IGNORED_DIRS = new Set([
 
 const IGNORED_FILE_EXTS = ['.log', '.tmp', '.apk'];
 
+export interface GitHubRepoPermissions {
+  admin: boolean;
+  maintain: boolean;
+  push: boolean;
+  triage: boolean;
+  pull: boolean;
+}
+
 export interface GitHubRepoInfo {
   fullName: string;
   owner: string;
@@ -41,24 +50,54 @@ export interface GitHubRepoInfo {
   defaultBranch: string;
   canPush: boolean;
   exists: boolean;
+  httpStatus: number;
+  accessError: string | null;
+  permissions: GitHubRepoPermissions;
   headSha: string | null;
   headDate: string | null;
   headMessage: string | null;
   headUrl: string | null;
 }
 
+export type GitHubSyncStatus = 'VERIFIED' | 'NO_CHANGES' | 'UNVERIFIED' | 'FAILED';
+
 export interface GitHubSyncResult {
   ok: boolean;
+  syncStatus: GitHubSyncStatus;
   verified: boolean;
+  verifiedOnGitHub: boolean;
+  commitCreated: boolean;
+  commitExistsOnGitHub: boolean;
+  refMatchesCommit: boolean;
   noChanges: boolean;
+  connectedLogin: string | null;
+  expectedOwner: string;
+  accountMatchesOwner: boolean;
   repo: string;
   branch: string;
   parentSha: string;
   commitSha: string;
+  verifiedHeadSha: string | null;
   commitUrl: string;
   filesUploaded: number;
   filesScanned: number;
   commitMessage: string;
+  verifiedAt: string;
+  error?: string;
+}
+
+export interface RenderDeployStatus {
+  reachable: boolean;
+  baseUrl: string;
+  healthHttpStatus: number | null;
+  sourcesHttpStatus: number | null;
+  liveVersion: string | null;
+  warmUpState: string | null;
+  matchesLoaded: number | null;
+  sourcesStatusAvailable: boolean;
+  deployState: 'V2_2_LIVE' | 'V2_1_OUTDATED' | 'DEPLOYING_OR_ERROR' | 'UNREACHABLE';
+  checkedAt: string;
+  note: string;
 }
 
 function validateSlug(value: string, label: string): string {
@@ -70,11 +109,23 @@ function validateSlug(value: string, label: string): string {
 }
 
 export interface GitHubAuthDiagnostics {
+  id: number | null;
   login: string | null;
+  name: string | null;
+  avatarUrl: string | null;
+  htmlUrl: string | null;
+  tokenValid: boolean;
+  httpStatus: number;
+  expectedOwner: string;
   accountMatchesOwner: boolean;
+  ownerMismatchReason: string | null;
   scopes: string[];
   hasRepoScope: boolean;
+  hasPublicRepoScope: boolean;
   hasWorkflowScope: boolean;
+  isFineGrainedOrAppToken: boolean;
+  checkedAt: string;
+  error: string | null;
 }
 
 async function githubRequest<T>(
@@ -95,6 +146,7 @@ async function githubRequest<T>(
       ...(init.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init.headers || {}),
     },
+    signal: init.signal ?? AbortSignal.timeout(15000),
   });
   const text = await resp.text();
   let parsed: unknown = null;
@@ -107,38 +159,67 @@ async function githubRequest<T>(
 }
 
 export async function fetchGitHubAuthDiagnostics(token: string): Promise<GitHubAuthDiagnostics> {
-  const res = await githubRequest<{ login?: string }>(token, '/user');
-  const rawScopes = res.headers.get('x-oauth-scopes') || '';
-  const scopes = rawScopes
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const login = res.ok && res.data?.login ? res.data.login : null;
-  return {
-    login,
-    accountMatchesOwner: Boolean(login && login.toLowerCase() === DEFAULT_GITHUB_OWNER.toLowerCase()),
-    scopes,
-    hasRepoScope: scopes.includes('repo') || scopes.includes('public_repo'),
-    hasWorkflowScope: scopes.includes('workflow'),
-  };
-}
-
-export async function fetchGitHubUser(token: string): Promise<GitHubUserProfile> {
+  const checkedAt = new Date().toISOString();
   const res = await githubRequest<{
+    id?: number;
     login?: string;
     name?: string | null;
     avatar_url?: string | null;
     html_url?: string | null;
     message?: string;
   }>(token, '/user');
-  if (!res.ok || !res.data?.login) {
-    throw new Error(res.data?.message || `Impossible de récupérer le profil GitHub (HTTP ${res.status}).`);
+
+  const rawScopesHeader = res.headers.get('x-oauth-scopes');
+  const scopes = rawScopesHeader
+    ? rawScopesHeader
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const isFineGrainedOrAppToken = rawScopesHeader === null;
+  const tokenValid = Boolean(res.ok && res.data?.login);
+  const login = tokenValid ? (res.data.login ?? null) : null;
+  const accountMatchesOwner = Boolean(
+    login && login.toLowerCase() === DEFAULT_GITHUB_OWNER.toLowerCase(),
+  );
+  const ownerMismatchReason =
+    tokenValid && login && !accountMatchesOwner
+      ? `Le compte connecté est @${login}, différent du propriétaire attendu @${DEFAULT_GITHUB_OWNER}.`
+      : null;
+
+  return {
+    id: typeof res.data?.id === 'number' ? res.data.id : null,
+    login,
+    name: res.data?.name ?? null,
+    avatarUrl: res.data?.avatar_url ?? null,
+    htmlUrl: res.data?.html_url ?? null,
+    tokenValid,
+    httpStatus: res.status,
+    expectedOwner: DEFAULT_GITHUB_OWNER,
+    accountMatchesOwner,
+    ownerMismatchReason,
+    scopes,
+    hasRepoScope: scopes.includes('repo'),
+    hasPublicRepoScope: scopes.includes('public_repo'),
+    hasWorkflowScope: scopes.includes('workflow'),
+    isFineGrainedOrAppToken,
+    checkedAt,
+    error: tokenValid
+      ? null
+      : res.data?.message || `Échec vérification identité OAuth GitHub (HTTP ${res.status}).`,
+  };
+}
+
+export async function fetchGitHubUser(token: string): Promise<GitHubUserProfile> {
+  const diag = await fetchGitHubAuthDiagnostics(token);
+  if (!diag.tokenValid || !diag.login) {
+    throw new Error(diag.error || `Impossible de récupérer le profil GitHub (HTTP ${diag.httpStatus}).`);
   }
   return {
-    login: res.data.login,
-    name: res.data.name ?? null,
-    avatarUrl: res.data.avatar_url ?? null,
-    htmlUrl: res.data.html_url ?? null,
+    login: diag.login,
+    name: diag.name,
+    avatarUrl: diag.avatarUrl,
+    htmlUrl: diag.htmlUrl,
   };
 }
 
@@ -152,12 +233,20 @@ export async function fetchGitHubRepo(
   const repo = validateSlug(repoInput, 'Nom du dépôt');
   const branch = validateSlug(branchInput, 'Branche GitHub');
 
+  const emptyPermissions: GitHubRepoPermissions = {
+    admin: false,
+    maintain: false,
+    push: false,
+    triage: false,
+    pull: false,
+  };
+
   const repoRes = await githubRequest<{
     full_name?: string;
     private?: boolean;
     html_url?: string;
     default_branch?: string;
-    permissions?: { push?: boolean; admin?: boolean };
+    permissions?: Partial<GitHubRepoPermissions>;
     message?: string;
   }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
 
@@ -172,6 +261,30 @@ export async function fetchGitHubRepo(
       defaultBranch: branch,
       canPush: false,
       exists: false,
+      httpStatus: 404,
+      accessError: `Dépôt ${owner}/${repo} introuvable ou privé sans accès autorisé.`,
+      permissions: emptyPermissions,
+      headSha: null,
+      headDate: null,
+      headMessage: null,
+      headUrl: null,
+    };
+  }
+  if (repoRes.status === 403 || repoRes.status === 401) {
+    return {
+      fullName: `${owner}/${repo}`,
+      owner,
+      repo,
+      branch,
+      private: false,
+      htmlUrl: `https://github.com/${owner}/${repo}`,
+      defaultBranch: branch,
+      canPush: false,
+      exists: false,
+      httpStatus: repoRes.status,
+      accessError:
+        repoRes.data?.message || `Accès refusé à ${owner}/${repo} (HTTP ${repoRes.status}).`,
+      permissions: emptyPermissions,
       headSha: null,
       headDate: null,
       headMessage: null,
@@ -179,8 +292,35 @@ export async function fetchGitHubRepo(
     };
   }
   if (!repoRes.ok) {
-    throw new Error(repoRes.data?.message || `Erreur lecture dépôt GitHub (HTTP ${repoRes.status}).`);
+    return {
+      fullName: `${owner}/${repo}`,
+      owner,
+      repo,
+      branch,
+      private: false,
+      htmlUrl: `https://github.com/${owner}/${repo}`,
+      defaultBranch: branch,
+      canPush: false,
+      exists: false,
+      httpStatus: repoRes.status,
+      accessError:
+        repoRes.data?.message || `Erreur lecture dépôt GitHub (HTTP ${repoRes.status}).`,
+      permissions: emptyPermissions,
+      headSha: null,
+      headDate: null,
+      headMessage: null,
+      headUrl: null,
+    };
   }
+
+  const permissions: GitHubRepoPermissions = {
+    admin: Boolean(repoRes.data.permissions?.admin),
+    maintain: Boolean(repoRes.data.permissions?.maintain),
+    push: Boolean(repoRes.data.permissions?.push),
+    triage: Boolean(repoRes.data.permissions?.triage),
+    pull: Boolean(repoRes.data.permissions?.pull),
+  };
+  const canPush = Boolean(permissions.push || permissions.maintain || permissions.admin);
 
   let headSha: string | null = null;
   let headDate: string | null = null;
@@ -191,7 +331,10 @@ export async function fetchGitHubRepo(
     sha?: string;
     html_url?: string;
     commit?: { message?: string; committer?: { date?: string } };
-  }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(branch)}`);
+  }>(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(branch)}`,
+  );
 
   if (commitRes.ok && commitRes.data?.sha) {
     headSha = commitRes.data.sha;
@@ -208,12 +351,149 @@ export async function fetchGitHubRepo(
     private: Boolean(repoRes.data.private),
     htmlUrl: repoRes.data.html_url || `https://github.com/${owner}/${repo}`,
     defaultBranch: repoRes.data.default_branch || branch,
-    canPush: Boolean(repoRes.data.permissions?.push || repoRes.data.permissions?.admin),
+    canPush,
     exists: true,
+    httpStatus: repoRes.status,
+    accessError: canPush
+      ? null
+      : `Permission en écriture absente (push=${permissions.push}, maintain=${permissions.maintain}, admin=${permissions.admin}).`,
+    permissions,
     headSha,
     headDate,
     headMessage,
     headUrl,
+  };
+}
+
+export async function checkRenderLiveStatus(): Promise<RenderDeployStatus> {
+  const checkedAt = new Date().toISOString();
+  let healthHttpStatus: number | null = null;
+  let sourcesHttpStatus: number | null = null;
+  let liveVersion: string | null = null;
+  let warmUpState: string | null = null;
+  let matchesLoaded: number | null = null;
+  let sourcesStatusAvailable = false;
+
+  try {
+    const [healthRes, sourcesRes] = await Promise.all([
+      fetch(`${RENDER_LIVE_BASE_URL}/api/health`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'DRABO73-VIP-PRONOS-V4' },
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => null),
+      fetch(`${RENDER_LIVE_BASE_URL}/api/lab/sources-status`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'DRABO73-VIP-PRONOS-V4' },
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => null),
+    ]);
+
+    if (healthRes) {
+      healthHttpStatus = healthRes.status;
+      if (healthRes.ok) {
+        const hJson = (await healthRes.json().catch(() => null)) as Record<string, unknown> | null;
+        if (hJson) {
+          liveVersion =
+            typeof hJson['version'] === 'string'
+              ? hJson['version']
+              : typeof hJson['appVersion'] === 'string'
+                ? hJson['appVersion']
+                : null;
+          warmUpState =
+            typeof hJson['warmUpState'] === 'string'
+              ? hJson['warmUpState']
+              : typeof (hJson['cache'] as Record<string, unknown> | undefined)?.['warmUpState'] === 'string'
+                ? ((hJson['cache'] as Record<string, unknown>)['warmUpState'] as string)
+                : null;
+          const mCount = hJson['matchesCount'] ?? hJson['totalMatches'] ?? hJson['matches'];
+          matchesLoaded = typeof mCount === 'number' ? mCount : null;
+        }
+      }
+    }
+
+    if (sourcesRes) {
+      sourcesHttpStatus = sourcesRes.status;
+      if (sourcesRes.ok) {
+        const sJson = (await sourcesRes.json().catch(() => null)) as Record<string, unknown> | null;
+        if (sJson && typeof sJson === 'object') {
+          sourcesStatusAvailable = true;
+        }
+      }
+    }
+  } catch {
+    return {
+      reachable: false,
+      baseUrl: RENDER_LIVE_BASE_URL,
+      healthHttpStatus: null,
+      sourcesHttpStatus: null,
+      liveVersion: null,
+      warmUpState: null,
+      matchesLoaded: null,
+      sourcesStatusAvailable: false,
+      deployState: 'UNREACHABLE',
+      checkedAt,
+      note: 'Serveur Render injoignable ou en cours de réveil (Render Free).',
+    };
+  }
+
+  if (healthHttpStatus === null) {
+    return {
+      reachable: false,
+      baseUrl: RENDER_LIVE_BASE_URL,
+      healthHttpStatus: null,
+      sourcesHttpStatus,
+      liveVersion: null,
+      warmUpState: null,
+      matchesLoaded: null,
+      sourcesStatusAvailable: false,
+      deployState: 'UNREACHABLE',
+      checkedAt,
+      note: 'Serveur Render injoignable ou délai dépassé (timeout 8s).',
+    };
+  }
+
+  if (healthHttpStatus >= 200 && healthHttpStatus < 300 && sourcesStatusAvailable) {
+    return {
+      reachable: true,
+      baseUrl: RENDER_LIVE_BASE_URL,
+      healthHttpStatus,
+      sourcesHttpStatus,
+      liveVersion,
+      warmUpState,
+      matchesLoaded,
+      sourcesStatusAvailable: true,
+      deployState: 'V2_2_LIVE',
+      checkedAt,
+      note: `Render actif — Laboratoire VIP V2.2 détecté (/api/lab/sources-status HTTP ${sourcesHttpStatus}).`,
+    };
+  }
+
+  if (healthHttpStatus >= 200 && healthHttpStatus < 300 && sourcesHttpStatus === 404) {
+    return {
+      reachable: true,
+      baseUrl: RENDER_LIVE_BASE_URL,
+      healthHttpStatus,
+      sourcesHttpStatus,
+      liveVersion,
+      warmUpState,
+      matchesLoaded,
+      sourcesStatusAvailable: false,
+      deployState: 'V2_1_OUTDATED',
+      checkedAt,
+      note: 'Render répond sur /api/health mais /api/lab/sources-status renvoie 404 (déploiement V2.2 pas encore actif).',
+    };
+  }
+
+  return {
+    reachable: true,
+    baseUrl: RENDER_LIVE_BASE_URL,
+    healthHttpStatus,
+    sourcesHttpStatus,
+    liveVersion,
+    warmUpState,
+    matchesLoaded,
+    sourcesStatusAvailable,
+    deployState: 'DEPLOYING_OR_ERROR',
+    checkedAt,
+    note: `Réponse Render partielle ou en cours de redéploiement (/api/health HTTP ${healthHttpStatus}, /api/lab/sources-status HTTP ${sourcesHttpStatus ?? 'n/a'}).`,
   };
 }
 
@@ -265,7 +545,6 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
   const entries: Array<{ relPath: string; buffer: Buffer }> = [];
   const seen = new Set<string>();
 
-  // 1. Publie directement les 69 fichiers Android V4.0.4 (versionCode 14 : groupe WhatsApp, analyse auto, cache disque, gzip/keep-alive, SafeJson, Coil SVG)
   for (const [key, item] of Object.entries(ANDROID_FILES)) {
     const relPath = String(item?.path || key).replace(/^\/+/, '');
     if (!relPath || seen.has(relPath)) continue;
@@ -276,7 +555,6 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
     });
   }
 
-  // 2. Garantit le workflow public/android-apk.yml le plus récent
   const workflowAbs = path.resolve(resolvedRoot, 'public/android-apk.yml');
   if (workflowAbs.startsWith(resolvedRoot + path.sep) && fs.existsSync(workflowAbs) && fs.statSync(workflowAbs).isFile()) {
     const existingIdx = entries.findIndex((e) => e.relPath === '.github/workflows/android-apk.yml');
@@ -285,31 +563,22 @@ function listAndroidSyncEntries(rootDir: string): Array<{ relPath: string; buffe
     else entries.push({ relPath: '.github/workflows/android-apk.yml', buffer: wfBuf });
   }
 
-  // 3. Archive ZIP v4.0.7 (versionCode 17) en complément (avec fallback v4.0.6 / v4.0.5 / v4.0.4 / v4.0.3 / v4.0.2 / v4.0.1 / v4.0.0)
-  const zipV407 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.7.zip');
-  const zipV406 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.6.zip');
-  const zipV405 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.5.zip');
-  const zipV404 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.4.zip');
-  const zipV403 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.3.zip');
-  const zipV402 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.2.zip');
-  const zipV401 = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.1.zip');
-  const zipLegacy = path.resolve(resolvedRoot, 'public/DRABO73-ANDROID-V4.0.0-REPARE.zip');
-  if (zipV407.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV407) && fs.statSync(zipV407).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.7.zip', buffer: fs.readFileSync(zipV407) });
-  } else if (zipV406.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV406) && fs.statSync(zipV406).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.6.zip', buffer: fs.readFileSync(zipV406) });
-  } else if (zipV405.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV405) && fs.statSync(zipV405).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.5.zip', buffer: fs.readFileSync(zipV405) });
-  } else if (zipV404.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV404) && fs.statSync(zipV404).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.4.zip', buffer: fs.readFileSync(zipV404) });
-  } else if (zipV403.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV403) && fs.statSync(zipV403).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.3.zip', buffer: fs.readFileSync(zipV403) });
-  } else if (zipV402.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV402) && fs.statSync(zipV402).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.2.zip', buffer: fs.readFileSync(zipV402) });
-  } else if (zipV401.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipV401) && fs.statSync(zipV401).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.1.zip', buffer: fs.readFileSync(zipV401) });
-  } else if (zipLegacy.startsWith(resolvedRoot + path.sep) && fs.existsSync(zipLegacy) && fs.statSync(zipLegacy).isFile()) {
-    entries.push({ relPath: 'DRABO73-ANDROID-V4.0.0-REPARE.zip', buffer: fs.readFileSync(zipLegacy) });
+  const zipCandidates = [
+    'DRABO73-ANDROID-V4.0.7.zip',
+    'DRABO73-ANDROID-V4.0.6.zip',
+    'DRABO73-ANDROID-V4.0.5.zip',
+    'DRABO73-ANDROID-V4.0.4.zip',
+    'DRABO73-ANDROID-V4.0.3.zip',
+    'DRABO73-ANDROID-V4.0.2.zip',
+    'DRABO73-ANDROID-V4.0.1.zip',
+    'DRABO73-ANDROID-V4.0.0-REPARE.zip',
+  ];
+  for (const candidate of zipCandidates) {
+    const abs = path.resolve(resolvedRoot, 'public', candidate);
+    if (abs.startsWith(resolvedRoot + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      entries.push({ relPath: candidate, buffer: fs.readFileSync(abs) });
+      break;
+    }
   }
 
   return entries.sort((a, b) => a.relPath.localeCompare(b.relPath));
@@ -335,22 +604,47 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.7 — Réveil Render Free, délais adaptés, Handicap & 1H, versionCode 17'
-      : 'DRABO73 V4.0.7 — Réveil Render Free, préchauffage cache, délais progressifs, Handicap & 13 compétitions';
+      ? 'DRABO73-ANDROID V4.0.7 — Laboratoire VIP V2.2, 69 fichiers (versionCode 17), correctifs Kotlin'
+      : 'DRABO73 V4.0.7 — Laboratoire VIP V2.2 (sources réelles, divergence, backtests, 10k MC)';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 
-  // 1. Vérifie que le dépôt EXISTE et que l'utilisateur a les droits d'écriture (ne crée JAMAIS de nouveau dépôt)
+  // 1. Vérifie l'identité OAuth réelle avant toute écriture
+  const authDiag = await fetchGitHubAuthDiagnostics(token);
+  if (!authDiag.tokenValid || !authDiag.login) {
+    throw new Error(authDiag.error || 'Session GitHub invalide ou expirée. Reconnectez-vous.');
+  }
+
+  // 2. Vérifie que le dépôt EXISTE et que le compte connecté dispose réellement du droit d'écriture
   const repoInfo = await fetchGitHubRepo(token, owner, repo, branch);
   if (!repoInfo.exists) {
-    throw new Error(`Dépôt ${owner}/${repo} introuvable ou inaccessible. Aucun nouveau dépôt n’a été créé.`);
+    throw new Error(
+      repoInfo.accessError ||
+        `Dépôt ${owner}/${repo} introuvable ou inaccessible pour @${authDiag.login}. Aucun nouveau dépôt n’a été créé.`,
+    );
   }
   if (!repoInfo.canPush) {
-    throw new Error(`Le compte connecté n’a pas l’autorisation d’écrire sur ${owner}/${repo}. Vérifiez les permissions OAuth.`);
+    const mismatchNote = !authDiag.accountMatchesOwner
+      ? ` Le compte connecté (@${authDiag.login}) diffère du propriétaire @${owner}.`
+      : '';
+    throw new Error(
+      `Accès écriture refusé sur ${owner}/${repo} pour @${authDiag.login}.${mismatchNote} Connectez @${owner} ou accordez la permission push.`,
+    );
+  }
+  if (!authDiag.isFineGrainedOrAppToken) {
+    const needsFullRepo = repoInfo.private;
+    const scopeOk = needsFullRepo
+      ? authDiag.hasRepoScope
+      : authDiag.hasRepoScope || authDiag.hasPublicRepoScope;
+    if (!scopeOk) {
+      throw new Error(
+        `Scope OAuth insuffisant pour écrire sur ${owner}/${repo} (${needsFullRepo ? 'repo requis pour un dépôt privé' : 'repo ou public_repo requis'}). Reconnectez GitHub.`,
+      );
+    }
   }
 
   const basePath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 
-  // 2. Récupère le dernier commit de la branche main pour préserver tout l'historique
+  // 3. Récupère le dernier commit de la branche main pour préserver tout l'historique
   const refRes = await githubRequest<{ object?: { sha?: string }; message?: string }>(
     token,
     `${basePath}/git/ref/heads/${encodeURIComponent(branch)}`,
@@ -369,7 +663,7 @@ export async function syncProjectToGitHub(
   }
   const baseTreeSha = baseCommitRes.data.tree.sha;
 
-  // 3. Compare les SHA-1 locaux avec l'arbre distant pour n'envoyer que les fichiers réellement modifiés/nouveaux
+  // 4. Compare les SHA-1 locaux avec l'arbre distant pour n'envoyer que les fichiers réellement modifiés/nouveaux
   const remoteTreeRes = await githubRequest<{
     tree?: Array<{ path?: string; type?: string; sha?: string }>;
     truncated?: boolean;
@@ -406,20 +700,38 @@ export async function syncProjectToGitHub(
   if (changedFiles.length === 0) {
     return {
       ok: true,
-      verified: true,
+      syncStatus: 'NO_CHANGES',
+      verified: false,
+      verifiedOnGitHub: false,
+      commitCreated: false,
+      commitExistsOnGitHub: true,
+      refMatchesCommit: true,
       noChanges: true,
+      connectedLogin: authDiag.login,
+      expectedOwner: owner,
+      accountMatchesOwner: authDiag.accountMatchesOwner,
       repo: `${owner}/${repo}`,
       branch,
       parentSha,
       commitSha: parentSha,
+      verifiedHeadSha: parentSha,
       commitUrl: `https://github.com/${owner}/${repo}/commit/${parentSha}`,
       filesUploaded: 0,
       filesScanned: localEntries.length,
-      commitMessage: 'Aucun fichier modifié : le dépôt GitHub est déjà à jour.',
+      commitMessage: 'Aucun fichier modifié : aucun nouveau commit créé sur GitHub.',
+      verifiedAt: new Date().toISOString(),
     };
   }
 
-  // 4. Création des blobs sur GitHub (par lots de 4 pour ménager l'API)
+  // Vérification workflow scope si on touche .github/workflows/*
+  const touchesWorkflow = changedFiles.some((f) => f.relPath.startsWith('.github/workflows/'));
+  if (touchesWorkflow && !authDiag.isFineGrainedOrAppToken && !authDiag.hasWorkflowScope) {
+    throw new Error(
+      `Le scope OAuth "workflow" est manquant pour modifier .github/workflows/* sur ${owner}/${repo}. Reconnectez GitHub.`,
+    );
+  }
+
+  // 5. Création des blobs sur GitHub (par lots de 4 pour ménager l'API)
   const treeEntries: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }> = [];
   for (let i = 0; i < changedFiles.length; i += 4) {
     const batch = changedFiles.slice(i, i + 4);
@@ -450,7 +762,7 @@ export async function syncProjectToGitHub(
     treeEntries.push(...uploaded);
   }
 
-  // 5. Création du tree basé sur baseTreeSha (aucune suppression des fichiers existants non listés)
+  // 6. Création du tree basé sur baseTreeSha (aucune suppression des fichiers existants non listés)
   const newTreeRes = await githubRequest<{ sha?: string; message?: string }>(
     token,
     `${basePath}/git/trees`,
@@ -466,7 +778,7 @@ export async function syncProjectToGitHub(
     throw new Error(newTreeRes.data?.message || `Échec création de l’arbre GitHub (HTTP ${newTreeRes.status}).`);
   }
 
-  // 6. Création du commit conservant l'historique (parents: [parentSha])
+  // 7. Création du commit conservant l'historique (parents: [parentSha])
   const newCommitRes = await githubRequest<{ sha?: string; html_url?: string; message?: string }>(
     token,
     `${basePath}/git/commits`,
@@ -484,7 +796,7 @@ export async function syncProjectToGitHub(
   }
   const commitSha = newCommitRes.data.sha;
 
-  // 7. Mise à jour fast-forward de la branche main (force: false)
+  // 8. Mise à jour fast-forward de la branche main (force: false)
   const patchRefRes = await githubRequest<{ object?: { sha?: string }; message?: string }>(
     token,
     `${basePath}/git/refs/heads/${encodeURIComponent(branch)}`,
@@ -500,24 +812,60 @@ export async function syncProjectToGitHub(
     throw new Error(patchRefRes.data?.message || `Échec mise à jour de la branche ${branch} (HTTP ${patchRefRes.status}).`);
   }
 
-  // 8. Vérification réelle en ligne du nouveau HEAD sur GitHub
-  const verifyRes = await githubRequest<{ sha?: string; html_url?: string }>(
-    token,
-    `${basePath}/commits/${encodeURIComponent(branch)}`,
+  // 9. Double vérification indépendante sur GitHub :
+  //    a) Le commit existe bien via GET /repos/{owner}/{repo}/commits/{commitSha}
+  //    b) La branche pointe réellement vers ce nouveau commit SHA via GET /repos/{owner}/{repo}/git/ref/heads/{branch}
+  const [verifyCommitRes, verifyRefRes] = await Promise.all([
+    githubRequest<{ sha?: string; html_url?: string }>(
+      token,
+      `${basePath}/commits/${encodeURIComponent(commitSha)}`,
+    ),
+    githubRequest<{ object?: { sha?: string } }>(
+      token,
+      `${basePath}/git/ref/heads/${encodeURIComponent(branch)}`,
+    ),
+  ]);
+
+  const commitExistsOnGitHub = Boolean(
+    verifyCommitRes.ok && verifyCommitRes.data?.sha === commitSha,
   );
-  const verified = Boolean(verifyRes.ok && verifyRes.data?.sha === commitSha);
+  const verifiedHeadSha =
+    verifyRefRes.ok && typeof verifyRefRes.data?.object?.sha === 'string'
+      ? verifyRefRes.data.object.sha
+      : null;
+  const refMatchesCommit = Boolean(verifiedHeadSha && verifiedHeadSha === commitSha);
+  const isDistinctNewCommit = Boolean(commitSha && commitSha !== parentSha);
+  const verifiedOnGitHub = commitExistsOnGitHub && refMatchesCommit && isDistinctNewCommit;
 
   return {
-    ok: true,
-    verified,
+    ok: verifiedOnGitHub,
+    syncStatus: verifiedOnGitHub ? 'VERIFIED' : 'UNVERIFIED',
+    verified: verifiedOnGitHub,
+    verifiedOnGitHub,
+    commitCreated: isDistinctNewCommit,
+    commitExistsOnGitHub,
+    refMatchesCommit,
     noChanges: false,
+    connectedLogin: authDiag.login,
+    expectedOwner: owner,
+    accountMatchesOwner: authDiag.accountMatchesOwner,
     repo: `${owner}/${repo}`,
     branch,
     parentSha,
     commitSha,
-    commitUrl: verifyRes.data?.html_url || newCommitRes.data.html_url || `https://github.com/${owner}/${repo}/commit/${commitSha}`,
+    verifiedHeadSha,
+    commitUrl:
+      verifyCommitRes.data?.html_url ||
+      newCommitRes.data.html_url ||
+      `https://github.com/${owner}/${repo}/commit/${commitSha}`,
     filesUploaded: treeEntries.length,
     filesScanned: localEntries.length,
     commitMessage,
+    verifiedAt: new Date().toISOString(),
+    ...(verifiedOnGitHub
+      ? {}
+      : {
+          error: `Le commit ${commitSha.slice(0, 10)} n’a pas pu être confirmé en ligne sur ${owner}/${repo}@${branch} (commitExists=${commitExistsOnGitHub}, refMatches=${refMatchesCommit}).`,
+        }),
   };
 }

@@ -192,18 +192,25 @@ export function getRateLimitSnapshot() {
     const resetAt = outboundTimestamps[0] + RATE_LIMIT_WINDOW_MS + 500;
     waitSeconds = Math.max(1, Math.ceil((resetAt - now) / 1000));
   }
+  const cooldownUntilMs =
+    upstreamCooldownUntilMs > now
+      ? upstreamCooldownUntilMs
+      : waitSeconds > 0
+        ? outboundTimestamps[0] + RATE_LIMIT_WINDOW_MS + 500
+        : null;
   return {
     requestsInCurrentMinute: outboundTimestamps.length,
     maxPerMinute: MAX_OUTBOUND_PER_WINDOW,
     cooldownActive: waitSeconds > 0,
     retryAfterSeconds: waitSeconds,
-    retryAt: waitSeconds > 0 ? new Date(now + waitSeconds * 1000).toISOString() : null
+    retryAt: cooldownUntilMs ? new Date(cooldownUntilMs).toISOString() : null,
+    cooldownUntilMs
   };
 }
 
 type ThrottledFetchResult =
   | { kind: 'response'; response: Response }
-  | { kind: 'rate_limited'; retryAfterSeconds: number; retryAt: string; message: string }
+  | { kind: 'rate_limited'; retryAfterSeconds: number; retryAt: string; cooldownUntilMs: number; message: string }
   | { kind: 'network_error'; error: Error };
 
 let preferHttpsIpv4 = false;
@@ -220,6 +227,7 @@ function scheduleFootballDataFetch(url: string, apiKey: string, contextLabel: st
         kind: 'rate_limited',
         retryAfterSeconds: waitSec,
         retryAt: new Date(upstreamCooldownUntilMs).toISOString(),
+        cooldownUntilMs: upstreamCooldownUntilMs,
         message: `Limitation football-data.org active sur ${contextLabel}. Réessayez dans ${waitSec} seconde(s).`
       };
     }
@@ -233,10 +241,12 @@ function scheduleFootballDataFetch(url: string, apiKey: string, contextLabel: st
         pruneWindow(Date.now());
       } else {
         const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+        const untilMs = Date.now() + waitMs;
         return {
           kind: 'rate_limited',
           retryAfterSeconds: waitSec,
-          retryAt: new Date(Date.now() + waitMs).toISOString(),
+          retryAt: new Date(untilMs).toISOString(),
+          cooldownUntilMs: untilMs,
           message: `Limitation de débit (${MAX_OUTBOUND_PER_WINDOW} req/min) atteinte. Réessayez dans ${waitSec} seconde(s).`
         };
       }
@@ -1929,27 +1939,82 @@ export async function fetchTeamLast5FinishedMatches(
   const bypassCache = isRefreshRequested(options);
   const numericTeamId = Number(teamId);
   const cacheKey = `team_last5_v3_${numericTeamId}`;
+  const negCacheKey = `team_neg_v1_${numericTeamId}`;
   if (!bypassCache) {
     const cached = getCached(cacheKey, CACHE_TTL_TEAM_LAST5_MS);
     if (cached) return cached;
+  }
+
+  // Cache négatif court par équipe : empêche de marteler /teams/62/matches pendant un 429/403/404
+  const negCached = getCached(negCacheKey, 60 * 1000);
+  if (negCached) {
+    const stale = getStaleCached(cacheKey, MAX_STALE_FALLBACK_MS);
+    if (stale) {
+      const rlSnap = getRateLimitSnapshot();
+      const waitSec = Math.max(
+        rlSnap.retryAfterSeconds || 0,
+        negCached.cooldownUntilMs ? Math.max(1, Math.ceil((negCached.cooldownUntilMs - Date.now()) / 1000)) : 0
+      );
+      return {
+        ...stale,
+        rateLimited: negCached.error === 'RATE_LIMIT_EXCEEDED',
+        retryAfterSeconds: waitSec || undefined,
+        retryAt: waitSec > 0 ? new Date(Date.now() + waitSec * 1000).toISOString() : undefined,
+        cooldownUntilMs: waitSec > 0 ? Date.now() + waitSec * 1000 : undefined,
+        staleWarning: negCached.message
+      };
+    }
+    if (negCached.error === 'RATE_LIMIT_EXCEEDED' || !bypassCache) {
+      const rlSnap = getRateLimitSnapshot();
+      const remSec = negCached.cooldownUntilMs
+        ? Math.max(1, Math.ceil((negCached.cooldownUntilMs - Date.now()) / 1000))
+        : (rlSnap.retryAfterSeconds || 0);
+      return {
+        ...negCached,
+        retryAfterSeconds: negCached.error === 'RATE_LIMIT_EXCEEDED' ? Math.max(1, remSec) : negCached.retryAfterSeconds,
+        retryAt: negCached.error === 'RATE_LIMIT_EXCEEDED' ? new Date(Date.now() + Math.max(1, remSec) * 1000).toISOString() : negCached.retryAt,
+        source: 'cooldown_cache'
+      };
+    }
   }
 
   return runDeduplicated(bypassCache ? `${cacheKey}:refresh` : cacheKey, async () => {
     const url = `${FOOTBALL_DATA_BASE_URL}/teams/${numericTeamId}/matches?status=FINISHED&limit=500`;
     const fetched = await scheduleFootballDataFetch(url, apiKey, `/teams/${numericTeamId}/matches`);
     if (fetched.kind === 'rate_limited') {
-      return {
+      const negPayload = {
         status: 'ERROR',
         httpStatus: 429,
         teamId: numericTeamId,
         error: 'RATE_LIMIT_EXCEEDED',
         retryAfterSeconds: fetched.retryAfterSeconds,
         retryAt: fetched.retryAt,
+        cooldownUntilMs: fetched.cooldownUntilMs,
         message: fetched.message,
         matches: [] as any[]
       };
+      setCached(negCacheKey, negPayload, Math.min(120, Math.max(5, fetched.retryAfterSeconds)) * 1000);
+      const stale = getStaleCached(cacheKey, MAX_STALE_FALLBACK_MS);
+      if (stale) {
+        return {
+          ...stale,
+          rateLimited: true,
+          retryAfterSeconds: fetched.retryAfterSeconds,
+          retryAt: fetched.retryAt,
+          cooldownUntilMs: fetched.cooldownUntilMs,
+          staleWarning: fetched.message
+        };
+      }
+      return negPayload;
     }
     if (fetched.kind === 'network_error') {
+      const stale = getStaleCached(cacheKey, MAX_STALE_FALLBACK_MS);
+      if (stale) {
+        return {
+          ...stale,
+          staleWarning: `Erreur réseau pour l'équipe #${numericTeamId} : ${fetched.error.message}`
+        };
+      }
       return {
         status: 'ERROR',
         httpStatus: 503,
@@ -2040,18 +2105,40 @@ export async function fetchTeamLast5FinishedMatches(
         res.status === 429 ? 'RATE_LIMIT_EXCEEDED' :
         `HTTP_${res.status}`;
       const rl = res.status === 429 ? getRateLimitSnapshot() : null;
+      const waitSec = rl ? (rl.retryAfterSeconds || 60) : undefined;
+      const untilMs = waitSec ? Date.now() + waitSec * 1000 : undefined;
 
-      return {
+      const errPayload = {
         status: 'ERROR',
         httpStatus: res.status,
         teamId: numericTeamId,
         error: errorCode,
-        retryAfterSeconds: rl ? (rl.retryAfterSeconds || 60) : undefined,
-        retryAt: rl?.retryAt ?? undefined,
+        retryAfterSeconds: waitSec,
+        retryAt: untilMs ? new Date(untilMs).toISOString() : undefined,
+        cooldownUntilMs: untilMs,
         apiMessage,
         message: `Erreur football-data.org pour l'équipe #${numericTeamId} (HTTP ${res.status}) : ${apiMessage}`,
         matches: [] as any[]
       };
+
+      if (res.status === 429) {
+        setCached(negCacheKey, errPayload, Math.min(120, Math.max(5, waitSec || 60)) * 1000);
+        const stale = getStaleCached(cacheKey, MAX_STALE_FALLBACK_MS);
+        if (stale) {
+          return {
+            ...stale,
+            rateLimited: true,
+            retryAfterSeconds: waitSec,
+            retryAt: errPayload.retryAt,
+            cooldownUntilMs: untilMs,
+            staleWarning: errPayload.message
+          };
+        }
+      } else if (res.status === 403 || res.status === 404) {
+        setCached(negCacheKey, errPayload, 5 * 60 * 1000);
+      }
+
+      return errPayload;
     } catch (err: any) {
       return {
         status: 'ERROR',
@@ -2346,8 +2433,38 @@ export async function analyzeMatchById(matchId: string | number, options: { bypa
       };
     }
 
-    // Appel séquentiel/caché vers /v4/teams/{id}/matches?status=FINISHED&limit=500
-    const homeLast5 = await fetchTeamLast5FinishedMatches(homeId, { bypassCache });
+    // Optimisation quota 429 : si l'historique officiel de la compétition est déjà en cache avec >= 5 matchs terminés
+    // pour chaque équipe, éviter de consommer 2 appels /teams/{id}/matches inutiles !
+    const cachedCompPool = compCode
+      ? (getCached(`comp_finished_${compCode}`, CACHE_TTL_COMP_MS) ||
+         getStaleCached(`comp_finished_${compCode}`, MAX_STALE_FALLBACK_MS))
+      : null;
+    const compPoolMatches: any[] = cachedCompPool?.status === 'OK' && Array.isArray(cachedCompPool.matches)
+      ? cachedCompPool.matches
+      : [];
+    const pickTeamFromPool = (tid: number | string) =>
+      compPoolMatches
+        .filter((m: any) =>
+          m?.status === 'FINISHED' &&
+          (Number(m.homeTeam?.id) === Number(tid) || Number(m.awayTeam?.id) === Number(tid))
+        )
+        .sort((a: any, b: any) => new Date(b.utcDate).getTime() - new Date(a.utcDate).getTime());
+
+    const homeFromComp = !bypassCache ? pickTeamFromPool(homeId) : [];
+    const awayFromComp = !bypassCache ? pickTeamFromPool(awayId) : [];
+    const homeHasFreshCached = !bypassCache && homeFromComp.length >= 5 && !cachedCompPool?.staleCache;
+    const awayHasFreshCached = !bypassCache && awayFromComp.length >= 5 && !cachedCompPool?.staleCache;
+
+    // Appel séquentiel/caché vers /v4/teams/{id}/matches uniquement si la compétition en cache ne couvre pas déjà >= 5 matchs réels
+    const homeLast5 = homeHasFreshCached
+      ? {
+          status: 'OK',
+          httpStatus: 200,
+          teamId: Number(homeId),
+          source: 'competition_cache',
+          matches: homeFromComp.slice(0, 10)
+        }
+      : await fetchTeamLast5FinishedMatches(homeId, { bypassCache });
     if (homeLast5.httpStatus === 401 || homeLast5.error === 'INVALID_API_KEY') {
       return {
         status: 'ERROR',
@@ -2358,7 +2475,15 @@ export async function analyzeMatchById(matchId: string | number, options: { bypa
       };
     }
 
-    const awayLast5 = await fetchTeamLast5FinishedMatches(awayId, { bypassCache });
+    const awayLast5 = awayHasFreshCached
+      ? {
+          status: 'OK',
+          httpStatus: 200,
+          teamId: Number(awayId),
+          source: 'competition_cache',
+          matches: awayFromComp.slice(0, 10)
+        }
+      : await fetchTeamLast5FinishedMatches(awayId, { bypassCache });
     if (awayLast5.httpStatus === 401 || awayLast5.error === 'INVALID_API_KEY') {
       return {
         status: 'ERROR',
@@ -2382,6 +2507,10 @@ export async function analyzeMatchById(matchId: string | number, options: { bypa
 
     addMatches(homeLast5.matches || []);
     addMatches(awayLast5.matches || []);
+    if (compPoolMatches.length > 0 && (homeLast5.status === 'ERROR' || awayLast5.status === 'ERROR' || homeHasFreshCached || awayHasFreshCached)) {
+      addMatches(homeFromComp);
+      addMatches(awayFromComp);
+    }
 
     // Repli sur /v4/competitions/{code}/matches?status=FINISHED uniquement si un appel équipe a échoué (hors 429 si cooldown actif) ou manque de matchs
     let competitionFallback: any = null;

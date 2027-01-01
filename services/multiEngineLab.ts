@@ -84,8 +84,13 @@ export interface EnginePredictionCard {
 
 export interface LabComparatorSummary {
   availableEnginesCount: number;
+  fullyAvailableEnginesCount: number;
+  partialEnginesCount: number;
   totalEnginesCount: number;
   enginesUsed: LabEngineId[];
+  statusCounts: { disponible: number; partial: number; unavailable: number };
+  unavailableEngines: Array<{ code: string; id: LabEngineId; name: string; reason: string }>;
+  agreementBasisNote: string;
   meanProb1Pct: number | null;
   meanProbXPct: number | null;
   meanProb2Pct: number | null;
@@ -138,9 +143,37 @@ export interface CombinedFinalReport {
     method: string;
   };
   doubleCountingMitigationNote: string;
+  confidenceBreakdown: {
+    engineCoveragePts: number;
+    meanQualityPts: number;
+    agreementPenaltyPts: number;
+    jsdPenaltyPts: number;
+    appliedPenaltyPts: number;
+    totalScore: number;
+    formula: string;
+  };
+  mathAudit: {
+    weightsSumPct: number;
+    weightedProb1CheckPct: number | null;
+    weightedProbXCheckPct: number | null;
+    weightedProb2CheckPct: number | null;
+    maxDeltaVsCombinedPct: number | null;
+    sumCheck1N2Pct: number | null;
+    temperatureApplied1N2: number;
+    doubleCountingMitigated: boolean;
+    correlationPenaltyAppliedCount: number;
+  };
   strengths: string[];
   weaknesses: string[];
   disagreements: string[];
+  divergenceAlert: {
+    active: boolean;
+    severity: 'NONE' | 'MODÉRÉE' | 'FORTE';
+    label: 'ALERTE DIVERGENCE' | null;
+    blocked: boolean;
+    confidenceCapApplied: number | null;
+    reason: string | null;
+  };
   conclusion: string;
   disclaimer: string;
 }
@@ -257,12 +290,31 @@ export interface MultiEngineBacktestResult {
   };
   dynamicWeightsSnapshot: Array<{ id: LabEngineId; normalizedWeightPct: number; pastLogLoss: number | null; correlationPenalty: number; method: string }>;
   calibrationTemperatures: Record<string, number>;
+  calibrationBins: Array<{
+    rangeLabel: string;
+    count: number;
+    avgPredictedPct: number | null;
+    actualHitRatePct: number | null;
+    gapPct: number | null;
+  }>;
+  dataPeriod: {
+    fromUtc: string | null;
+    toUtc: string | null;
+    evaluatedFromUtc: string | null;
+    evaluatedToUtc: string | null;
+    spanDays: number | null;
+  };
+  roiSummary: {
+    status: 'INDISPONIBLE_SANS_COTES_REELLES';
+    roiPct: null;
+    reason: string;
+  };
   correlationMatrix: Record<string, Record<string, number>>;
   warning: string | null;
   disclaimer: string;
 }
 
-const LAB_ENGINE_VERSION = 'DRABO73-LAB-V2.1-SIMPLEX-ENSEMBLE';
+const LAB_ENGINE_VERSION = 'DRABO73-LAB-V2.2-LIVE-SOURCES-ENSEMBLE';
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const round1 = (v: number) => Math.round(v * 10) / 10;
@@ -604,14 +656,14 @@ function computeChronologicalEloMap(
   strictHistory: StrictFinishedMatch[],
   refMs: number,
   homeAdvEloPts: number,
-): Map<string, { elo: number; matches: number; lastTsMs: number }> {
-  const ratings = new Map<string, { elo: number; matches: number; lastTsMs: number }>();
+): Map<string, { elo: number; matches: number; lastTsMs: number; momentum5: number }> {
+  const ratings = new Map<string, { elo: number; matches: number; lastTsMs: number; recentDeltas: number[]; momentum5: number }>();
   const keyOf = (id: number | null, name: string) => (id !== null ? `id:${id}` : `nm:${name.trim().toLowerCase()}`);
   const getRating = (id: number | null, name: string) => {
     const k = keyOf(id, name);
     let entry = ratings.get(k);
     if (!entry) {
-      entry = { elo: 1500, matches: 0, lastTsMs: 0 };
+      entry = { elo: 1500, matches: 0, lastTsMs: 0, recentDeltas: [], momentum5: 0 };
       ratings.set(k, entry);
     }
     return entry;
@@ -630,6 +682,12 @@ function computeChronologicalEloMap(
     const delta = kBase * marginMult * (actualH - expectedH);
     h.elo += delta;
     a.elo -= delta;
+    h.recentDeltas.push(delta);
+    if (h.recentDeltas.length > 5) h.recentDeltas.shift();
+    a.recentDeltas.push(-delta);
+    if (a.recentDeltas.length > 5) a.recentDeltas.shift();
+    h.momentum5 = h.recentDeltas.reduce((s, v) => s + v, 0);
+    a.momentum5 = a.recentDeltas.reduce((s, v) => s + v, 0);
     h.matches++;
     a.matches++;
     h.lastTsMs = m.tsMs;
@@ -1121,6 +1179,8 @@ export function runSevenEngineLabAnalysis(params: {
     awayTeam?: { id?: number | null; name?: string | null };
   };
   finishedHistory: any[];
+  officialH2hMatches?: any[];
+  h2hSourceLabel?: string | null;
   realXg?: RealXgInput | null;
   realOdds?: RealOddsInput | null;
   monteCarloSims?: number;
@@ -1253,7 +1313,7 @@ export function runSevenEngineLabAnalysis(params: {
         summaryNote: `Grille ${adaptedDc.gridDimensions} • λ=${adaptedLamH.toFixed(2)}/${adaptedLamA.toFixed(2)} • ligue ${leagueProfile.competitionCode} (${leagueProfile.avgHomeGoals}/${leagueProfile.avgAwayGoals}) • ρ=${adaptedDc.rho} • T=${(calState?.temperatures1N2?.POISSON_DIXON_COLES ?? 1).toFixed(2)}.`,
         strengths: [
           `Grille exacte normalisée ${adaptedDc.gridDimensions} (masse ${adaptedDc.probabilityMassCapturedPct}%).`,
-          `Ancrage empirique adaptatif sur ${leagueProfile.competitionCode} (${leagueProfile.sampleSize}M ligue / ${leagueProfile.globalFallbackSize}M global).`,
+          `Ancrage empirique adaptatif sur ${leagueProfile.competitionCode} (${leagueProfile.sampleSize} matchs ligue / ${leagueProfile.globalFallbackSize} matchs global).`,
         ],
         limitations: [
           freshnessPenalty > 0 ? `Fraîcheur réduite (match le plus ancien vieux de ${targetFeat.mostRecentAgeDays}j).` : 'Ne capte pas compositions, blessures ni météo.',
@@ -1261,7 +1321,12 @@ export function runSevenEngineLabAnalysis(params: {
         diagnostics: {
           gridDimensions: adaptedDc.gridDimensions,
           rhoApplied: adaptedDc.rho,
+          expectedTotalGoals: round2(adaptedLamH + adaptedLamA),
           temperature1N2: calState?.temperatures1N2?.POISSON_DIXON_COLES ?? 1.0,
+          temperatureBtts: calState?.temperaturesBtts?.POISSON_DIXON_COLES ?? 1.0,
+          temperatureO25: calState?.temperaturesO25?.POISSON_DIXON_COLES ?? 1.0,
+          rawUncalibrated1N2: normalize3Pct(rawPoissonUnit[0], rawPoissonUnit[1], rawPoissonUnit[2]),
+          rawUncalibratedBttsPct: adaptedDc.bttsPct,
           leagueAnchorWeight: round2(compAnchorWeight),
           leagueProfile,
           mostRecentAgeDays: targetFeat.mostRecentAgeDays,
@@ -1277,7 +1342,7 @@ export function runSevenEngineLabAnalysis(params: {
         family: 'PROBABILISTE',
         available: false,
         dataAvailabilityStatus: 'INDISPONIBLE',
-        unavailableReason: `Historique officiel insuffisant (${v2.homeExtended.matchesCount10}M Dom / ${v2.awayExtended.matchesCount10}M Ext, min. 2M/équipe).`,
+        unavailableReason: `Historique officiel insuffisant (${v2.homeExtended.matchesCount10} matchs Dom / ${v2.awayExtended.matchesCount10} matchs Ext, min. 2 matchs/équipe).`,
         qualityScore: 0,
         independenceFactor: 1.0,
         prob1: null,
@@ -1432,8 +1497,13 @@ export function runSevenEngineLabAnalysis(params: {
     const lrProbs = trainAndPredictLogisticSoftmax(scaledCoreTrain, trainY, trainWeights, scaledCoreTarget, adaptiveL2);
     const rfProbs = trainAndPredictRandomForest(scaledCoreTrain, trainY, empPriors, scaledCoreTarget, baseSeed + 17, 41);
 
-    // Pondération LR vs RF mesurée sur la tranche interne 80/20 strictement passée si >= 45 exemples
+    // Pondération LR vs RF + métriques de validation chronologique (tranche interne 80/20 strictement passée)
     let lrWeight = 0.60;
+    let valSampleCount = 0;
+    let valLrLogLoss: number | null = null;
+    let valRfLogLoss: number | null = null;
+    let valLogLoss: number | null = null;
+    let valBrier: number | null = null;
     if (scaledCoreTrain.length >= 45) {
       const splitIdx = Math.floor(scaledCoreTrain.length * 0.8);
       const subX = scaledCoreTrain.slice(0, splitIdx);
@@ -1441,21 +1511,42 @@ export function runSevenEngineLabAnalysis(params: {
       const subW = trainWeights.slice(0, splitIdx);
       let lrLl = 0;
       let rfLl = 0;
+      let blendLl = 0;
+      let blendBrier = 0;
       let evalN = 0;
-      // Entraîner UNE SEULE FOIS sur la tranche passée (au lieu de ré-entraîner à chaque match v !)
       const predictLrVal = fitLogisticSoftmax(subX, subY, subW, adaptiveL2);
       const predictRfVal = fitRandomForest(subX, subY, empPriors, baseSeed + 17, 19);
+      const tempVals: Array<{ pLr: [number, number, number]; pRf: [number, number, number]; y: 0 | 1 | 2 }> = [];
       for (let v = splitIdx; v < scaledCoreTrain.length; v++) {
         const pLrV = predictLrVal(scaledCoreTrain[v]);
         const pRfV = predictRfVal(scaledCoreTrain[v]);
-        lrLl += -Math.log(Math.max(1e-5, pLrV[trainY[v]]));
-        rfLl += -Math.log(Math.max(1e-5, pRfV[trainY[v]]));
+        const yV = trainY[v] as 0 | 1 | 2;
+        lrLl += -Math.log(Math.max(1e-5, pLrV[yV]));
+        rfLl += -Math.log(Math.max(1e-5, pRfV[yV]));
+        tempVals.push({ pLr: pLrV, pRf: pRfV, y: yV });
         evalN++;
       }
       if (evalN > 0) {
+        valSampleCount = evalN;
+        valLrLogLoss = round4(lrLl / evalN);
+        valRfLogLoss = round4(rfLl / evalN);
         const sLr = Math.exp(-lrLl / evalN);
         const sRf = Math.exp(-rfLl / evalN);
         lrWeight = clamp(sLr / (sLr + sRf), 0.35, 0.80);
+        for (const tv of tempVals) {
+          const pB = normalize3Unit(
+            tv.pLr[0] * lrWeight + tv.pRf[0] * (1 - lrWeight),
+            tv.pLr[1] * lrWeight + tv.pRf[1] * (1 - lrWeight),
+            tv.pLr[2] * lrWeight + tv.pRf[2] * (1 - lrWeight),
+          );
+          blendLl += -Math.log(Math.max(1e-5, pB[tv.y]));
+          blendBrier +=
+            (pB[0] - (tv.y === 0 ? 1 : 0)) ** 2 +
+            (pB[1] - (tv.y === 1 ? 1 : 0)) ** 2 +
+            (pB[2] - (tv.y === 2 ? 1 : 0)) ** 2;
+        }
+        valLogLoss = round4(blendLl / evalN);
+        valBrier = round4(blendBrier / evalN);
       }
     }
 
@@ -1495,13 +1586,15 @@ export function runSevenEngineLabAnalysis(params: {
       expectedGoalsHome: null,
       expectedGoalsAway: null,
       top10Scores: [],
-      summaryNote: `${trainX.length}M passés standardisés (11 variables, wEff=${wSumAll.toFixed(1)}) • mix LR ${(lrWeight * 100).toFixed(0)}%/RF ${((1 - lrWeight) * 100).toFixed(0)}% • BTTS & O/U 2.5 ML actifs.`,
+      summaryNote: `${trainX.length} matchs passés standardisés (11 variables, wEff=${wSumAll.toFixed(1)}) • mix LR ${(lrWeight * 100).toFixed(0)}%/RF ${((1 - lrWeight) * 100).toFixed(0)}%${valBrier !== null ? ` • val. chrono Brier ${valBrier.toFixed(4)} / LL ${valLogLoss?.toFixed(4)} (n=${valSampleCount})` : ''} • BTTS & O/U 2.5 ML actifs.`,
       strengths: [
         '11 variables passées pondérées par récence (inclut SOS adversaires, splits terrain, repos, propension buts).',
-        'Classifieurs dédiés BTTS et Plus/Moins 2.5 + priors de classe réels sans biais nul.',
+        valBrier !== null
+          ? `Validation chronologique interne 80/20 vérifiée (n=${valSampleCount}, Brier=${valBrier.toFixed(4)}, LogLoss=${valLogLoss?.toFixed(4)}).`
+          : 'Classifieurs dédiés BTTS et Plus/Moins 2.5 + priors de classe réels sans biais nul.',
       ],
       limitations: [
-        trainX.length < 60 ? `Échantillon d’entraînement encore modéré (${trainX.length}M).` : 'Limité aux variables officielles football-data.org V4.',
+        trainX.length < 60 ? `Échantillon d’entraînement encore modéré (${trainX.length} matchs).` : 'Limité aux variables officielles football-data.org V4.',
       ],
       diagnostics: {
         trainingMatchesCount: trainX.length,
@@ -1510,6 +1603,13 @@ export function runSevenEngineLabAnalysis(params: {
         logisticRegression: normalize3Pct(lrProbs[0], lrProbs[1], lrProbs[2]),
         randomForest: normalize3Pct(rfProbs[0], rfProbs[1], rfProbs[2]),
         temperature1N2: calState?.temperatures1N2?.MACHINE_LEARNING ?? 1.0,
+        chronologicalValidation: {
+          sampleCount: valSampleCount,
+          brier: valBrier,
+          logLoss: valLogLoss,
+          lrLogLoss: valLrLogLoss,
+          rfLogLoss: valRfLogLoss,
+        },
       },
     };
   } else {
@@ -1629,8 +1729,11 @@ export function runSevenEngineLabAnalysis(params: {
     };
   }
 
-  // ---- MOTEUR D : SIMULATION MONTE-CARLO (variables antithétiques + surdispersion Gamma-Poisson + couplage Dixon-Coles) ----
-  const nSims = Math.max(1000, Math.min(25000, Math.floor(params.monteCarloSims ?? 10000)));
+  // ---- MOTEUR D : SIMULATION MONTE-CARLO (plancher strict 10 000 tirages pour analyse de match ; mode backtest batch CPU-safe via flag interne) ----
+  const nSims = Math.max(
+    params.seedOverride !== undefined ? 1000 : 10000,
+    Math.min(25000, Math.floor(params.monteCarloSims ?? 10000)),
+  );
   let engineD: EnginePredictionCard;
   if (poissonHasEnough) {
     const rng = createSeededRng(baseSeed);
@@ -1706,6 +1809,7 @@ export function runSevenEngineLabAnalysis(params: {
         probabilityPct: round2((info.weight / Math.max(1e-6, wTot)) * 100),
       }));
     const sePct = round2(Math.sqrt((0.5 * 0.5) / nSims) * 100);
+    const ci95Pct = round2(1.96 * Math.sqrt((0.5 * 0.5) / nSims) * 100);
 
     engineD = {
       id: 'MONTE_CARLO',
@@ -1733,7 +1837,7 @@ export function runSevenEngineLabAnalysis(params: {
       expectedGoalsHome: round2(gH / Math.max(1e-6, wTot)),
       expectedGoalsAway: round2(gA / Math.max(1e-6, wTot)),
       top10Scores: top10Mc,
-      summaryNote: `${(pairs * 2).toLocaleString('fr-FR')} tirages antithétiques • σ=${sigmaH.toFixed(2)}/${sigmaA.toFixed(2)} • ρ=${rho} • ±${sePct}%.`,
+      summaryNote: `${(pairs * 2).toLocaleString('fr-FR')} tirages antithétiques • σ=${sigmaH.toFixed(2)}/${sigmaA.toFixed(2)} • ρ=${rho} • IC95% ±${ci95Pct}%.`,
       strengths: ['Variables antithétiques + surdispersion log-normale calibrée sur la variance réelle.', 'Couplage Dixon-Coles exact sur petits scores (0-0, 1-0, 0-1, 1-1).'],
       limitations: ['Partage les taux λ avec Poisson-DC (poids d’indépendance plafonné à 42% contre double-comptage).'],
       diagnostics: {
@@ -1742,6 +1846,7 @@ export function runSevenEngineLabAnalysis(params: {
         sigmaHome: round4(sigmaH),
         sigmaAway: round4(sigmaA),
         maxStdErrorPct: sePct,
+        ci95HalfWidthPct: ci95Pct,
       },
     };
   } else {
@@ -1784,7 +1889,8 @@ export function runSevenEngineLabAnalysis(params: {
   let engineE: EnginePredictionCard;
   if (eloHasData && hEloEntry && aEloEntry) {
     const restAdjPts = targetFeat.valid ? targetFeat.features[6] * 18 : 0;
-    const eloDiff = hEloEntry.elo + leagueProfile.homeAdvEloPts + restAdjPts - aEloEntry.elo;
+    const momentumAdjPts = clamp((hEloEntry.momentum5 - aEloEntry.momentum5) * 0.16, -22, 22);
+    const eloDiff = hEloEntry.elo + leagueProfile.homeAdvEloPts + restAdjPts + momentumAdjPts - aEloEntry.elo;
     // Modèle Bradley-Terry-Davidson avec ν appris sur le taux réel de nuls de la compétition
     const alpha = Math.pow(10, clamp(eloDiff, -450, 450) / 400);
     const beta = 1;
@@ -1822,15 +1928,19 @@ export function runSevenEngineLabAnalysis(params: {
       expectedGoalsHome: null,
       expectedGoalsAway: null,
       top10Scores: [],
-      summaryNote: `Elo ${Math.round(hEloEntry.elo)} vs ${Math.round(aEloEntry.elo)} (+${leagueProfile.homeAdvEloPts} dom) • ν=${nu.toFixed(2)} • repos ${targetFeat.homeRestDays ?? 'N/D'}j/${targetFeat.awayRestDays ?? 'N/D'}j.`,
+      summaryNote: `Elo ${Math.round(hEloEntry.elo)} vs ${Math.round(aEloEntry.elo)} (+${leagueProfile.homeAdvEloPts} dom, mom ${momentumAdjPts >= 0 ? '+' : ''}${momentumAdjPts.toFixed(0)}) • ν=${nu.toFixed(2)} • repos ${targetFeat.homeRestDays ?? 'N/D'}j/${targetFeat.awayRestDays ?? 'N/D'}j.`,
       strengths: [
-        'Classement Elo chronologique pondéré par marge de buts (structurellement distinct de Poisson).',
+        'Classement Elo chronologique pondéré par marge de buts + dynamique 5 derniers matchs (structurellement distinct de Poisson).',
         `Taux de nul Davidson calibré empiriquement sur ${leagueProfile.competitionCode}.`,
       ],
       limitations: ['DONNÉES INDISPONIBLES : possession, pressing, tirs, compositions officielles et blessures.'],
       diagnostics: {
         homeElo: round1(hEloEntry.elo),
         awayElo: round1(aEloEntry.elo),
+        homeEloMomentum5: round1(hEloEntry.momentum5),
+        awayEloMomentum5: round1(aEloEntry.momentum5),
+        momentumAdjPts: round1(momentumAdjPts),
+        eloDiffEffective: round1(eloDiff),
         homeAdvEloPts: leagueProfile.homeAdvEloPts,
         davidsonNu: nu,
         homeRestDays: targetFeat.homeRestDays,
@@ -1848,7 +1958,7 @@ export function runSevenEngineLabAnalysis(params: {
       family: 'TACTIQUE',
       available: false,
       dataAvailabilityStatus: 'INDISPONIBLE',
-      unavailableReason: 'Données récentes insuffisantes pour estimer un classement Elo fiable (min. 2M/équipe).',
+      unavailableReason: 'Données récentes insuffisantes pour estimer un classement Elo fiable (min. 2 matchs/équipe).',
       qualityScore: 0,
       independenceFactor: 0.85,
       prob1: null,
@@ -1869,16 +1979,26 @@ export function runSevenEngineLabAnalysis(params: {
     };
   }
 
-  // ---- MOTEUR F : HISTORIQUE H2H (Dirichlet ancré au prior empirique de la ligue + bonus terrain) ----
-  const h2hMutual = strictHistory
+  // ---- MOTEUR F : HISTORIQUE H2H OFFICIEL (fusion historique + endpoint officiel /head2head sans doublons ni fuite future) ----
+  const h2hPool =
+    Array.isArray(params.officialH2hMatches) && params.officialH2hMatches.length > 0
+      ? filterStrictFinishedMatches([...params.finishedHistory, ...params.officialH2hMatches], safeRefMs)
+      : strictHistory;
+  const h2hSeen = new Set<string>();
+  const h2hMutual = h2hPool
     .filter((m) => {
       const hMatchA = (homeId !== null && m.homeTeamId === homeId) || m.homeTeamName.toLowerCase() === homeName.toLowerCase();
       const aMatchB = (awayId !== null && m.awayTeamId === awayId) || m.awayTeamName.toLowerCase() === awayName.toLowerCase();
       const hMatchB = (awayId !== null && m.homeTeamId === awayId) || m.homeTeamName.toLowerCase() === awayName.toLowerCase();
       const aMatchA = (homeId !== null && m.awayTeamId === homeId) || m.awayTeamName.toLowerCase() === homeName.toLowerCase();
-      return (hMatchA && aMatchB) || (hMatchB && aMatchA);
+      if (!((hMatchA && aMatchB) || (hMatchB && aMatchA))) return false;
+      const key = `${String(m.utcDate || '').slice(0, 10)}|${m.homeTeamName.toLowerCase()}|${m.awayTeamName.toLowerCase()}|${m.ftHome}-${m.ftAway}`;
+      if (h2hSeen.has(key)) return false;
+      h2hSeen.add(key);
+      return true;
     })
     .slice(0, 10);
+  const h2hSourceLabel = params.h2hSourceLabel || 'Historique officiel football-data.org V4';
 
   const h2hRecords = h2hMutual.map((m) => {
     const ageDays = Math.max(0, (safeRefMs - m.tsMs) / 86_400_000);
@@ -1903,6 +2023,10 @@ export function runSevenEngineLabAnalysis(params: {
     let wBtts = leagueProfile.bttsRate * 2.0;
     let wO25 = leagueProfile.over25Rate * 2.0;
     let wTot = 2.0;
+    let rawHomeWins = 0;
+    let rawDraws = 0;
+    let rawAwayWins = 0;
+    let rawGoalsSum = 0;
     for (let i = 0; i < h2hMutual.length; i++) {
       const m = h2hMutual[i];
       const isSameOrient =
@@ -1910,13 +2034,22 @@ export function runSevenEngineLabAnalysis(params: {
       const wt = h2hRecords[i].weight * (isSameOrient ? 1.18 : 0.92);
       const gh = isSameOrient ? m.ftHome : m.ftAway;
       const ga = isSameOrient ? m.ftAway : m.ftHome;
-      if (gh > ga) wHome += wt;
-      else if (gh === ga) wDraw += wt;
-      else wAway += wt;
+      rawGoalsSum += gh + ga;
+      if (gh > ga) {
+        wHome += wt;
+        rawHomeWins++;
+      } else if (gh === ga) {
+        wDraw += wt;
+        rawDraws++;
+      } else {
+        wAway += wt;
+        rawAwayWins++;
+      }
       if (gh > 0 && ga > 0) wBtts += wt;
       if (gh + ga >= 3) wO25 += wt;
       wTot += wt;
     }
+    const avgGoalsH2h = round2(rawGoalsSum / h2hMutual.length);
     const calH2h = cal1N2('H2H_HISTORY', normalize3Unit(wHome, wDraw, wAway));
     const h2hProbs = normalize3Pct(calH2h[0], calH2h[1], calH2h[2]);
     engineF = {
@@ -1941,10 +2074,18 @@ export function runSevenEngineLabAnalysis(params: {
       expectedGoalsHome: null,
       expectedGoalsAway: null,
       top10Scores: [],
-      summaryNote: `${h2hMutual.length} duel(s) officiel(s) • prior Dirichlet ${leagueProfile.competitionCode} • bonus même stade.`,
+      summaryNote: `${h2hMutual.length} duel(s) officiel(s) (${rawHomeWins}V/${rawDraws}N/${rawAwayWins}D • moy. ${avgGoalsH2h} buts • ${h2hSourceLabel}) • prior Dirichlet ${leagueProfile.competitionCode}.`,
       strengths: ['Capture les dynamiques stylistiques spécifiques entre les deux clubs.', 'Ancré au prior réel de la compétition pour éviter les extrêmes 100%/0%.'],
       limitations: [h2hMutual.length < 4 ? 'Échantillon H2H restreint — fort lissage bayésien appliqué.' : 'Les effectifs évoluent entre saisons.'],
-      diagnostics: { matchesCount: h2hMutual.length, priorStrength: priorStr },
+      diagnostics: {
+        matchesCount: h2hMutual.length,
+        rawHomeWins,
+        rawDraws,
+        rawAwayWins,
+        avgTotalGoals: avgGoalsH2h,
+        priorStrength: priorStr,
+        source: h2hSourceLabel,
+      },
     };
   } else {
     engineF = {
@@ -1998,6 +2139,9 @@ export function runSevenEngineLabAnalysis(params: {
     const edgeX = engineA.probX !== null ? round1(engineA.probX - fair.px) : null;
     const edge2 = engineA.prob2 !== null ? round1(engineA.prob2 - fair.p2) : null;
 
+    const oddsCapturedMs = odds.capturedAtUtc ? new Date(odds.capturedAtUtc).getTime() : NaN;
+    const oddsIsStale = Number.isFinite(oddsCapturedMs) && Date.now() - oddsCapturedMs > 24 * 3_600_000;
+    const oddsStatus: LabAvailability = oddsIsStale ? 'PARTIEL' : 'DISPONIBLE';
     engineG = {
       id: 'MARKET_ODDS',
       code: 'G',
@@ -2005,9 +2149,9 @@ export function runSevenEngineLabAnalysis(params: {
       shortName: 'Cotes Marché',
       family: 'MARCHÉ',
       available: true,
-      dataAvailabilityStatus: 'DISPONIBLE',
+      dataAvailabilityStatus: oddsStatus,
       unavailableReason: null,
-      qualityScore: dm.overroundPct >= 0 && dm.overroundPct <= 12 ? 91 : 74,
+      qualityScore: dm.overroundPct >= 0 && dm.overroundPct <= 12 ? (oddsIsStale ? 78 : 91) : 74,
       independenceFactor: 1.0,
       prob1: fair.p1,
       probX: fair.px,
@@ -2094,14 +2238,39 @@ export function runSevenEngineLabAnalysis(params: {
  * Comparateur indépendant avec Divergence de Jensen-Shannon (JSD) et détection stricte des contradictions.
  */
 export function compareSevenEngines(engines: EnginePredictionCard[]): LabComparatorSummary {
+  const statusCounts = {
+    disponible: engines.filter((e) => e.dataAvailabilityStatus === 'DISPONIBLE').length,
+    partial: engines.filter((e) => e.dataAvailabilityStatus === 'PARTIEL').length,
+    unavailable: engines.filter((e) => e.dataAvailabilityStatus === 'INDISPONIBLE').length,
+  };
   const usable = engines.filter(
     (e) => e.available && e.prob1 !== null && e.probX !== null && e.prob2 !== null,
   );
+  const fullyAvailableEnginesCount = usable.filter((e) => e.dataAvailabilityStatus === 'DISPONIBLE').length;
+  const partialEnginesCount = usable.filter((e) => e.dataAvailabilityStatus === 'PARTIEL').length;
+  const unavailableEngines = engines
+    .filter((e) => !e.available || e.prob1 === null || e.probX === null || e.prob2 === null)
+    .map((e) => ({
+      code: e.code,
+      id: e.id,
+      name: e.shortName,
+      reason: e.unavailableReason || 'Source réelle indisponible (exclu du vote).',
+    }));
+  const agreementBasisNote =
+    unavailableEngines.length > 0
+      ? `${fullyAvailableEnginesCount} moteur(s) entièrement DISPONIBLE • ${partialEnginesCount} PARTIEL (signalé, jamais compté comme complet) • ${unavailableEngines.length} INDISPONIBLE (${unavailableEngines.map((x) => x.code).join(', ')}, exclu(s) du vote).`
+      : `${fullyAvailableEnginesCount} moteur(s) entièrement DISPONIBLE • ${partialEnginesCount} PARTIEL (sur ${engines.length}).`;
+
   if (usable.length === 0) {
     return {
       availableEnginesCount: 0,
+      fullyAvailableEnginesCount: 0,
+      partialEnginesCount: 0,
       totalEnginesCount: engines.length,
       enginesUsed: [],
+      statusCounts,
+      unavailableEngines,
+      agreementBasisNote,
       meanProb1Pct: null,
       meanProbXPct: null,
       meanProb2Pct: null,
@@ -2128,10 +2297,20 @@ export function compareSevenEngines(engines: EnginePredictionCard[]): LabCompara
   };
 
   const votes = { home: 0, draw: 0, away: 0 };
+  const favHomeNames: string[] = [];
+  const favDrawNames: string[] = [];
+  const favAwayNames: string[] = [];
   for (const e of usable) {
-    if (e.prob1! >= e.probX! && e.prob1! >= e.prob2!) votes.home++;
-    else if (e.prob2! >= e.probX! && e.prob2! >= e.prob1!) votes.away++;
-    else votes.draw++;
+    if (e.prob1! >= e.probX! && e.prob1! >= e.prob2!) {
+      votes.home++;
+      favHomeNames.push(`${e.shortName} (${e.prob1!.toFixed(1)}%)`);
+    } else if (e.prob2! >= e.probX! && e.prob2! >= e.prob1!) {
+      votes.away++;
+      favAwayNames.push(`${e.shortName} (${e.prob2!.toFixed(1)}%)`);
+    } else {
+      votes.draw++;
+      favDrawNames.push(`${e.shortName} (${e.probX!.toFixed(1)}%)`);
+    }
   }
 
   const jsd = computeJensenShannonDivergence(
@@ -2147,15 +2326,27 @@ export function compareSevenEngines(engines: EnginePredictionCard[]): LabCompara
   const maxSpread = Math.max(s1, sx, s2);
   const disagreements: string[] = [];
 
+  const extremumText = (getter: (e: EnginePredictionCard) => number) => {
+    const sorted = [...usable].sort((a, b) => getter(b) - getter(a));
+    const hi = sorted[0];
+    const lo = sorted[sorted.length - 1];
+    return `${hi.shortName} ${getter(hi).toFixed(1)}% vs ${lo.shortName} ${getter(lo).toFixed(1)}%`;
+  };
+
   if (votes.home > 0 && votes.away > 0) {
-    disagreements.push(`Opposition directe sur le favori : ${votes.home} moteur(s) penchent 1 vs ${votes.away} moteur(s) penchent 2.`);
+    disagreements.push(
+      `Opposition directe sur le favori : [1] ${favHomeNames.join(', ')} vs [2] ${favAwayNames.join(', ')}.`,
+    );
+  }
+  if (votes.draw > 0 && (votes.home > 0 || votes.away > 0)) {
+    disagreements.push(`Divergence sur le nul : [N] ${favDrawNames.join(', ')}.`);
   }
   if (jsd >= 0.08) {
     disagreements.push(`Divergence de Jensen-Shannon élevée (JSD = ${jsd.toFixed(4)}) entre distributions.`);
   }
-  if (s1 >= 18) disagreements.push(`Écart marqué sur victoire domicile (1) : ${s1.toFixed(1)} pts.`);
-  if (s2 >= 18) disagreements.push(`Écart marqué sur victoire extérieur (2) : ${s2.toFixed(1)} pts.`);
-  if (sx >= 12) disagreements.push(`Écart notable sur le match nul (N) : ${sx.toFixed(1)} pts.`);
+  if (s1 >= 18) disagreements.push(`Écart marqué sur victoire domicile (1) : ${s1.toFixed(1)} pts (${extremumText((e) => e.prob1!)}).`);
+  if (s2 >= 18) disagreements.push(`Écart marqué sur victoire extérieur (2) : ${s2.toFixed(1)} pts (${extremumText((e) => e.prob2!)}).`);
+  if (sx >= 12) disagreements.push(`Écart notable sur le match nul (N) : ${sx.toFixed(1)} pts (${extremumText((e) => e.probX!)}).`);
 
   const agreementLabel: LabComparatorSummary['agreementLabel'] =
     usable.length < 2
@@ -2170,8 +2361,13 @@ export function compareSevenEngines(engines: EnginePredictionCard[]): LabCompara
 
   return {
     availableEnginesCount: usable.length,
+    fullyAvailableEnginesCount,
+    partialEnginesCount,
     totalEnginesCount: engines.length,
     enginesUsed: usable.map((e) => e.id),
+    statusCounts,
+    unavailableEngines,
+    agreementBasisNote,
     meanProb1Pct: round1(mean(p1s)),
     meanProbXPct: round1(mean(pxs)),
     meanProb2Pct: round1(mean(p2s)),
@@ -2232,9 +2428,37 @@ export function buildCombinedLabReport(
       modelWeights: [],
       calibrationApplied: { temperature1N2: 1.0, temperatureO25: 1.0, temperatureBtts: 1.0, method: 'Aucune (données insuffisantes)' },
       doubleCountingMitigationNote: 'Aucun moteur actif.',
+      confidenceBreakdown: {
+        engineCoveragePts: 0,
+        meanQualityPts: 0,
+        agreementPenaltyPts: 0,
+        jsdPenaltyPts: 0,
+        appliedPenaltyPts: 0,
+        totalScore: 0,
+        formula: 'clamp(qualité×0.65 + couverture×35 − max(pénalitéAccord, JSD×160), 10, 92)',
+      },
+      mathAudit: {
+        weightsSumPct: 0,
+        weightedProb1CheckPct: null,
+        weightedProbXCheckPct: null,
+        weightedProb2CheckPct: null,
+        maxDeltaVsCombinedPct: null,
+        sumCheck1N2Pct: null,
+        temperatureApplied1N2: 1.0,
+        doubleCountingMitigated: false,
+        correlationPenaltyAppliedCount: 0,
+      },
       strengths: [],
       weaknesses: ['Données insuffisantes sur les équipes pour produire un pronostic combiné.'],
       disagreements: comparator.disagreements,
+      divergenceAlert: {
+        active: false,
+        severity: 'NONE',
+        label: null,
+        blocked: true,
+        confidenceCapApplied: 0,
+        reason: 'Données insuffisantes pour évaluer la divergence.',
+      },
       conclusion: 'Refus honnête de sélection faute de données officielles suffisantes.',
       disclaimer: 'Aucune donnée inventée — DRABO73 VIP PRONOS.',
     };
@@ -2254,7 +2478,7 @@ export function buildCombinedLabReport(
     if (hasSimplex && simplexMap && simplexMap[e.id] !== undefined) {
       const optW = Math.max(0.0, simplexMap[e.id]!);
       const reasonParts: string[] = [`Simplex-LL ${(optW * 100).toFixed(1)}%`];
-      if (perf && perf.n >= 10) reasonParts.push(`LL ${perf.logLoss.toFixed(3)} (${perf.n}M)`);
+      if (perf && perf.n >= 10) reasonParts.push(`LL ${perf.logLoss.toFixed(3)} (${perf.n} matchs)`);
       if (corrPenalty < 0.99) reasonParts.push(`corr ${(corrPenalty * 100).toFixed(0)}%`);
       return { engine: e, raw: Math.max(0.005, optW), reason: reasonParts.join(' • ') };
     }
@@ -2265,7 +2489,7 @@ export function buildCombinedLabReport(
         : 1.0;
     const base = (e.qualityScore / 100) * e.independenceFactor * perfMult * corrPenalty;
     const reasonParts: string[] = [`qual ${e.qualityScore}`, `indép ${(e.independenceFactor * 100).toFixed(0)}%`];
-    if (perf && perf.n >= 10) reasonParts.push(`LL ${perf.logLoss.toFixed(3)} (${perf.n}M)`);
+    if (perf && perf.n >= 10) reasonParts.push(`LL ${perf.logLoss.toFixed(3)} (${perf.n} matchs)`);
     if (corrPenalty < 0.99) reasonParts.push(`anti-corr ${(corrPenalty * 100).toFixed(0)}%`);
     return { engine: e, raw: Math.max(0.01, base), reason: reasonParts.join(' • ') };
   });
@@ -2343,9 +2567,45 @@ export function buildCombinedLabReport(
         : comparator.agreementLabel === 'MODÉRÉ'
           ? 4
           : 0;
-  const independentConfidenceScore = Math.round(
+  const rawConfidenceScore = Math.round(
     clamp(avgQual * 0.65 + availCoverage * 35 - Math.max(spreadPenalty, jsdPenalty), 10, 92),
   );
+
+  // Contrôle automatique ALERTE DIVERGENCE : réduit ou bloque la confiance VIP si les modèles divergent fortement
+  const jsdVal = comparator.jensenShannonDivergence ?? 0;
+  const maxSpreadVal = Math.max(comparator.maxSpread1Pct ?? 0, comparator.maxSpread2Pct ?? 0);
+  const isStrongDivergence = comparator.agreementLabel === 'CONTRADICTOIRE' || jsdVal >= 0.10;
+  const isModerateDivergence = !isStrongDivergence && (comparator.agreementLabel === 'DIVERGENT' || jsdVal >= 0.055);
+  const confidenceCapApplied: number | null = isStrongDivergence ? 32 : isModerateDivergence ? 52 : null;
+  const independentConfidenceScore =
+    confidenceCapApplied !== null ? Math.min(rawConfidenceScore, confidenceCapApplied) : rawConfidenceScore;
+
+  const divergenceAlert: CombinedFinalReport['divergenceAlert'] = isStrongDivergence
+    ? {
+        active: true,
+        severity: 'FORTE',
+        label: 'ALERTE DIVERGENCE',
+        blocked: true,
+        confidenceCapApplied: 32,
+        reason: `Contradiction forte entre moteurs actifs (JSD ${jsdVal.toFixed(3)} • écart max ${maxSpreadVal.toFixed(1)} pts) : confiance plafonnée à 32/100 et sélection VIP bloquée.`,
+      }
+    : isModerateDivergence
+      ? {
+          active: true,
+          severity: 'MODÉRÉE',
+          label: 'ALERTE DIVERGENCE',
+          blocked: false,
+          confidenceCapApplied: 52,
+          reason: `Divergence notable entre moteurs actifs (JSD ${jsdVal.toFixed(3)} • écart max ${maxSpreadVal.toFixed(1)} pts) : confiance plafonnée à 52/100 (prudence requise).`,
+        }
+      : {
+          active: false,
+          severity: 'NONE',
+          label: null,
+          blocked: false,
+          confidenceCapApplied: null,
+          reason: null,
+        };
 
   // Règle de décision stricte & honnête : refus de sélection si contradiction forte ou données insuffisantes
   let decision: CombinedFinalReport['decision'];
@@ -2356,13 +2616,15 @@ export function buildCombinedLabReport(
   const pX2 = round1(combinedProbs.px + combinedProbs.p2);
   const top1N2 = Math.max(combinedProbs.p1, combinedProbs.px, combinedProbs.p2);
 
-  if (usable.length < 2 || independentConfidenceScore < 35) {
+  if (usable.length < 2 || isStrongDivergence || independentConfidenceScore < 35) {
     decision = 'PAS DE SÉLECTION';
-    recommendedLabel = 'PAS DE SÉLECTION — Trop peu de moteurs indépendants ou qualité insuffisante';
-  } else if (comparator.agreementLabel === 'CONTRADICTOIRE') {
+    recommendedLabel = isStrongDivergence
+      ? `PAS DE SÉLECTION — ALERTE DIVERGENCE forte (JSD ${jsdVal.toFixed(3)})`
+      : 'PAS DE SÉLECTION — Trop peu de moteurs indépendants ou qualité insuffisante';
+  } else if (isModerateDivergence) {
     decision = 'PRUDENT';
-    recommendedLabel = `PRUDENT — Contradiction forte (JSD ${(comparator.jensenShannonDivergence ?? 0).toFixed(3)})`;
-  } else if (top1N2 >= 53 && comparator.agreementLabel !== 'DIVERGENT') {
+    recommendedLabel = `PRUDENT — ALERTE DIVERGENCE (écart max ${maxSpreadVal.toFixed(1)} pts)`;
+  } else if (top1N2 >= 53) {
     decision = 'SOUTENU';
     recommendedOutcome = top1N2 === combinedProbs.p1 ? '1' : top1N2 === combinedProbs.p2 ? '2' : 'N';
     recommendedLabel = `Résultat soutenu : ${recommendedOutcome} (${top1N2.toFixed(1)}%)`;
@@ -2389,8 +2651,8 @@ export function buildCombinedLabReport(
   if (unavailableNames.length > 0) {
     weaknesses.push(`Moteurs indisponibles faute de source réelle : ${unavailableNames.join(', ')}.`);
   }
-  if (comparator.agreementLabel === 'CONTRADICTOIRE' || comparator.agreementLabel === 'DIVERGENT') {
-    weaknesses.push(`Divergence notable entre méthodes (écart max ${Math.max(comparator.maxSpread1Pct ?? 0, comparator.maxSpread2Pct ?? 0).toFixed(1)} pts).`);
+  if (divergenceAlert.active && divergenceAlert.reason) {
+    weaknesses.push(divergenceAlert.reason);
   }
   weaknesses.push('Compositions officielles, blessures et météo non fournies par football-data.org V4.');
 
@@ -2421,7 +2683,7 @@ export function buildCombinedLabReport(
       available: Boolean(v2?.hasRealHT && htDc),
       note:
         v2?.hasRealHT && htDc
-          ? `Calculé strictement sur score.halfTime officiel (${v2.homeExtended.htMatchesCount10}M Dom / ${v2.awayExtended.htMatchesCount10}M Ext).`
+          ? `Calculé strictement sur score.halfTime officiel (${v2.homeExtended.htMatchesCount10} matchs Dom / ${v2.awayExtended.htMatchesCount10} matchs Ext).`
           : 'DONNÉES INDISPONIBLES — scores officiels de 1ère mi-temps insuffisants (jamais déduits du score final).',
       prob1: htDc ? htDc.p1 : null,
       probX: htDc ? htDc.px : null,
@@ -2452,9 +2714,45 @@ export function buildCombinedLabReport(
     },
     doubleCountingMitigationNote:
       'Double-comptage corrigé dynamiquement via le facteur d’indépendance structurel ET la matrice de corrélation observée hors échantillon.',
+    confidenceBreakdown: {
+      engineCoveragePts: round1(availCoverage * 35),
+      meanQualityPts: round1(avgQual * 0.65),
+      agreementPenaltyPts: round1(spreadPenalty),
+      jsdPenaltyPts: round1(jsdPenalty),
+      appliedPenaltyPts: round1(Math.max(spreadPenalty, jsdPenalty)),
+      totalScore: independentConfidenceScore,
+      formula: 'clamp(qualité×0.65 + couverture×35 − max(pénalitéAccord, JSD×160), 10, 92)',
+    },
+    mathAudit: (() => {
+      const weightsPctList = rawWeights.map((w) => round1((w.raw / wSum) * 100));
+      const weightsSumPct = round1(weightsPctList.reduce((acc, v) => acc + v, 0));
+      const wCheck1 = round1(rawComb1 * 100);
+      const wCheckX = round1(rawCombX * 100);
+      const wCheck2 = round1(rawComb2 * 100);
+      const maxDelta = round1(
+        Math.max(
+          Math.abs(wCheck1 - combinedProbs.p1),
+          Math.abs(wCheckX - combinedProbs.px),
+          Math.abs(wCheck2 - combinedProbs.p2),
+        ),
+      );
+      const corrCount = usable.filter((e) => (calState?.correlationPenalty?.[e.id] ?? 1.0) < 0.99).length;
+      return {
+        weightsSumPct,
+        weightedProb1CheckPct: wCheck1,
+        weightedProbXCheckPct: wCheckX,
+        weightedProb2CheckPct: wCheck2,
+        maxDeltaVsCombinedPct: maxDelta,
+        sumCheck1N2Pct: combinedProbs.sum,
+        temperatureApplied1N2: round2(combTemp),
+        doubleCountingMitigated: corrCount > 0 || usable.some((e) => e.independenceFactor < 0.99),
+        correlationPenaltyAppliedCount: corrCount,
+      };
+    })(),
     strengths,
     weaknesses,
     disagreements: comparator.disagreements,
+    divergenceAlert,
     conclusion: `Verdict : ${recommendedLabel}. Synthèse calibrée 1/N/2 : ${combinedProbs.p1.toFixed(1)}% / ${combinedProbs.px.toFixed(1)}% / ${combinedProbs.p2.toFixed(1)}% (indice qualité indépendant ${independentConfidenceScore}/100 — jamais une probabilité de victoire).`,
     disclaimer: 'Rapport probabiliste combiné à visée analytique uniquement — aucune garantie de gain. LA CONFIANCE RESTE.',
   };
@@ -2775,6 +3073,8 @@ export function runMultiEngineBacktest(
   };
 
   let eligibleTargets = 0;
+  let evalFirstUtc: string | null = null;
+  let evalLastUtc: string | null = null;
   let lastWeights: CombinedFinalReport['modelWeights'] = [];
   let cachedCalState: DynamicCalibrationState | null = null;
   let cachedCalAt = -999;
@@ -2821,6 +3121,8 @@ export function runMultiEngineBacktest(
 
     if (lab.comparator.availableEnginesCount === 0) continue;
     eligibleTargets++;
+    if (!evalFirstUtc) evalFirstUtc = target.utcDate;
+    evalLastUtc = target.utcDate;
     lastWeights = lab.combinedReport.modelWeights;
 
     const actualY: 0 | 1 | 2 = target.ftHome > target.ftAway ? 0 : target.ftHome === target.ftAway ? 1 : 2;
@@ -3180,6 +3482,44 @@ export function runMultiEngineBacktest(
     },
     dynamicWeightsSnapshot,
     calibrationTemperatures,
+    calibrationBins: [
+      '0–20%',
+      '20–40%',
+      '40–60%',
+      '60–80%',
+      '80–100%',
+    ].map((rangeLabel, idx) => {
+      const b = combAcc.bins[idx];
+      const avgP = b.cnt > 0 ? round1(b.predSum / b.cnt) : null;
+      const hitR = b.cnt > 0 ? round1(b.hitSum / b.cnt) : null;
+      return {
+        rangeLabel,
+        count: b.cnt,
+        avgPredictedPct: avgP,
+        actualHitRatePct: hitR,
+        gapPct: avgP !== null && hitR !== null ? round1(Math.abs(avgP - hitR)) : null,
+      };
+    }),
+    dataPeriod: (() => {
+      const fromUtc = allClean.length > 0 ? allClean[0].utcDate : null;
+      const toUtc = allClean.length > 0 ? allClean[allClean.length - 1].utcDate : null;
+      const spanDays =
+        fromUtc && toUtc
+          ? Math.max(0, Math.round((new Date(toUtc).getTime() - new Date(fromUtc).getTime()) / (24 * 60 * 60 * 1000)))
+          : null;
+      return {
+        fromUtc,
+        toUtc,
+        evaluatedFromUtc: evalFirstUtc,
+        evaluatedToUtc: evalLastUtc,
+        spanDays,
+      };
+    })(),
+    roiSummary: {
+      status: 'INDISPONIBLE_SANS_COTES_REELLES',
+      roiPct: null,
+      reason: 'Aucune cote historique bookmaker réelle n’est fournie par football-data.org V4 — ROI volontairement non calculé (zéro cote inventée).',
+    },
     correlationMatrix: finalCalState.pairwiseCorrelationMatrix,
     warning: sampleAdequate
       ? null

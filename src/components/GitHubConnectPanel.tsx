@@ -9,6 +9,9 @@ import {
   UploadCloud,
   Copy,
   Check,
+  ShieldAlert,
+  UserCheck,
+  Server,
 } from 'lucide-react';
 
 interface GitHubUser {
@@ -31,11 +34,24 @@ interface GitHubOAuthDiagnostics {
 interface GitHubStatus {
   configured: boolean;
   connected: boolean;
+  tokenRevoked?: boolean;
+  liveIdentityVerified?: boolean;
   user: GitHubUser | null;
+  expectedOwner?: string;
+  accountMatchesOwner?: boolean;
   targetRepo: string;
   branch: string;
   redirectUri: string;
+  renderBaseUrl?: string;
   oauthDiagnostics?: GitHubOAuthDiagnostics;
+}
+
+interface GitHubRepoPermissions {
+  admin: boolean;
+  maintain: boolean;
+  push: boolean;
+  triage: boolean;
+  pull: boolean;
 }
 
 interface GitHubRepoInfo {
@@ -48,48 +64,90 @@ interface GitHubRepoInfo {
   defaultBranch: string;
   canPush: boolean;
   exists: boolean;
+  httpStatus?: number;
+  accessError?: string | null;
+  permissions?: GitHubRepoPermissions;
   headSha: string | null;
   headDate: string | null;
   headMessage: string | null;
   headUrl: string | null;
 }
 
+interface RenderDeployStatus {
+  reachable: boolean;
+  baseUrl: string;
+  healthHttpStatus: number | null;
+  sourcesHttpStatus: number | null;
+  liveVersion: string | null;
+  warmUpState: string | null;
+  matchesLoaded: number | null;
+  sourcesStatusAvailable: boolean;
+  deployState: 'V2_2_LIVE' | 'V2_1_OUTDATED' | 'DEPLOYING_OR_ERROR' | 'UNREACHABLE';
+  checkedAt: string;
+  note: string;
+}
+
 interface GitHubSyncResult {
   ok: boolean;
+  syncStatus: 'VERIFIED' | 'NO_CHANGES' | 'UNVERIFIED' | 'FAILED';
   verified: boolean;
+  verifiedOnGitHub: boolean;
+  commitCreated: boolean;
+  commitExistsOnGitHub: boolean;
+  refMatchesCommit: boolean;
   noChanges: boolean;
+  connectedLogin: string | null;
+  expectedOwner: string;
+  accountMatchesOwner: boolean;
   repo: string;
   branch: string;
   parentSha: string;
   commitSha: string;
+  verifiedHeadSha: string | null;
   commitUrl: string;
   filesUploaded: number;
   filesScanned: number;
   commitMessage: string;
+  verifiedAt?: string;
+  error?: string;
+  renderCheck?: RenderDeployStatus | null;
 }
 
 interface GitHubAuthPermissions {
   login: string | null;
+  expectedOwner?: string;
   accountMatchesOwner: boolean;
+  ownerMismatchReason?: string | null;
+  tokenValid?: boolean;
+  isFineGrainedOrAppToken?: boolean;
   scopes: string[];
   hasRepoScope: boolean;
+  hasPublicRepoScope?: boolean;
   hasWorkflowScope: boolean;
   writeReady: boolean;
   androidWriteReady: boolean;
 }
 
-export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (connected: boolean, login?: string | null) => void }) {
+const EXPECTED_OWNER = 'arondrabo5-arch';
+
+export function GitHubConnectPanel({
+  onStatusChange,
+}: {
+  onStatusChange?: (connected: boolean, login?: string | null) => void;
+}) {
   const [status, setStatus] = useState<GitHubStatus | null>(null);
   const [repoInfo, setRepoInfo] = useState<GitHubRepoInfo | null>(null);
   const [androidRepoInfo, setAndroidRepoInfo] = useState<GitHubRepoInfo | null>(null);
   const [permissions, setPermissions] = useState<GitHubAuthPermissions | null>(null);
   const [syncResult, setSyncResult] = useState<GitHubSyncResult | null>(null);
+  const [renderStatus, setRenderStatus] = useState<RenderDeployStatus | null>(null);
   const [commitMessage, setCommitMessage] = useState(
-    'DRABO73 V4.0.7 — Réveil Render Free, préchauffage cache, délais progressifs, Handicap & 13 compétitions'
+    'DRABO73 V4.0.7 — Laboratoire VIP V2.2 (sources réelles, divergence, backtests, 10k MC)',
   );
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [checkingRepo, setCheckingRepo] = useState(false);
+  const [checkingRender, setCheckingRender] = useState(false);
   const [syncingRepo, setSyncingRepo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
@@ -106,6 +164,21 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
     }
   };
 
+  const fetchRenderStatus = useCallback(async () => {
+    setCheckingRender(true);
+    try {
+      const res = await fetch('/api/github/render-status', { credentials: 'include' });
+      const json = await res.json();
+      if (res.ok && json.render) {
+        setRenderStatus(json.render as RenderDeployStatus);
+      }
+    } catch {
+      // Conserve le dernier état connu sans inventer de statut
+    } finally {
+      setCheckingRender(false);
+    }
+  }, []);
+
   const fetchRepoInfo = useCallback(async () => {
     setCheckingRepo(true);
     try {
@@ -115,41 +188,74 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         setRepoInfo(null);
         setAndroidRepoInfo(null);
         setPermissions(null);
-        setError(json.error || 'Impossible de vérifier le dépôt GitHub.');
+        if (json.tokenRevoked) {
+          setStatus((prev) =>
+            prev
+              ? { ...prev, connected: false, tokenRevoked: true, user: null, accountMatchesOwner: false }
+              : prev,
+          );
+          onStatusChange?.(false, null);
+        }
+        setError(json.error || 'Impossible de vérifier les dépôts GitHub.');
         return;
       }
       setRepoInfo(json.repo || null);
       setAndroidRepoInfo(json.repos?.android || null);
       setPermissions(json.permissions || null);
+      if (json.connectedLogin) {
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                connected: true,
+                user: {
+                  login: json.connectedLogin,
+                  name: prev.user?.name ?? null,
+                  avatarUrl: prev.user?.avatarUrl ?? null,
+                  htmlUrl: prev.user?.htmlUrl ?? null,
+                },
+                accountMatchesOwner: Boolean(json.accountMatchesOwner),
+              }
+            : prev,
+        );
+        onStatusChange?.(true, json.connectedLogin);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erreur réseau lors de la vérification du dépôt.');
+      setError(err instanceof Error ? err.message : 'Erreur réseau lors de la vérification des dépôts.');
     } finally {
       setCheckingRepo(false);
     }
-  }, []);
+  }, [onStatusChange]);
 
-  const fetchStatus = useCallback(async () => {
-    setLoadingStatus(true);
-    try {
-      const res = await fetch('/api/auth/status', { credentials: 'include' });
-      const json = (await res.json()) as GitHubStatus;
-      setStatus(json);
-      onStatusChange?.(Boolean(json.connected), json.user?.login ?? null);
-      if (json.connected) {
-        await fetchRepoInfo();
-      } else {
-        setRepoInfo(null);
+  const fetchStatus = useCallback(
+    async (refreshLiveIdentity = false) => {
+      setLoadingStatus(true);
+      try {
+        const qs = refreshLiveIdentity ? '?refresh=1' : '';
+        const res = await fetch(`/api/auth/status${qs}`, { credentials: 'include' });
+        const json = (await res.json()) as GitHubStatus;
+        setStatus(json);
+        onStatusChange?.(Boolean(json.connected), json.user?.login ?? null);
+        if (json.connected) {
+          await fetchRepoInfo();
+        } else {
+          setRepoInfo(null);
+          setAndroidRepoInfo(null);
+          setPermissions(null);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Impossible de lire le statut GitHub.');
+      } finally {
+        setLoadingStatus(false);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Impossible de lire le statut GitHub.');
-    } finally {
-      setLoadingStatus(false);
-    }
-  }, [fetchRepoInfo, onStatusChange]);
+    },
+    [fetchRepoInfo, onStatusChange],
+  );
 
   useEffect(() => {
-    void fetchStatus();
-  }, [fetchStatus]);
+    void fetchStatus(true);
+    void fetchRenderStatus();
+  }, [fetchStatus, fetchRenderStatus]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -160,7 +266,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         popupRef.current = null;
         setConnecting(false);
         setError(null);
-        void fetchStatus();
+        void fetchStatus(true);
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
@@ -175,12 +281,32 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
     };
   }, [fetchStatus]);
 
-  const handleConnect = async () => {
+  const handleConnect = async (options: { targetOwner?: boolean; clearFirst?: boolean } = {}) => {
+    const targetOwner = Boolean(options.targetOwner);
     setError(null);
     setSyncResult(null);
     setConnecting(true);
     try {
-      const response = await fetch('/api/auth/url', { credentials: 'include' });
+      if (options.clearFirst && status?.connected) {
+        const logoutRes = await fetch('/api/auth/logout', {
+          method: 'POST',
+          credentials: 'include',
+        });
+        if (!logoutRes.ok) {
+          setConnecting(false);
+          setError('Impossible de réinitialiser la session GitHub avant reconnexion.');
+          return;
+        }
+        setRepoInfo(null);
+        setAndroidRepoInfo(null);
+        setPermissions(null);
+        onStatusChange?.(false, null);
+      }
+
+      const authUrlEndpoint = targetOwner
+        ? '/api/auth/url?target=owner&switch=1'
+        : '/api/auth/url';
+      const response = await fetch(authUrlEndpoint, { credentials: 'include' });
       const payload = (await response.json()) as { url?: string; error?: string };
       if (!response.ok || !payload.url) {
         setConnecting(false);
@@ -203,7 +329,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         popupRef.current = null;
         setConnecting(false);
         try {
-          const checkRes = await fetch('/api/auth/status', { credentials: 'include' });
+          const checkRes = await fetch('/api/auth/status?refresh=1', { credentials: 'include' });
           if (checkRes.ok) {
             const checkJson = (await checkRes.json()) as GitHubStatus;
             setStatus(checkJson);
@@ -213,7 +339,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
             }
           }
         } catch {
-          // Ignore transient status check errors when user manually closes popup
+          // Ignore les erreurs réseau transitoires à la fermeture manuelle
         }
       }, 500);
     } catch (err) {
@@ -236,7 +362,9 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         return;
       }
       setRepoInfo(null);
-      await fetchStatus();
+      setAndroidRepoInfo(null);
+      setPermissions(null);
+      await fetchStatus(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur réseau lors de la déconnexion.');
     }
@@ -255,17 +383,27 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
           repo: targetRepo,
           commitMessage:
             targetRepo === 'DRABO73-ANDROID'
-              ? 'DRABO73-ANDROID V4.0.7 — 69 fichiers (versionCode 17), réveil Render Free, délais 20s/45s, Handicap & SafeJson'
+              ? 'DRABO73-ANDROID V4.0.7 — Laboratoire VIP V2.2, 69 fichiers (versionCode 17), correctifs Kotlin'
               : commitMessage.trim(),
         }),
       });
-      const json = await res.json();
+      const json = (await res.json()) as GitHubSyncResult & { error?: string };
       if (!res.ok) {
+        if (json.syncStatus === 'UNVERIFIED' && json.commitSha) {
+          setSyncResult(json);
+        }
         setError(json.error || `Échec de la synchronisation avec ${targetRepo}.`);
+        await fetchRepoInfo();
         return;
       }
-      setSyncResult(json as GitHubSyncResult);
+      setSyncResult(json);
+      if (json.renderCheck) {
+        setRenderStatus(json.renderCheck);
+      }
       await fetchRepoInfo();
+      if (targetRepo === 'DRABO73' && json.syncStatus === 'VERIFIED' && !json.renderCheck) {
+        void fetchRenderStatus();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur réseau pendant la synchronisation.');
     } finally {
@@ -274,58 +412,110 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
   };
 
   const effectiveCallbackUrl = status?.redirectUri || clientCallbackUrl;
+  const connectedLogin = permissions?.login || status?.user?.login || null;
+  const expectedOwner = permissions?.expectedOwner || status?.expectedOwner || EXPECTED_OWNER;
+  const accountMatchesOwner = Boolean(
+    status?.connected &&
+      connectedLogin &&
+      connectedLogin.toLowerCase() === expectedOwner.toLowerCase(),
+  );
+  const hasOwnerMismatch = Boolean(status?.connected && connectedLogin && !accountMatchesOwner);
+
+  const primaryWriteAllowed = Boolean(repoInfo?.exists && repoInfo?.canPush);
+  const androidWriteAllowed = Boolean(androidRepoInfo?.exists && androidRepoInfo?.canPush);
+
+  const writeSummaryLabel = !status?.connected
+    ? 'INCONNU'
+    : checkingRepo && !repoInfo && !androidRepoInfo
+      ? 'VÉRIFICATION...'
+      : primaryWriteAllowed && androidWriteAllowed
+        ? 'AUTORISÉ (2/2)'
+        : primaryWriteAllowed || androidWriteAllowed
+          ? `PARTIEL (${primaryWriteAllowed ? 'DRABO73' : 'ANDROID'})`
+          : 'REFUSÉ';
+
+  const writeSummaryOk = status?.connected && primaryWriteAllowed && androidWriteAllowed;
+  const writeSummaryPartial = status?.connected && !writeSummaryOk && (primaryWriteAllowed || androidWriteAllowed);
+
+  const isRealVerifiedSync = Boolean(
+    syncResult &&
+      syncResult.ok &&
+      syncResult.syncStatus === 'VERIFIED' &&
+      syncResult.verifiedOnGitHub &&
+      syncResult.commitCreated &&
+      syncResult.commitExistsOnGitHub &&
+      syncResult.refMatchesCommit &&
+      syncResult.commitSha,
+  );
+
+  const syncSummaryLabel = syncingRepo
+    ? `EN COURS (${syncingRepo})`
+    : isRealVerifiedSync
+      ? `VÉRIFIÉE (${syncResult!.commitSha.slice(0, 8)})`
+      : syncResult?.syncStatus === 'NO_CHANGES'
+        ? 'AUCUN NOUVEAU COMMIT'
+        : syncResult?.syncStatus === 'UNVERIFIED'
+          ? 'NON VÉRIFIÉE'
+          : error && !syncResult
+            ? 'ÉCHEC'
+            : 'EN ATTENTE';
 
   const handleCopyCallback = () => {
     if (!effectiveCallbackUrl) return;
-    navigator.clipboard?.writeText(effectiveCallbackUrl).then(() => {
-      setCopiedCallback(true);
-      window.setTimeout(() => setCopiedCallback(false), 2000);
-    }).catch(() => undefined);
+    navigator.clipboard
+      ?.writeText(effectiveCallbackUrl)
+      .then(() => {
+        setCopiedCallback(true);
+        window.setTimeout(() => setCopiedCallback(false), 2000);
+      })
+      .catch(() => undefined);
   };
 
   return (
     <div className="bg-[#0e0e13] border border-[#d4af37]/45 rounded-2xl p-5 space-y-4 shadow-xl">
+      {/* En-tête + actions principales */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#262116] pb-3.5">
         <div className="space-y-1">
           <div className="flex items-center gap-2 flex-wrap">
             <Link2 className="w-4 h-4 text-[#f5d77f]" />
             <h4 className="text-sm font-black text-white">Connexion Officielle GitHub OAuth 2.0</h4>
-            {loadingStatus ? (
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#1d1c24] text-gray-300 border border-[#302d24]">
-                Vérification...
-              </span>
-            ) : status?.connected ? (
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-600/50">
-                Connecté{status.user?.login ? ` • @${status.user.login}` : ''}
-              </span>
-            ) : (
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-600/50">
-                Non connecté
-              </span>
-            )}
           </div>
           <p className="text-[11px] text-gray-400">
-            Dépôts cibles : <strong className="text-[#f5d77f]">arondrabo5-arch/DRABO73</strong> (Render) &amp; <strong className="text-[#f5d77f]">DRABO73-ANDROID</strong> (APK) • Branche : <code className="text-white">main</code>
+            Propriétaire requis : <strong className="text-[#f5d77f]">@{expectedOwner}</strong> • Dépôts :{' '}
+            <strong className="text-white">{expectedOwner}/DRABO73</strong> &amp;{' '}
+            <strong className="text-white">DRABO73-ANDROID</strong> • Branche :{' '}
+            <code className="text-[#f5d77f]">main</code>
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {!status?.connected ? (
             <button
               type="button"
-              onClick={() => void handleConnect()}
+              onClick={() => void handleConnect({ targetOwner: true })}
               disabled={connecting || loadingStatus}
               className="flex items-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 disabled:opacity-60 text-black font-bold text-xs px-4 py-2.5 rounded-xl shadow-lg border border-[#fff2be]/40 transition-all"
             >
-              {connecting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
-              <span>{connecting ? 'Autorisation en cours...' : 'Connecter GitHub'}</span>
+              {connecting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <UserCheck className="w-3.5 h-3.5" />}
+              <span>{connecting ? 'Autorisation en cours...' : `Connecter @${expectedOwner}`}</span>
             </button>
           ) : (
             <>
+              {hasOwnerMismatch && (
+                <button
+                  type="button"
+                  onClick={() => void handleConnect({ targetOwner: true, clearFirst: true })}
+                  disabled={connecting}
+                  className="flex items-center gap-1.5 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 disabled:opacity-60 text-black font-bold text-[11px] px-3 py-2 rounded-xl shadow-lg border border-[#fff2be]/40 transition-all"
+                >
+                  {connecting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <UserCheck className="w-3.5 h-3.5" />}
+                  <span>Connecter @{expectedOwner}</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => void fetchRepoInfo()}
-                disabled={checkingRepo}
+                onClick={() => void fetchStatus(true)}
+                disabled={checkingRepo || loadingStatus}
                 className="flex items-center gap-1.5 bg-[#191922] hover:bg-[#23232e] text-[#f5d77f] font-bold text-[11px] px-3 py-2 rounded-xl border border-[#d4af37]/40 transition-all"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${checkingRepo ? 'animate-spin' : ''}`} />
@@ -344,6 +534,124 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         </div>
       </div>
 
+      {/* Bandeau obligatoire 3 états réels : CONNECTÉ / ACCÈS ÉCRITURE / SYNCHRONISATION */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 ${
+            loadingStatus
+              ? 'bg-[#14141b] border-[#2d2618]'
+              : accountMatchesOwner
+                ? 'bg-[#0e2019] border-emerald-500/50'
+                : status?.connected
+                  ? 'bg-[#21190c] border-amber-500/55'
+                  : 'bg-[#1b1414] border-red-500/40'
+          }`}
+        >
+          <div className="text-[10px] font-bold tracking-wider uppercase text-gray-400">CONNECTÉ</div>
+          <div
+            className={`text-xs font-black mt-0.5 ${
+              loadingStatus
+                ? 'text-gray-300'
+                : accountMatchesOwner
+                  ? 'text-emerald-300'
+                  : status?.connected
+                    ? 'text-amber-300'
+                    : 'text-red-300'
+            }`}
+          >
+            {loadingStatus
+              ? 'VÉRIFICATION...'
+              : accountMatchesOwner
+                ? `OUI (@${connectedLogin})`
+                : status?.connected
+                  ? `MAUVAIS COMPTE (@${connectedLogin || '?'})`
+                  : status?.tokenRevoked
+                    ? 'SESSION RÉVOQUÉE'
+                    : 'NON CONNECTÉ'}
+          </div>
+        </div>
+
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 ${
+            writeSummaryOk
+              ? 'bg-[#0e2019] border-emerald-500/50'
+              : writeSummaryPartial
+                ? 'bg-[#21190c] border-amber-500/55'
+                : status?.connected
+                  ? 'bg-[#211414] border-red-500/45'
+                  : 'bg-[#14141b] border-[#2d2618]'
+          }`}
+        >
+          <div className="text-[10px] font-bold tracking-wider uppercase text-gray-400">ACCÈS ÉCRITURE</div>
+          <div
+            className={`text-xs font-black mt-0.5 ${
+              writeSummaryOk
+                ? 'text-emerald-300'
+                : writeSummaryPartial
+                  ? 'text-amber-300'
+                  : status?.connected
+                    ? 'text-red-300'
+                    : 'text-gray-300'
+            }`}
+          >
+            {writeSummaryLabel}
+          </div>
+        </div>
+
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 ${
+            isRealVerifiedSync
+              ? 'bg-[#0e2019] border-emerald-500/50'
+              : syncResult?.syncStatus === 'UNVERIFIED' || (error && !syncResult)
+                ? 'bg-[#211414] border-red-500/45'
+                : syncResult?.syncStatus === 'NO_CHANGES'
+                  ? 'bg-[#1b180e] border-[#d4af37]/45'
+                  : 'bg-[#14141b] border-[#2d2618]'
+          }`}
+        >
+          <div className="text-[10px] font-bold tracking-wider uppercase text-gray-400">SYNCHRONISATION</div>
+          <div
+            className={`text-xs font-black mt-0.5 ${
+              isRealVerifiedSync
+                ? 'text-emerald-300'
+                : syncResult?.syncStatus === 'UNVERIFIED' || (error && !syncResult)
+                  ? 'text-red-300'
+                  : syncResult?.syncStatus === 'NO_CHANGES'
+                    ? 'text-[#f5d77f]'
+                    : 'text-gray-300'
+            }`}
+          >
+            {syncSummaryLabel}
+          </div>
+        </div>
+      </div>
+
+      {/* Alerte automatique de différence entre compte connecté et propriétaire */}
+      {hasOwnerMismatch && (
+        <div role="alert" className="bg-[#23190a] border border-amber-500/60 rounded-xl p-3.5 text-[11px] text-amber-100 space-y-2">
+          <div className="flex items-center gap-2 font-black text-amber-300">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>
+              Écart d’identité détecté : connecté en tant que @{connectedLogin}, propriétaire attendu @{expectedOwner}
+            </span>
+          </div>
+          <p className="text-gray-200 leading-relaxed">
+            {permissions?.ownerMismatchReason ||
+              `Les dépôts ${expectedOwner}/DRABO73 et ${expectedOwner}/DRABO73-ANDROID appartiennent à @${expectedOwner}.`}
+            {' '}Pour basculer de compte, cliquez sur <strong>« Connecter @{expectedOwner} »</strong>. Si votre navigateur reste connecté sur <code className="text-white">@{connectedLogin}</code>, déconnectez-vous d’abord sur{' '}
+            <a
+              href="https://github.com/logout"
+              target="_blank"
+              rel="noreferrer"
+              className="text-[#f5d77f] underline inline-flex items-center gap-0.5"
+            >
+              github.com/logout <ExternalLink className="w-3 h-3" />
+            </a>
+            .
+          </p>
+        </div>
+      )}
+
       {/* Configuration requise si GITHUB_CLIENT_ID / SECRET absents */}
       {!loadingStatus && status && !status.configured && (
         <div className="bg-[#1b160c] border border-amber-500/40 rounded-xl p-3.5 text-[11px] text-amber-100 space-y-2">
@@ -352,7 +660,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
             <span>Configuration OAuth GitHub requise (Settings &gt; Secrets)</span>
           </div>
           <p className="text-gray-300 leading-relaxed">
-            Pour ouvrir la vraie fenêtre officielle d’autorisation GitHub, créez une <strong>OAuth App</strong> sur{' '}
+            Créez une <strong>OAuth App</strong> sur{' '}
             <a
               href="https://github.com/settings/developers"
               target="_blank"
@@ -361,17 +669,18 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
             >
               github.com/settings/developers <ExternalLink className="w-3 h-3" />
             </a>{' '}
-            et renseignez <code className="text-white">GITHUB_CLIENT_ID</code> et <code className="text-white">GITHUB_CLIENT_SECRET</code> dans <strong>Settings &gt; Secrets</strong> (jamais dans le chat ni dans le code).
+            et renseignez <code className="text-white">GITHUB_CLIENT_ID</code> et{' '}
+            <code className="text-white">GITHUB_CLIENT_SECRET</code> dans <strong>Settings &gt; Secrets</strong>.
           </p>
         </div>
       )}
 
-      {/* URL exacte de callback envoyée à GitHub (toujours visible tant que non connecté) */}
+      {/* URL exacte de callback envoyée à GitHub */}
       {!loadingStatus && !status?.connected && effectiveCallbackUrl && (
         <div className="bg-[#111117] border border-[#302818] rounded-xl p-3 space-y-1.5 text-[10px]">
           <div className="flex items-center justify-between gap-2">
             <span className="text-gray-300 font-semibold">
-              Authorization callback URL exacte à copier dans GitHub (sans <code className="text-[#f5d77f]">/</code> final) :
+              Authorization callback URL exacte à enregistrer dans GitHub (sans <code className="text-[#f5d77f]">/</code> final) :
             </span>
             <button
               type="button"
@@ -388,7 +697,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         </div>
       )}
 
-      {/* Diagnostic non-secret des identifiants OAuth (espaces/guillemets détectés) */}
+      {/* Diagnostic non-secret des identifiants OAuth */}
       {!loadingStatus &&
         !status?.connected &&
         (status?.oauthDiagnostics?.clientIdHadNoise || status?.oauthDiagnostics?.clientSecretHadNoise) && (
@@ -422,85 +731,78 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         </div>
       )}
 
-      {/* Détails du dépôt vérifié + Bouton Synchroniser avec GitHub */}
+      {/* Détails des 2 dépôts + permissions réelles + boutons Sync */}
       {status?.connected && (
         <div className="space-y-3">
           {permissions && (
             <div className="bg-[#121218] border border-[#2d2618] rounded-xl px-3.5 py-2.5 text-[10px] flex flex-wrap items-center gap-x-4 gap-y-1.5">
               <span className={permissions.accountMatchesOwner ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
-                Compte : {permissions.login ? `@${permissions.login}` : 'Inconnu'} {permissions.accountMatchesOwner ? '(propriétaire vérifié)' : '(≠ arondrabo5-arch)'}
+                Identité /user : {permissions.login ? `@${permissions.login}` : 'Inconnue'}{' '}
+                {permissions.accountMatchesOwner ? '(propriétaire vérifié)' : `(≠ @${expectedOwner})`}
               </span>
-              {permissions.scopes.length === 0 && (repoInfo?.canPush || androidRepoInfo?.canPush) ? (
-                <span className="text-emerald-300">
-                  Permissions GitHub App (vérifiées via canPush)
+              {permissions.isFineGrainedOrAppToken ? (
+                <span className="text-gray-300">
+                  Type jeton : GitHub App / Fine-grained (droits lus par dépôt)
                 </span>
               ) : (
                 <>
                   <span className={permissions.hasRepoScope ? 'text-emerald-300' : 'text-red-300'}>
                     scope repo : {permissions.hasRepoScope ? 'OK' : 'Manquant'}
                   </span>
-                  <span className={permissions.hasWorkflowScope ? 'text-emerald-300' : 'text-red-300'}>
-                    scope workflow : {permissions.hasWorkflowScope ? 'OK' : 'Manquant (reconnecter)'}
+                  <span className={permissions.hasWorkflowScope ? 'text-emerald-300' : 'text-amber-300'}>
+                    scope workflow : {permissions.hasWorkflowScope ? 'OK' : 'Manquant'}
                   </span>
                 </>
               )}
             </div>
           )}
 
-          {repoInfo && (
-            <div className="bg-[#14141b] border border-[#2a2518] rounded-xl p-3.5 text-[11px] space-y-1.5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="font-bold text-white flex items-center gap-1.5">
-                  {repoInfo.exists ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+          {[repoInfo, androidRepoInfo]
+            .filter((item): item is GitHubRepoInfo => item !== null)
+            .map((info) => {
+              const permLabel = !info.exists
+                ? `INACCESSIBLE (${info.httpStatus ?? '404'})`
+                : info.canPush
+                  ? info.permissions?.admin
+                    ? 'AUTORISÉ (admin)'
+                    : info.permissions?.maintain
+                      ? 'AUTORISÉ (maintain)'
+                      : 'AUTORISÉ (push)'
+                  : 'REFUSÉ (lecture seule)';
+              return (
+                <div key={info.fullName} className="bg-[#14141b] border border-[#2a2518] rounded-xl p-3.5 text-[11px] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-bold text-white flex items-center gap-1.5">
+                      {info.exists && info.canPush ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+                      )}
+                      <span>{info.fullName}</span>
+                      <span className="text-[9px] font-mono text-[#f5d77f] bg-[#211c10] px-1.5 py-0.5 rounded border border-[#d4af37]/30">
+                        {info.branch}
+                      </span>
+                      <span className="text-[9px] text-gray-400">{info.private ? 'privé' : 'public'}</span>
+                    </span>
+                    <span className={`text-[10px] font-black ${info.exists && info.canPush ? 'text-emerald-300' : 'text-red-300'}`}>
+                      ACCÈS ÉCRITURE : {permLabel}
+                    </span>
+                  </div>
+                  {info.accessError && (
+                    <div className="text-[10px] text-amber-200/90">{info.accessError}</div>
                   )}
-                  <span>{repoInfo.fullName}</span>
-                  <span className="text-[9px] font-mono text-[#f5d77f] bg-[#211c10] px-1.5 py-0.5 rounded border border-[#d4af37]/30">
-                    {repoInfo.branch}
-                  </span>
-                </span>
-                <span className={`text-[10px] font-bold ${repoInfo.canPush ? 'text-emerald-300' : 'text-amber-300'}`}>
-                  Accès écriture : {repoInfo.canPush ? 'Autorisé' : 'Refusé'}
-                </span>
-              </div>
-              {repoInfo.headSha && (
-                <div className="text-[10px] text-gray-300 font-mono flex flex-wrap items-center gap-2">
-                  <span>HEAD actuel : <strong className="text-[#f5d77f]">{repoInfo.headSha.slice(0, 10)}</strong></span>
-                  {repoInfo.headDate && <span>• {repoInfo.headDate.replace('T', ' ').slice(0, 19)} UTC</span>}
-                  {repoInfo.headMessage && <span className="text-gray-400 truncate max-w-xs">• {repoInfo.headMessage}</span>}
-                </div>
-              )}
-            </div>
-          )}
-
-          {androidRepoInfo && (
-            <div className="bg-[#14141b] border border-[#2a2518] rounded-xl p-3.5 text-[11px] space-y-1.5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="font-bold text-white flex items-center gap-1.5">
-                  {androidRepoInfo.exists ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+                  {info.headSha && (
+                    <div className="text-[10px] text-gray-300 font-mono flex flex-wrap items-center gap-2">
+                      <span>
+                        HEAD vérifié : <strong className="text-[#f5d77f]">{info.headSha.slice(0, 10)}</strong>
+                      </span>
+                      {info.headDate && <span>• {info.headDate.replace('T', ' ').slice(0, 19)} UTC</span>}
+                      {info.headMessage && <span className="text-gray-400 truncate max-w-xs">• {info.headMessage}</span>}
+                    </div>
                   )}
-                  <span>{androidRepoInfo.fullName}</span>
-                  <span className="text-[9px] font-mono text-[#f5d77f] bg-[#211c10] px-1.5 py-0.5 rounded border border-[#d4af37]/30">
-                    {androidRepoInfo.branch}
-                  </span>
-                </span>
-                <span className={`text-[10px] font-bold ${androidRepoInfo.canPush ? 'text-emerald-300' : 'text-amber-300'}`}>
-                  Accès écriture : {androidRepoInfo.canPush ? 'Autorisé' : 'Refusé'}
-                </span>
-              </div>
-              {androidRepoInfo.headSha && (
-                <div className="text-[10px] text-gray-300 font-mono flex flex-wrap items-center gap-2">
-                  <span>HEAD actuel : <strong className="text-[#f5d77f]">{androidRepoInfo.headSha.slice(0, 10)}</strong></span>
-                  {androidRepoInfo.headDate && <span>• {androidRepoInfo.headDate.replace('T', ' ').slice(0, 19)} UTC</span>}
                 </div>
-              )}
-            </div>
-          )}
+              );
+            })}
 
           <div className="flex flex-col sm:flex-row gap-2.5">
             <input
@@ -513,7 +815,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
             <button
               type="button"
               onClick={() => void handleSync('DRABO73')}
-              disabled={syncingRepo !== null || (repoInfo !== null && (!repoInfo.exists || !repoInfo.canPush))}
+              disabled={syncingRepo !== null || !repoInfo || !repoInfo.exists || !repoInfo.canPush}
               className="flex items-center justify-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 disabled:opacity-50 text-black font-bold text-xs px-4 py-2.5 rounded-xl shadow-lg border border-[#fff2be]/40 shrink-0 transition-all"
             >
               {syncingRepo === 'DRABO73' ? <RefreshCw className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
@@ -522,7 +824,7 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
             <button
               type="button"
               onClick={() => void handleSync('DRABO73-ANDROID')}
-              disabled={syncingRepo !== null || (androidRepoInfo !== null && (!androidRepoInfo.exists || !androidRepoInfo.canPush))}
+              disabled={syncingRepo !== null || !androidRepoInfo || !androidRepoInfo.exists || !androidRepoInfo.canPush}
               className="flex items-center justify-center gap-2 bg-[#1a1710] hover:bg-[#262115] active:scale-95 disabled:opacity-50 text-[#f5d77f] font-bold text-xs px-4 py-2.5 rounded-xl border border-[#d4af37]/50 shrink-0 transition-all"
             >
               {syncingRepo === 'DRABO73-ANDROID' ? <RefreshCw className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
@@ -532,33 +834,103 @@ export function GitHubConnectPanel({ onStatusChange }: { onStatusChange?: (conne
         </div>
       )}
 
-      {/* Preuve réelle de synchronisation */}
+      {/* Preuve réelle de synchronisation (jamais "Synchronisation réussie" sans SHA vérifié en ligne) */}
       {syncResult && (
-        <div className="bg-[#0e2019] border border-emerald-500/45 rounded-xl p-3.5 text-[11px] text-emerald-100 space-y-1.5">
-          <div className="flex items-center gap-2 font-bold text-emerald-300">
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
+        <div
+          className={`rounded-xl p-3.5 text-[11px] space-y-1.5 border ${
+            isRealVerifiedSync
+              ? 'bg-[#0e2019] border-emerald-500/45 text-emerald-100'
+              : syncResult.syncStatus === 'NO_CHANGES'
+                ? 'bg-[#1b180e] border-[#d4af37]/45 text-amber-100'
+                : 'bg-[#2a1515] border-red-500/45 text-red-100'
+          }`}
+        >
+          <div className="flex items-center gap-2 font-bold">
+            {isRealVerifiedSync ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+            )}
             <span>
-              {syncResult.noChanges
-                ? 'Le dépôt GitHub est déjà identique à votre projet local.'
-                : syncResult.verified
-                  ? `Synchronisation vérifiée en ligne sur ${syncResult.repo} (${syncResult.branch})`
-                  : `Commit créé (${syncResult.commitSha.slice(0, 10)}) — vérification finale en attente`}
+              {isRealVerifiedSync
+                ? `Synchronisation réussie et vérifiée sur GitHub (${syncResult.repo}@${syncResult.branch})`
+                : syncResult.syncStatus === 'NO_CHANGES'
+                  ? 'Aucun nouveau commit créé : le dépôt GitHub est déjà identique aux fichiers locaux.'
+                  : `Synchronisation non vérifiée — ne pas considérer comme publiée (${syncResult.repo}@${syncResult.branch})`}
             </span>
           </div>
           <div className="text-[10px] font-mono text-gray-200 flex flex-wrap items-center gap-2">
-            <span>Commit : <strong className="text-[#f5d77f]">{syncResult.commitSha.slice(0, 10)}</strong></span>
-            <span>• Fichiers envoyés : <strong>{syncResult.filesUploaded}</strong> / {syncResult.filesScanned}</span>
+            <span>
+              SHA commit : <strong className="text-[#f5d77f]">{syncResult.commitSha}</strong>
+            </span>
+            <span>• Fichiers : <strong>{syncResult.filesUploaded}</strong> / {syncResult.filesScanned}</span>
+            <span>• Commit GitHub : <strong>{syncResult.commitExistsOnGitHub ? 'OUI' : 'NON'}</strong></span>
+            <span>• Ref main alignée : <strong>{syncResult.refMatchesCommit ? 'OUI' : 'NON'}</strong></span>
             <a
               href={syncResult.commitUrl}
               target="_blank"
               rel="noreferrer"
               className="text-[#f5d77f] underline inline-flex items-center gap-1"
             >
-              Voir le commit <ExternalLink className="w-3 h-3" />
+              Vérifier sur GitHub <ExternalLink className="w-3 h-3" />
             </a>
           </div>
         </div>
       )}
+
+      {/* Vérification réelle du déploiement Render en direct */}
+      <div className="bg-[#111118] border border-[#2d2618] rounded-xl p-3.5 text-[11px] space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-bold text-white">
+            <Server className="w-4 h-4 text-[#f5d77f]" />
+            <span>Déploiement Render en direct</span>
+            {renderStatus && (
+              <span
+                className={`text-[10px] font-black px-2 py-0.5 rounded border ${
+                  renderStatus.deployState === 'V2_2_LIVE'
+                    ? 'bg-emerald-950 text-emerald-300 border-emerald-500/50'
+                    : renderStatus.deployState === 'V2_1_OUTDATED'
+                      ? 'bg-amber-950 text-amber-300 border-amber-500/50'
+                      : 'bg-red-950 text-red-300 border-red-500/50'
+                }`}
+              >
+                {renderStatus.deployState === 'V2_2_LIVE'
+                  ? 'V2.2 ACTIVE'
+                  : renderStatus.deployState === 'V2_1_OUTDATED'
+                    ? 'V2.1 (V2.2 EN ATTENTE)'
+                    : renderStatus.deployState === 'UNREACHABLE'
+                      ? 'INJOIGNABLE'
+                      : 'REDÉPLOIEMENT / ERREUR'}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchRenderStatus()}
+            disabled={checkingRender}
+            className="flex items-center gap-1.5 bg-[#191922] hover:bg-[#23232e] text-[#f5d77f] font-bold text-[10px] px-2.5 py-1.5 rounded-lg border border-[#d4af37]/35 transition-all"
+          >
+            <RefreshCw className={`w-3 h-3 ${checkingRender ? 'animate-spin' : ''}`} />
+            <span>{checkingRender ? 'Vérification...' : 'Vérifier Render'}</span>
+          </button>
+        </div>
+        {renderStatus ? (
+          <div className="text-[10px] text-gray-300 space-y-1">
+            <div>{renderStatus.note}</div>
+            <div className="font-mono text-gray-400 flex flex-wrap gap-x-3 gap-y-0.5">
+              <span>/api/health : HTTP {renderStatus.healthHttpStatus ?? 'err'}</span>
+              <span>/api/lab/sources-status : HTTP {renderStatus.sourcesHttpStatus ?? 'err'}</span>
+              {renderStatus.liveVersion && <span>version : {renderStatus.liveVersion}</span>}
+              {renderStatus.matchesLoaded !== null && <span>matchs : {renderStatus.matchesLoaded}</span>}
+              <span>vérifié : {renderStatus.checkedAt.replace('T', ' ').slice(0, 19)} UTC</span>
+            </div>
+          </div>
+        ) : (
+          <div className="text-[10px] text-gray-400">
+            Aucun contrôle Render effectué pour le moment.
+          </div>
+        )}
+      </div>
     </div>
   );
 }

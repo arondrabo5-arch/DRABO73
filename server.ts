@@ -18,6 +18,12 @@ import {
   type RealXgInput,
 } from './services/multiEngineLab.ts';
 import {
+  fetchRealOddsForMatch,
+  fetchRealXgForMatch,
+  getLabSourcesConfigSnapshot,
+  type LabDataSourcesStatus,
+} from './services/externalLabSources.ts';
+import {
   VIP_COUPON_ENGINE_VERSION,
   MAX_AUTO_COUPON_MATCHES,
   buildStrengthenedVipCoupons,
@@ -40,6 +46,7 @@ import {
   renderOAuthCallbackHtml,
   sanitizeOAuthEnvValue,
   saveSessionToken,
+  updateSessionUser,
 } from './server/oauthHelpers.ts';
 import {
   ALLOWED_SYNC_REPOS,
@@ -47,6 +54,8 @@ import {
   DEFAULT_GITHUB_BRANCH,
   DEFAULT_GITHUB_OWNER,
   DEFAULT_GITHUB_REPO,
+  RENDER_LIVE_BASE_URL,
+  checkRenderLiveStatus,
   fetchGitHubAuthDiagnostics,
   fetchGitHubRepo,
   fetchGitHubUser,
@@ -537,9 +546,11 @@ app.use('/api/analyses/screenshot', express.json({ limit: '10mb' }));
 app.use(express.json({ limit: '2mb' }));
 app.use(cookieParser());
 
-// Garantir JSON + Cache-Control: no-store sur TOUTES les routes /api/* (anti-cache proxy & anti-HTML)
+// Garantir JSON + Cache-Control: no-store + en-têtes de sécurité sur TOUTES les routes /api/* (sans X-Frame-Options pour compatibilité iframe)
 app.use('/api', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   res.type('application/json; charset=utf-8');
   next();
 });
@@ -1720,8 +1731,8 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
       source: req.query.xgSource,
     });
     const monteCarloSimsRaw = Number(req.query.sims);
-    const monteCarloSims = Number.isFinite(monteCarloSimsRaw) && monteCarloSimsRaw >= 1000
-      ? Math.min(20000, Math.round(monteCarloSimsRaw))
+    const monteCarloSims = Number.isFinite(monteCarloSimsRaw) && monteCarloSimsRaw >= 10000
+      ? Math.min(25000, Math.round(monteCarloSimsRaw))
       : 10000;
 
     const hist = await collectFinishedMatchesForLab({
@@ -1737,6 +1748,77 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
       });
     }
 
+    // 1. Récupération H2H officiel via football-data.org v4 /matches/:id/head2head (cache & cooldown partagés)
+    let officialH2hMatches: any[] = [];
+    let h2hSourceSummary: LabDataSourcesStatus['h2h'] = {
+      status: 'INDISPONIBLE',
+      provider: 'football-data.org v4 (/head2head)',
+      fetchedFromApi: false,
+      officialMatchesAdded: 0,
+      reason: 'Endpoint /head2head non disponible (utilisation du seul historique chargé).',
+    };
+    try {
+      const h2hRes: any = await footballService.getMatchHeadToHead(matchId);
+      if (h2hRes?.status === 'OK' && Array.isArray(h2hRes.head2head?.matches)) {
+        officialH2hMatches = h2hRes.head2head.matches;
+        h2hSourceSummary = {
+          status: officialH2hMatches.length >= 4 ? 'DISPONIBLE' : officialH2hMatches.length >= 1 ? 'PARTIEL' : 'INDISPONIBLE',
+          provider: 'football-data.org v4 (/head2head)',
+          fetchedFromApi: true,
+          officialMatchesAdded: officialH2hMatches.length,
+          reason: officialH2hMatches.length > 0
+            ? `${officialH2hMatches.length} confrontation(s) officielle(s) récupérée(s).`
+            : 'Aucune confrontation antérieure officielle retournée par football-data.org v4.',
+        };
+      } else if (h2hRes?.error) {
+        h2hSourceSummary.reason = h2hRes.message || `H2H officiel indisponible (${h2hRes.error}).`;
+      }
+    } catch (h2hErr: any) {
+      h2hSourceSummary.reason = `H2H officiel inaccessible (${h2hErr?.message || 'erreur réseau'}).`;
+    }
+
+    // 2. Récupération auto xG réels (API-Football v3 expected_goals) uniquement si non fournis manuellement
+    const autoXgRes = realXg
+      ? {
+          ok: true,
+          status: ((realXg.matchesSample ?? 8) >= 5 ? 'DISPONIBLE' : 'PARTIEL') as 'DISPONIBLE' | 'PARTIEL',
+          provider: realXg.source || 'Saisie vérifiée',
+          envVar: 'MANUAL',
+          configured: true,
+          xg: realXg,
+          homeFixturesWithXg: realXg.matchesSample ?? 0,
+          awayFixturesWithXg: realXg.matchesSample ?? 0,
+          reason: `xG réels fournis (${realXg.source || 'saisie manuelle'}).`,
+          fromCache: false,
+        }
+      : await fetchRealXgForMatch({
+          homeTeamName: match.homeTeam?.name || '',
+          awayTeamName: match.awayTeam?.name || '',
+          bypassCache,
+        });
+
+    // 3. Récupération auto cotes bookmakers réelles (The Odds API v4) uniquement si non fournies manuellement
+    const autoOddsRes = realOdds
+      ? {
+          ok: true,
+          status: 'DISPONIBLE' as const,
+          provider: realOdds.bookmaker || 'Saisie vérifiée',
+          envVar: 'MANUAL',
+          configured: true,
+          odds: realOdds,
+          bookmakersCount: 1,
+          reason: `Cotes réelles fournies (${realOdds.bookmaker || 'saisie manuelle'}).`,
+          capturedAtUtc: realOdds.capturedAtUtc || null,
+          fromCache: false,
+        }
+      : await fetchRealOddsForMatch({
+          homeTeamName: match.homeTeam?.name || '',
+          awayTeamName: match.awayTeam?.name || '',
+          competitionCode: match.competition?.code || null,
+          utcDate: match.utcDate || null,
+          bypassCache,
+        });
+
     const lab = runSevenEngineLabAnalysis({
       match: {
         id: Number(match.id),
@@ -1746,16 +1828,27 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
         awayTeam: { id: match.awayTeam?.id ? Number(match.awayTeam.id) : null, name: match.awayTeam?.name || '' },
       },
       finishedHistory: hist.matches,
-      realOdds,
-      realXg,
+      officialH2hMatches,
+      h2hSourceLabel: h2hSourceSummary.fetchedFromApi ? 'football-data.org v4 /head2head' : 'Historique officiel football-data.org V4',
+      realOdds: autoOddsRes.odds,
+      realXg: autoXgRes.xg,
       monteCarloSims,
     });
+
+    const { xg: _xgOmit, ...xgStatus } = autoXgRes;
+    const { odds: _oddsOmit, ...oddsStatus } = autoOddsRes;
+    const dataSourcesStatus: LabDataSourcesStatus = {
+      h2h: h2hSourceSummary,
+      xg: xgStatus,
+      odds: oddsStatus,
+    };
 
     return res.json({
       status: 'OK',
       success: true,
       dataSource: 'football-data.org v4',
       finishedHistoryUsedCount: hist.matches.length,
+      dataSourcesStatus,
       lab,
     });
   } catch (err: any) {
@@ -1780,8 +1873,8 @@ app.post('/api/lab/analyze', async (req, res) => {
     const realOdds = parseOptionalRealOdds(body.realOdds);
     const realXg = parseOptionalRealXg(body.realXg);
     const monteCarloSimsRaw = Number(body.monteCarloSims);
-    const monteCarloSims = Number.isFinite(monteCarloSimsRaw) && monteCarloSimsRaw >= 1000
-      ? Math.min(20000, Math.round(monteCarloSimsRaw))
+    const monteCarloSims = Number.isFinite(monteCarloSimsRaw) && monteCarloSimsRaw >= 10000
+      ? Math.min(25000, Math.round(monteCarloSimsRaw))
       : 10000;
     const bypassCache = Boolean(body.refresh);
 
@@ -1896,19 +1989,105 @@ app.post('/api/lab/analyze', async (req, res) => {
       });
     }
 
+    // 1. Récupération H2H officiel si matchId officiel présent
+    let officialH2hMatches: any[] = [];
+    let h2hSourceSummary: LabDataSourcesStatus['h2h'] = {
+      status: extraMatches.length > 0 ? 'PARTIEL' : 'INDISPONIBLE',
+      provider: matchPayload.id ? 'football-data.org v4 (/head2head)' : 'Historique officiel football-data.org V4',
+      fetchedFromApi: false,
+      officialMatchesAdded: 0,
+      reason: matchPayload.id
+        ? 'Endpoint /head2head non appelé.'
+        : 'Duel personnalisé sans matchId officiel (seul l’historique chargé est exploité).',
+    };
+    if (matchPayload.id) {
+      try {
+        const h2hRes: any = await footballService.getMatchHeadToHead(String(matchPayload.id));
+        if (h2hRes?.status === 'OK' && Array.isArray(h2hRes.head2head?.matches)) {
+          officialH2hMatches = h2hRes.head2head.matches;
+          h2hSourceSummary = {
+            status: officialH2hMatches.length >= 4 ? 'DISPONIBLE' : officialH2hMatches.length >= 1 ? 'PARTIEL' : 'INDISPONIBLE',
+            provider: 'football-data.org v4 (/head2head)',
+            fetchedFromApi: true,
+            officialMatchesAdded: officialH2hMatches.length,
+            reason: officialH2hMatches.length > 0
+              ? `${officialH2hMatches.length} confrontation(s) officielle(s) récupérée(s).`
+              : 'Aucune confrontation antérieure officielle retournée.',
+          };
+        } else if (h2hRes?.error) {
+          h2hSourceSummary.reason = h2hRes.message || `H2H officiel indisponible (${h2hRes.error}).`;
+        }
+      } catch (h2hErr: any) {
+        h2hSourceSummary.reason = `H2H officiel inaccessible (${h2hErr?.message || 'erreur réseau'}).`;
+      }
+    }
+
+    // 2. Récupération auto xG réels (si non fournis manuellement)
+    const autoXgRes = realXg
+      ? {
+          ok: true,
+          status: ((realXg.matchesSample ?? 8) >= 5 ? 'DISPONIBLE' : 'PARTIEL') as 'DISPONIBLE' | 'PARTIEL',
+          provider: realXg.source || 'Saisie vérifiée',
+          envVar: 'MANUAL',
+          configured: true,
+          xg: realXg,
+          homeFixturesWithXg: realXg.matchesSample ?? 0,
+          awayFixturesWithXg: realXg.matchesSample ?? 0,
+          reason: `xG réels fournis (${realXg.source || 'saisie manuelle'}).`,
+          fromCache: false,
+        }
+      : await fetchRealXgForMatch({
+          homeTeamName: matchPayload.homeTeam.name,
+          awayTeamName: matchPayload.awayTeam.name,
+          bypassCache,
+        });
+
+    // 3. Récupération auto cotes bookmakers réelles (si non fournies manuellement)
+    const autoOddsRes = realOdds
+      ? {
+          ok: true,
+          status: 'DISPONIBLE' as const,
+          provider: realOdds.bookmaker || 'Saisie vérifiée',
+          envVar: 'MANUAL',
+          configured: true,
+          odds: realOdds,
+          bookmakersCount: 1,
+          reason: `Cotes réelles fournies (${realOdds.bookmaker || 'saisie manuelle'}).`,
+          capturedAtUtc: realOdds.capturedAtUtc || null,
+          fromCache: false,
+        }
+      : await fetchRealOddsForMatch({
+          homeTeamName: matchPayload.homeTeam.name,
+          awayTeamName: matchPayload.awayTeam.name,
+          competitionCode: matchPayload.competition?.code || null,
+          utcDate: matchPayload.utcDate || null,
+          bypassCache,
+        });
+
     const lab = runSevenEngineLabAnalysis({
       match: matchPayload,
       finishedHistory: hist.matches,
-      realOdds,
-      realXg,
+      officialH2hMatches,
+      h2hSourceLabel: h2hSourceSummary.fetchedFromApi ? 'football-data.org v4 /head2head' : 'Historique officiel football-data.org V4',
+      realOdds: autoOddsRes.odds,
+      realXg: autoXgRes.xg,
       monteCarloSims,
     });
+
+    const { xg: _xgOmit, ...xgStatus } = autoXgRes;
+    const { odds: _oddsOmit, ...oddsStatus } = autoOddsRes;
+    const dataSourcesStatus: LabDataSourcesStatus = {
+      h2h: h2hSourceSummary,
+      xg: xgStatus,
+      odds: oddsStatus,
+    };
 
     return res.json({
       status: 'OK',
       success: true,
       dataSource: 'football-data.org v4',
       finishedHistoryUsedCount: hist.matches.length,
+      dataSourcesStatus,
       lab,
     });
   } catch (err: any) {
@@ -1919,6 +2098,19 @@ app.post('/api/lab/analyze', async (req, res) => {
       message: err?.message || 'Erreur interne Laboratoire VIP.',
     });
   }
+});
+
+/**
+ * GET /api/lab/sources-status
+ * État transparent des connecteurs externes réels du Laboratoire VIP (aucun secret exposé).
+ */
+app.get('/api/lab/sources-status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({
+    status: 'OK',
+    success: true,
+    sources: getLabSourcesConfigSnapshot(),
+  });
 });
 
 /**
@@ -3576,6 +3768,14 @@ app.get('/api/vip/payment-methods', (_req, res) => {
         beneficiary: OFFICIAL_PAYMENT_BENEFICIARY,
         active: true,
       },
+      {
+        id: 'MOOV_MONEY',
+        label: 'Moov Money',
+        phone: OFFICIAL_RECEIVING_PHONE_DISPLAY,
+        phoneDigits: OWNER_WALLET_PHONE,
+        beneficiary: OFFICIAL_PAYMENT_BENEFICIARY,
+        active: true,
+      },
     ],
     plans: [
       { id: '7_DAYS', label: 'Pass 7 Jours', durationDays: 7, priceFCFA: 5000 },
@@ -4143,7 +4343,10 @@ const OAUTH_STATE_COOKIE_BASE = {
   path: '/auth/callback',
 };
 
-function prepareGitHubAuthUrl(res: express.Response): { ok: true; url: string } | { ok: false } {
+function prepareGitHubAuthUrl(
+  res: express.Response,
+  options: { targetOwner?: boolean; switchAccount?: boolean } = {},
+): { ok: true; url: string; targetOwnerLogin: string | null } | { ok: false } {
   const clientId = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_ID']).value;
   if (!clientId) {
     res.status(500).json({
@@ -4164,17 +4367,41 @@ function prepareGitHubAuthUrl(res: express.Response): { ok: true; url: string } 
     state,
     allow_signup: 'false',
   });
-  return { ok: true, url: `${GITHUB_OAUTH_AUTHORIZE_URL}?${params.toString()}` };
+  const targetOwnerLogin = options.targetOwner ? DEFAULT_GITHUB_OWNER : null;
+  if (targetOwnerLogin) {
+    // Suggère explicitement le compte propriétaire @arondrabo5-arch à GitHub
+    params.set('login', targetOwnerLogin);
+  }
+  if (options.switchAccount || options.targetOwner) {
+    params.set('prompt', 'select_account');
+  }
+  return {
+    ok: true,
+    url: `${GITHUB_OAUTH_AUTHORIZE_URL}?${params.toString()}`,
+    targetOwnerLogin,
+  };
 }
 
-app.get('/api/auth/url', (_req, res) => {
-  const prepared = prepareGitHubAuthUrl(res);
+app.get('/api/auth/url', (req, res) => {
+  const targetOwner =
+    req.query['target'] === 'owner' ||
+    req.query['login'] === DEFAULT_GITHUB_OWNER ||
+    req.query['owner'] === '1';
+  const switchAccount = req.query['switch'] === '1' || req.query['prompt'] === 'select_account';
+  const prepared = prepareGitHubAuthUrl(res, { targetOwner, switchAccount });
   if (!prepared.ok) return;
-  res.json({ url: prepared.url });
+  res.json({
+    url: prepared.url,
+    expectedOwner: DEFAULT_GITHUB_OWNER,
+    targetOwnerLogin: prepared.targetOwnerLogin,
+    githubLogoutUrl: 'https://github.com/logout',
+  });
 });
 
-app.get('/auth/github', (_req, res) => {
-  const prepared = prepareGitHubAuthUrl(res);
+app.get('/auth/github', (req, res) => {
+  const targetOwner = req.query['target'] === 'owner' || req.query['owner'] === '1';
+  const switchAccount = req.query['switch'] === '1';
+  const prepared = prepareGitHubAuthUrl(res, { targetOwner, switchAccount });
   if (!prepared.ok) return;
   res.redirect(302, prepared.url);
 });
@@ -4285,16 +4512,53 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
   }
 });
 
-app.get('/api/auth/status', (req, res) => {
+app.get('/api/auth/status', async (req, res) => {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-  const session = getSession(sid);
+  let session = getSession(sid);
+  let tokenRevoked = false;
+  let liveIdentityVerified = false;
+  const shouldRefresh = req.query['refresh'] === '1';
+
+  if (session?.accessToken && (shouldRefresh || !session.user?.login)) {
+    try {
+      const diag = await fetchGitHubAuthDiagnostics(session.accessToken);
+      if (diag.httpStatus === 401) {
+        deleteSessionToken(sid);
+        res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_BASE);
+        session = null;
+        tokenRevoked = true;
+      } else if (diag.tokenValid && diag.login) {
+        const freshUser = {
+          login: diag.login,
+          name: diag.name,
+          avatarUrl: diag.avatarUrl,
+          htmlUrl: diag.htmlUrl,
+        };
+        updateSessionUser(sid, freshUser);
+        session = { ...session, user: freshUser };
+        liveIdentityVerified = true;
+      }
+    } catch {
+      // Ne supprime pas une session valide en cas d'erreur réseau passagère
+    }
+  }
+
   const clientIdMeta = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_ID']);
   const clientSecretMeta = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_SECRET']);
   const configured = Boolean(clientIdMeta.value && clientSecretMeta.value);
+  const connectedLogin = session?.user?.login ?? null;
+  const accountMatchesOwner = Boolean(
+    connectedLogin && connectedLogin.toLowerCase() === DEFAULT_GITHUB_OWNER.toLowerCase(),
+  );
+
   res.json({
     configured,
     connected: Boolean(session?.accessToken),
+    tokenRevoked,
+    liveIdentityVerified,
     user: session?.user ?? null,
+    expectedOwner: DEFAULT_GITHUB_OWNER,
+    accountMatchesOwner,
     targetRepo: `${DEFAULT_GITHUB_OWNER}/${DEFAULT_GITHUB_REPO}`,
     targetRepos: [
       `${DEFAULT_GITHUB_OWNER}/${DEFAULT_GITHUB_REPO}`,
@@ -4303,6 +4567,7 @@ app.get('/api/auth/status', (req, res) => {
     branch: DEFAULT_GITHUB_BRANCH,
     scopes: GITHUB_OAUTH_SCOPE,
     redirectUri: getRedirectUri('/auth/callback'),
+    renderBaseUrl: RENDER_LIVE_BASE_URL,
     oauthDiagnostics: {
       clientIdPresent: Boolean(clientIdMeta.value),
       clientIdLength: clientIdMeta.value.length,
@@ -4330,7 +4595,7 @@ app.get('/api/github/repo', async (req, res) => {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const session = getSession(sid);
   if (!session?.accessToken) {
-    res.status(401).json({ error: 'GitHub non connecté. Cliquez sur « Connecter GitHub ».' });
+    res.status(401).json({ error: 'GitHub non connecté. Cliquez sur « Connecter @arondrabo5-arch ».' });
     return;
   }
   try {
@@ -4349,20 +4614,46 @@ app.get('/api/github/repo', async (req, res) => {
       ),
       fetchGitHubAuthDiagnostics(session.accessToken),
     ]);
+
+    if (permissions.httpStatus === 401 || !permissions.tokenValid) {
+      deleteSessionToken(sid);
+      res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_BASE);
+      res.status(401).json({
+        error: permissions.error || 'Jeton OAuth GitHub révoqué ou expiré. Reconnectez @arondrabo5-arch.',
+        tokenRevoked: true,
+      });
+      return;
+    }
+
+    if (permissions.login) {
+      updateSessionUser(sid, {
+        login: permissions.login,
+        name: permissions.name,
+        avatarUrl: permissions.avatarUrl,
+        htmlUrl: permissions.htmlUrl,
+      });
+    }
+
+    const scopeAllowsRepo = (repoItem: typeof primaryRepo) => {
+      if (permissions.isFineGrainedOrAppToken) return true;
+      return repoItem.private
+        ? permissions.hasRepoScope
+        : permissions.hasRepoScope || permissions.hasPublicRepoScope;
+    };
+
     const writeReady = Boolean(
-      primaryRepo.exists &&
-        primaryRepo.canPush &&
-        permissions.hasRepoScope &&
-        permissions.hasWorkflowScope,
+      primaryRepo.exists && primaryRepo.canPush && scopeAllowsRepo(primaryRepo),
     );
     const androidWriteReady = Boolean(
-      androidRepo.exists &&
-        androidRepo.canPush &&
-        permissions.hasRepoScope &&
-        permissions.hasWorkflowScope,
+      androidRepo.exists && androidRepo.canPush && scopeAllowsRepo(androidRepo),
     );
+
     res.json({
       ok: true,
+      expectedOwner: DEFAULT_GITHUB_OWNER,
+      connectedLogin: permissions.login,
+      accountMatchesOwner: permissions.accountMatchesOwner,
+      ownerMismatchReason: permissions.ownerMismatchReason,
       repo: primaryRepo,
       repos: {
         serverWeb: primaryRepo,
@@ -4375,7 +4666,19 @@ app.get('/api/github/repo', async (req, res) => {
       },
     });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur lecture du dépôt GitHub.' });
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur lecture des dépôts GitHub.' });
+  }
+});
+
+app.get('/api/github/render-status', async (_req, res) => {
+  try {
+    const status = await checkRenderLiveStatus();
+    res.json({ ok: true, render: status });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Impossible de vérifier le déploiement Render.',
+    });
   }
 });
 
@@ -4387,7 +4690,14 @@ app.post('/api/github/sync', async (req, res) => {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const session = getSession(sid);
   if (!session?.accessToken) {
-    res.status(401).json({ error: 'GitHub non connecté. Cliquez sur « Connecter GitHub ».' });
+    res.status(401).json({
+      ok: false,
+      syncStatus: 'FAILED',
+      verified: false,
+      verifiedOnGitHub: false,
+      commitCreated: false,
+      error: 'GitHub non connecté. Cliquez sur « Connecter @arondrabo5-arch ».',
+    });
     return;
   }
   const requestedRepo =
@@ -4396,6 +4706,11 @@ app.post('/api/github/sync', async (req, res) => {
       : DEFAULT_GITHUB_REPO;
   if (!ALLOWED_SYNC_REPOS.has(requestedRepo)) {
     res.status(400).json({
+      ok: false,
+      syncStatus: 'FAILED',
+      verified: false,
+      verifiedOnGitHub: false,
+      commitCreated: false,
       error: `Dépôt non autorisé (${requestedRepo}). Dépôts autorisés : DRABO73, DRABO73-ANDROID.`,
     });
     return;
@@ -4405,8 +4720,8 @@ app.post('/api/github/sync', async (req, res) => {
     typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
       ? req.body.commitMessage.trim().slice(0, 200)
       : isAndroidRepo
-        ? 'DRABO73-ANDROID V4.0.7 — 69 fichiers (versionCode 17), réveil Render Free, délais adaptés, Handicap & 1H'
-        : 'DRABO73 V4.0.7 — Réveil Render Free, préchauffage cache, délais progressifs, Handicap & 13 compétitions';
+        ? 'DRABO73-ANDROID V4.0.7 — Laboratoire VIP V2.2, 69 fichiers (versionCode 17), correctifs Kotlin'
+        : 'DRABO73 V4.0.7 — Laboratoire VIP V2.2 (sources réelles, divergence, backtests, 10k MC)';
   try {
     const result = await syncProjectToGitHub(session.accessToken, {
       owner: DEFAULT_GITHUB_OWNER,
@@ -4416,9 +4731,29 @@ app.post('/api/github/sync', async (req, res) => {
       commitMessage,
       rootDir: __dirname,
     });
-    res.json(result);
+    // Si un nouveau commit a été créé mais n'est pas confirmé en ligne sur GitHub,
+    // retourne 409 (évite 502/503/504 interceptés par le proxy) avec ok=false.
+    if (!result.ok || result.syncStatus === 'UNVERIFIED') {
+      res.status(409).json(result);
+      return;
+    }
+    const renderCheck =
+      !isAndroidRepo && result.syncStatus === 'VERIFIED'
+        ? await checkRenderLiveStatus().catch(() => null)
+        : null;
+    res.json({
+      ...result,
+      ...(renderCheck ? { renderCheck } : {}),
+    });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Échec de la synchronisation GitHub.' });
+    res.status(500).json({
+      ok: false,
+      syncStatus: 'FAILED',
+      verified: false,
+      verifiedOnGitHub: false,
+      commitCreated: false,
+      error: err instanceof Error ? err.message : 'Échec de la synchronisation GitHub.',
+    });
   }
 });
 

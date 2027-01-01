@@ -139,7 +139,7 @@ console.log('PASS 2: ρ adaptatif s’annule proprement sur les matchs très ouv
 const fbSrc = fs.readFileSync('services/footballService.ts', 'utf8');
 const fnIdx = fbSrc.indexOf('async function fetchTeamLast5FinishedMatches');
 assert.ok(fnIdx > 0, 'fetchTeamLast5FinishedMatches missing');
-const fnBody = fbSrc.slice(fnIdx, fnIdx + 4500);
+const fnBody = fbSrc.slice(fnIdx, fnIdx + 7500);
 assert.ok(fnBody.includes('.slice(0, 10)'), 'fetchTeamLast5FinishedMatches must keep up to 10 finished matches');
 assert.ok(!fnBody.includes('.slice(0, 5)'), 'fetchTeamLast5FinishedMatches must not truncate at 5');
 

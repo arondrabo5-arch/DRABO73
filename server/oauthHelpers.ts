@@ -169,6 +169,16 @@ export function getSessionToken(sessionId: string | undefined): string | null {
   return getSession(sessionId)?.accessToken ?? null;
 }
 
+export function updateSessionUser(
+  sessionId: string | undefined,
+  user: GitHubUserProfile | null,
+): void {
+  if (!sessionId) return;
+  const entry = sessions.get(sessionId);
+  if (!entry) return;
+  entry.user = user;
+}
+
 export function deleteSessionToken(sessionId: string | undefined): void {
   if (sessionId) sessions.delete(sessionId);
 }

@@ -132,6 +132,9 @@ assert.ok(resWithExt.comparator.jensenShannonDivergence !== null && resWithExt.c
 assert.equal(resWithExt.combinedReport.isProbability, false, 'Confidence score must declare isProbability: false');
 assert.equal(resWithExt.combinedReport.coherentTop10Scores.length, 10, 'Combined report must output Top 10 coherent scores');
 assert.ok(resWithExt.h2hRecords.length > 0, 'H2H must return real mutual finished matches');
+assert.ok(Math.abs(resWithExt.combinedReport.mathAudit.weightsSumPct - 100) <= 0.3, `Weights sum must be ~100%, got ${resWithExt.combinedReport.mathAudit.weightsSumPct}`);
+assert.ok(resWithExt.combinedReport.mathAudit.sumCheck1N2Pct !== null && Math.abs(resWithExt.combinedReport.mathAudit.sumCheck1N2Pct - 100) <= 0.2, 'mathAudit 1N2 sum must be ~100%');
+assert.equal(resWithExt.combinedReport.confidenceBreakdown.totalScore, resWithExt.combinedReport.independentConfidenceScore, 'confidenceBreakdown.totalScore must match independentConfidenceScore');
 
 // Test 5: ML refuse honnêtement quand < 25 matchs exploitables & refus sur 0 données
 const resTiny = runSevenEngineLabAnalysis({
@@ -177,6 +180,10 @@ if (realMatches.length >= 20) {
   assert.ok(bt.dynamicWeightsSnapshot.length > 0, 'Dynamic weights snapshot must be populated');
   assert.ok(bt.dynamicWeightsSnapshot.every((w) => w.method === 'SIMPLEX_LOGLOSS' || w.method === 'FALLBACK_CONSERVATIVE'), 'Every weight must state its optimization method');
   assert.ok(Object.keys(bt.correlationMatrix).length >= 2, 'Correlation matrix must be populated');
+  assert.ok(bt.dataPeriod.fromUtc && bt.dataPeriod.toUtc && Number.isFinite(Date.parse(bt.dataPeriod.fromUtc)) && Number.isFinite(Date.parse(bt.dataPeriod.toUtc)), 'dataPeriod must have valid ISO dates');
+  assert.equal(bt.roiSummary.status, 'INDISPONIBLE_SANS_COTES_REELLES', 'ROI must honestly report INDISPONIBLE without real bookmaker odds');
+  assert.equal(bt.roiSummary.roiPct, null, 'ROI pct must be strictly null without real odds');
+  assert.equal(bt.calibrationBins.length, 5, 'Must output 5 reliability calibration bins');
 
   // Test 8: Échantillon insuffisant (< 40) => superiorityClaimAllowed STRICTEMENT false
   const btSmall = runMultiEngineBacktest(realMatches.slice(0, 30), { maxTargets: 25, monteCarloSims: 1000 });
