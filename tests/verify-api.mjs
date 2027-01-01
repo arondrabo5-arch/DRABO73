@@ -79,7 +79,18 @@ const assertAdminLifetimePayload = (payload, label) => {
   assert.equal(payload.ownerPrivileges?.allFootballDataV4Competitions, true, `${label}: priv.allFootballDataV4Competitions`);
 };
 
+async function verifyFifaPaginationSource() {
+  const panelPath = path.join(ROOT_DIR, 'src', 'components', 'FifaEsportsPanel.tsx');
+  const panel = fs.readFileSync(panelPath, 'utf8');
+  assert.match(panel, /page=\$\{requestedPage\}/, 'FIFA: la page PandaScore doit être demandée explicitement');
+  assert.match(panel, /incoming\.length === 10/, 'FIFA: détecter une page complète avant de proposer la suite');
+  assert.match(panel, /180_000/, 'FIFA: actualisation automatique toutes les 3 minutes');
+  assert.match(panel, /Charger les 10 rencontres suivantes/, 'FIFA: proposer le chargement progressif');
+  assert.match(panel, /new Set\(previous\.map/, 'FIFA: éviter les doublons entre pages');
+}
+
 async function runTests() {
+  await verifyFifaPaginationSource();
   for (const dir of [TEST_DATA_DIR, ENV_DATA_DIR, TOKEN_DATA_DIR]) {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
