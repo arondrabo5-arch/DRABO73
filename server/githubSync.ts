@@ -609,8 +609,8 @@ export async function syncProjectToGitHub(
   const syncMode = options.mode || (repo === DEFAULT_GITHUB_ANDROID_REPO ? 'android' : 'server-web');
   const defaultMsg =
     syncMode === 'android'
-      ? 'DRABO73-ANDROID V4.0.7 — Laboratoire VIP V2.2, 69 fichiers (versionCode 17), correctifs Kotlin'
-      : 'DRABO73 V4.0.7 — Laboratoire VIP V2.2 (sources réelles, divergence, backtests, 10k MC)';
+      ? 'DRABO73-ANDROID V4.0.7 (versionCode 17) — 80 fichiers, Renseignements Équipes & Scores Exacts Réels'
+      : 'DRABO73 V4.0.7 — Renseignements Équipes & Scores Exacts Réels (Direct, MT, Top 10, Comparaison)';
   const commitMessage = (options.commitMessage || defaultMsg).trim().slice(0, 200);
 
   // 1. Vérifie l'identité OAuth réelle avant toute écriture

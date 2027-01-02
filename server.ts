@@ -11,6 +11,7 @@ import * as footballService from './services/footballService.ts';
 import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import * as burkinaFasoService from './services/burkinaFasoService.ts';
 import * as teamIntelService from './services/teamIntelligenceService.ts';
+import * as exactScoresService from './services/exactScoresService.ts';
 import { extractMatchFromScreenshot, getScreenshotOcrStatus } from './server/screenshotAnalyzer.ts';
 import {
   LAB_ENGINE_VERSION,
@@ -927,6 +928,11 @@ app.get('/api/health', (_req, res) => {
       '/api/team-intel/manual/h2h',
       '/api/team-intel/team/:teamId',
       '/api/team-intel/compare',
+      '/api/exact-scores/board',
+      '/api/exact-scores/history',
+      '/api/exact-scores/match/:matchId',
+      '/api/exact-scores/comparisons',
+      '/api/exact-scores/track/:matchId',
       '/api/owner/access',
       '/api/owner/verify',
       '/api/vip/owner-status',
@@ -4193,6 +4199,395 @@ app.get('/api/team-intel/compare', async (req, res) => {
     });
   }
 });
+
+// =============================================================================
+// MODULE « SCORES EXACTS RÉELS » (Direct • Mi-temps • Finaux • Prédictions • Comparaison)
+// =============================================================================
+
+function mapMatchToExactScoreItem(m: any) {
+  const matchId = String(m?.id ?? '').trim();
+  const fullTime = exactScoresService.normalizeScorePair(m?.score?.fullTime);
+  const halfTime = exactScoresService.normalizeScorePair(m?.score?.halfTime);
+  const tracked = exactScoresService.getTrackedPrediction(matchId);
+  const status = String(m?.status || 'UNKNOWN').toUpperCase();
+  const isLive = exactScoresService.isLiveMatchStatus(status);
+  const isFinished = exactScoresService.isFinishedMatchStatus(status);
+
+  return {
+    matchId,
+    utcDate: m?.utcDate || null,
+    ouagaDateKey: m?.ouagaDateKey || null,
+    kickoffTimeOuaga: m?.kickoffTimeOuaga || null,
+    status,
+    isLive,
+    isFinished,
+    competitionCode: m?.competition?.code || null,
+    competitionName: m?.competition?.name || null,
+    competitionEmblem: m?.competition?.emblem || null,
+    homeTeam: {
+      id: m?.homeTeam?.id ?? null,
+      name: m?.homeTeam?.name || 'INDISPONIBLE',
+      shortName: m?.homeTeam?.shortName || null,
+      crest: m?.homeTeam?.crest || null,
+    },
+    awayTeam: {
+      id: m?.awayTeam?.id ?? null,
+      name: m?.awayTeam?.name || 'INDISPONIBLE',
+      shortName: m?.awayTeam?.shortName || null,
+      crest: m?.awayTeam?.crest || null,
+    },
+    score: {
+      fullTime,
+      fullTimeLabel: exactScoresService.formatScorePair(fullTime),
+      halfTime,
+      halfTimeLabel: exactScoresService.formatScorePair(halfTime),
+      winner: m?.score?.winner ? String(m.score.winner) : null,
+      duration: m?.score?.duration ? String(m.score.duration) : null,
+    },
+    trackedPrediction: tracked
+      ? {
+          predictedAtUtc: tracked.predictedAtUtc,
+          mostLikelyScore: tracked.prediction.mostLikelyScore,
+          mostLikelyScorePct: tracked.prediction.mostLikelyScorePct,
+          top3Scores: tracked.prediction.topScores.slice(0, 3),
+          probabilities1N2: tracked.prediction.probabilities1N2,
+          evaluation: tracked.evaluation,
+        }
+      : null,
+  };
+}
+
+app.get('/api/exact-scores/board', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const historyDays = Math.min(14, Math.max(1, Number(req.query.days) || 7));
+
+    const [todayRes, historyRes] = await Promise.all([
+      footballService.getRealMatches({ refresh: bypassCache ? '1' : undefined }).catch(() => null),
+      footballService.getHistoryMatches({ days: String(historyDays), refresh: bypassCache ? '1' : undefined }).catch(() => null),
+    ]);
+
+    const todayRaw: any[] = Array.isArray((todayRes as any)?.matches) ? (todayRes as any).matches : [];
+    const historyRaw: any[] = Array.isArray((historyRes as any)?.matches) ? (historyRes as any).matches : [];
+
+    // Reconcile tracked predictions automatically with official scores from football-data.org v4
+    const combinedRaw = [...todayRaw, ...historyRaw];
+    const reconciliation = exactScoresService.reconcileRecordsWithMatches(combinedRaw);
+
+    const seenIds = new Set<string>();
+    const liveMatches: any[] = [];
+    const todayMatches: any[] = [];
+    const recentFinished: any[] = [];
+
+    for (const m of todayRaw) {
+      const id = String(m?.id ?? '').trim();
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const item = mapMatchToExactScoreItem(m);
+      if (item.isLive) liveMatches.push(item);
+      else if (item.isFinished) recentFinished.push(item);
+      else todayMatches.push(item);
+    }
+
+    for (const m of historyRaw) {
+      const id = String(m?.id ?? '').trim();
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const item = mapMatchToExactScoreItem(m);
+      if (item.isFinished) recentFinished.push(item);
+      else if (item.isLive) liveMatches.push(item);
+    }
+
+    recentFinished.sort((a, b) => (Date.parse(b.utcDate || '') || 0) - (Date.parse(a.utcDate || '') || 0));
+
+    const trackedRecords = exactScoresService.listTrackedPredictions();
+    const comparisonMetrics = exactScoresService.computeComparisonMetrics(trackedRecords);
+
+    const warnings: string[] = [];
+    if (!todayRes || (todayRes as any)?.status === 'ERROR') {
+      warnings.push((todayRes as any)?.message || 'Matchs du jour / en direct temporairement indisponibles.');
+    }
+    if (!historyRes || (historyRes as any)?.status === 'ERROR') {
+      warnings.push((historyRes as any)?.message || 'Historique des résultats officiels temporairement indisponible.');
+    }
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      module: 'SCORES_EXACTS_REELS',
+      provider: 'football-data.org v4',
+      timezone: 'Africa/Ouagadougou',
+      serverTime: new Date().toISOString(),
+      reconciledCount: reconciliation.reconciledCount,
+      counts: {
+        live: liveMatches.length,
+        today: todayMatches.length,
+        finished: recentFinished.length,
+        tracked: trackedRecords.length,
+      },
+      liveMatches,
+      todayMatches,
+      recentFinished: recentFinished.slice(0, 60),
+      comparisonMetrics,
+      warnings,
+      disclaimer: exactScoresService.EXACT_SCORES_DISCLAIMER,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'EXACT_SCORES_BOARD_ERROR',
+      message: err?.message || 'Erreur lors du chargement des scores exacts réels.',
+    });
+  }
+});
+
+app.get('/api/exact-scores/history', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const days = Math.min(14, Math.max(1, Number(req.query.days) || 14));
+    const competition = req.query.competition ? String(req.query.competition).trim().toUpperCase() : '';
+
+    const historyRes: any = await footballService.getHistoryMatches({
+      days: String(days),
+      competition: competition || undefined,
+      refresh: bypassCache ? '1' : undefined,
+    });
+
+    if (!historyRes || historyRes.status === 'ERROR') {
+      return sendApiError(res, historyRes?.httpStatus || 503, {
+        status: 'ERROR',
+        success: false,
+        error: historyRes?.error || 'HISTORY_UNAVAILABLE',
+        message: historyRes?.message || 'Historique officiel indisponible.',
+        results: [],
+      });
+    }
+
+    const rawMatches: any[] = Array.isArray(historyRes.matches) ? historyRes.matches : [];
+    exactScoresService.reconcileRecordsWithMatches(rawMatches);
+
+    const results = rawMatches
+      .filter((m) => exactScoresService.isFinishedMatchStatus(m?.status))
+      .map(mapMatchToExactScoreItem)
+      .sort((a, b) => (Date.parse(b.utcDate || '') || 0) - (Date.parse(a.utcDate || '') || 0));
+
+    const trackedRecords = exactScoresService.listTrackedPredictions();
+    const comparisonMetrics = exactScoresService.computeComparisonMetrics(trackedRecords);
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      provider: 'football-data.org v4',
+      days,
+      competition: competition || null,
+      total: results.length,
+      results,
+      comparisonMetrics,
+      disclaimer: exactScoresService.EXACT_SCORES_DISCLAIMER,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'EXACT_SCORES_HISTORY_ERROR',
+      message: err?.message || 'Erreur lors du chargement de l\'historique des scores.',
+    });
+  }
+});
+
+app.get('/api/exact-scores/comparisons', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const shouldReconcile = req.query.reconcile !== '0';
+    let reconciledCount = 0;
+
+    if (shouldReconcile) {
+      const [todayRes, historyRes] = await Promise.all([
+        footballService.getRealMatches({}).catch(() => null),
+        footballService.getHistoryMatches({ days: '14' }).catch(() => null),
+      ]);
+      const combined = [
+        ...(Array.isArray((todayRes as any)?.matches) ? (todayRes as any).matches : []),
+        ...(Array.isArray((historyRes as any)?.matches) ? (historyRes as any).matches : []),
+      ];
+      if (combined.length > 0) {
+        reconciledCount = exactScoresService.reconcileRecordsWithMatches(combined).reconciledCount;
+      }
+    }
+
+    const records = exactScoresService.listTrackedPredictions();
+    const comparisonMetrics = exactScoresService.computeComparisonMetrics(records);
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      provider: 'football-data.org v4',
+      reconciledCount,
+      comparisonMetrics,
+      records: records.slice(0, 120),
+      disclaimer: exactScoresService.EXACT_SCORES_DISCLAIMER,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'EXACT_SCORES_COMPARISONS_ERROR',
+      message: err?.message || 'Erreur lors de la comparaison prédictions / résultats.',
+    });
+  }
+});
+
+async function handleExactScoreMatchDetail(req: express.Request, res: express.Response, autoTrack: boolean) {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const matchId = String(req.params.matchId || '').trim();
+    if (!footballService.isValidNumericId(matchId)) {
+      return res.status(400).json({
+        status: 'ERROR',
+        success: false,
+        error: 'INVALID_MATCH_ID',
+        message: `Identifiant match invalide (${matchId}). Un entier positif est requis.`,
+      });
+    }
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    const analysisRes: any = await footballService.analyzeMatchById(matchId, { bypassCache });
+    if (!analysisRes || analysisRes.status === 'ERROR') {
+      return sendApiError(res, analysisRes?.httpStatus || 503, {
+        status: 'ERROR',
+        success: false,
+        error: analysisRes?.error || 'EXACT_SCORE_ANALYSIS_ERROR',
+        message: analysisRes?.message || 'Analyse de score exact indisponible pour ce match.',
+      });
+    }
+
+    // Lookup official live/HT/FT score from server caches (zero extra API quota burn)
+    let matchedRaw: any = null;
+    try {
+      const [todayRes, historyRes] = await Promise.all([
+        footballService.getRealMatches({}).catch(() => null),
+        footballService.getHistoryMatches({ days: '14' }).catch(() => null),
+      ]);
+      const pool = [
+        ...(Array.isArray((todayRes as any)?.matches) ? (todayRes as any).matches : []),
+        ...(Array.isArray((historyRes as any)?.matches) ? (historyRes as any).matches : []),
+      ];
+      matchedRaw = pool.find((m) => String(m?.id ?? '') === matchId) || null;
+    } catch {
+      matchedRaw = null;
+    }
+
+    const officialStatus = String(
+      matchedRaw?.status || analysisRes?.match?.status || analysisRes?.analysis?.status || 'UNKNOWN',
+    ).toUpperCase();
+    const rawScore = matchedRaw?.score || analysisRes?.match?.score || analysisRes?.analysis?.score || null;
+    const fullTime = exactScoresService.normalizeScorePair(rawScore?.fullTime);
+    const halfTime = exactScoresService.normalizeScorePair(rawScore?.halfTime);
+    const officialResult =
+      officialStatus !== 'UNKNOWN' || fullTime.home !== null || halfTime.home !== null
+        ? {
+            status: officialStatus,
+            fullTime,
+            halfTime,
+            winner: rawScore?.winner ? String(rawScore.winner) : null,
+            updatedAtUtc: new Date().toISOString(),
+          }
+        : null;
+
+    const freshPrediction = exactScoresService.buildPredictionFromAnalysis(analysisRes);
+    const homeName = matchedRaw?.homeTeam?.name || analysisRes?.homeTeam?.name || analysisRes?.analysis?.homeTeam || 'Domicile';
+    const awayName = matchedRaw?.awayTeam?.name || analysisRes?.awayTeam?.name || analysisRes?.analysis?.awayTeam || 'Extérieur';
+    const compName = matchedRaw?.competition?.name || analysisRes?.analysis?.competition || null;
+    const compCode = matchedRaw?.competition?.code || analysisRes?.analysis?.competitionCode || null;
+    const utcDate = matchedRaw?.utcDate || analysisRes?.analysis?.utcDate || null;
+
+    let trackedState = { saved: false, reason: 'NOT_TRACKED' };
+    let trackedRecord = exactScoresService.getTrackedPrediction(matchId);
+
+    if (autoTrack && freshPrediction.available) {
+      const saveOutcome = exactScoresService.recordPredictionIfEligible({
+        matchId,
+        matchName: `${homeName} vs ${awayName}`,
+        homeTeam: homeName,
+        awayTeam: awayName,
+        homeCrest: matchedRaw?.homeTeam?.crest || analysisRes?.homeTeam?.crest || null,
+        awayCrest: matchedRaw?.awayTeam?.crest || analysisRes?.awayTeam?.crest || null,
+        competitionCode: compCode,
+        competitionName: compName,
+        utcDate,
+        matchStatus: officialStatus,
+        source: 'football-data.org v4 (Dixon-Coles)',
+        prediction: freshPrediction,
+        officialResult,
+      });
+      trackedState = { saved: saveOutcome.saved, reason: saveOutcome.reason };
+      trackedRecord = saveOutcome.record;
+    } else if (trackedRecord && officialResult) {
+      exactScoresService.reconcileRecordsWithMatches(
+        matchedRaw ? [matchedRaw] : [{ id: matchId, status: officialStatus, score: rawScore }],
+      );
+      trackedRecord = exactScoresService.getTrackedPrediction(matchId);
+    }
+
+    const effectivePrediction = trackedRecord?.prediction ?? freshPrediction;
+    const evaluation = officialResult
+      ? exactScoresService.evaluatePredictionAgainstResult(effectivePrediction, officialResult)
+      : trackedRecord?.evaluation ?? null;
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      matchId,
+      matchName: `${homeName} vs ${awayName}`,
+      homeTeam: {
+        id: matchedRaw?.homeTeam?.id ?? analysisRes?.homeTeam?.id ?? null,
+        name: homeName,
+        crest: matchedRaw?.homeTeam?.crest || analysisRes?.homeTeam?.crest || null,
+      },
+      awayTeam: {
+        id: matchedRaw?.awayTeam?.id ?? analysisRes?.awayTeam?.id ?? null,
+        name: awayName,
+        crest: matchedRaw?.awayTeam?.crest || analysisRes?.awayTeam?.crest || null,
+      },
+      competitionCode: compCode,
+      competitionName: compName,
+      utcDate,
+      official: {
+        status: officialStatus,
+        isLive: exactScoresService.isLiveMatchStatus(officialStatus),
+        isFinished: exactScoresService.isFinishedMatchStatus(officialStatus),
+        fullTime,
+        fullTimeLabel: exactScoresService.formatScorePair(fullTime),
+        halfTime,
+        halfTimeLabel: exactScoresService.formatScorePair(halfTime),
+        winner: officialResult?.winner ?? null,
+      },
+      prediction: effectivePrediction,
+      evaluation,
+      tracking: {
+        isTracked: Boolean(trackedRecord),
+        savedNow: trackedState.saved,
+        reason: trackedState.reason,
+        predictedAtUtc: trackedRecord?.predictedAtUtc ?? null,
+      },
+      provider: 'football-data.org v4',
+      disclaimer: exactScoresService.EXACT_SCORES_DISCLAIMER,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'EXACT_SCORE_MATCH_ERROR',
+      message: err?.message || 'Erreur lors du calcul du score exact du match.',
+    });
+  }
+}
+
+app.get('/api/exact-scores/match/:matchId', (req, res) => handleExactScoreMatchDetail(req, res, true));
+app.post('/api/exact-scores/track/:matchId', (req, res) => handleExactScoreMatchDetail(req, res, true));
 
 /**
  * Validation & activation d'un code VIP personnel émis par l'administrateur (rôle USER uniquement)

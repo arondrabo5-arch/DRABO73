@@ -39,6 +39,10 @@ jobs:
           test -f app/src/main/java/com/drabo73/vip/pronos/data/repository/TeamIntelligenceRepository.kt
           test -f app/src/main/java/com/drabo73/vip/pronos/ui/teamintel/TeamIntelligenceFragment.kt
           test -f app/src/main/res/layout/fragment_team_intelligence.xml
+          test -f app/src/main/java/com/drabo73/vip/pronos/data/model/ExactScoresModels.kt
+          test -f app/src/main/java/com/drabo73/vip/pronos/data/repository/ExactScoresRepository.kt
+          test -f app/src/main/java/com/drabo73/vip/pronos/ui/exactscores/ExactScoresFragment.kt
+          test -f app/src/main/res/layout/fragment_exact_scores.xml
           grep -q 'MIGRATION_1_2' app/src/main/java/com/drabo73/vip/pronos/data/local/DraboDatabase.kt
           grep -q 'exactScoresTop10' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
           grep -q 'GZIPInputStream' app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt

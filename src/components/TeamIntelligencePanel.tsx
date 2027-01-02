@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Camera,
   CheckCircle2,
   Database,
   FlaskConical,
@@ -13,6 +14,7 @@ import {
   ShieldAlert,
   Trash2,
   TrendingUp,
+  Upload,
 } from 'lucide-react';
 
 type SourceKind = 'AUTO' | 'MANUAL' | 'UNAVAILABLE';
@@ -631,6 +633,31 @@ export const TeamIntelligencePanel: React.FC<TeamIntelligencePanelProps> = ({
   const [compareWarnings, setCompareWarnings] = useState<string[]>([]);
   const [comparison, setComparison] = useState<TeamIntelComparison | null>(null);
 
+  // Analyse par capture d'écran (OCR Render existant)
+  const screenshotInputRef = useRef<HTMLInputElement | null>(null);
+  const [ocrPreviewUrl, setOcrPreviewUrl] = useState<string | null>(null);
+  const [ocrBase64, setOcrBase64] = useState<string | null>(null);
+  const [ocrMimeType, setOcrMimeType] = useState<string>('image/jpeg');
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrError, setOcrError] = useState<string | null>(null);
+  const [ocrMeta, setOcrMeta] = useState<{
+    homeTeam: string;
+    awayTeam: string;
+    competition: string | null;
+    competitionCodeHint: string | null;
+    matchDate: string | null;
+    visibleScore: string | null;
+    certainty: 'HIGH' | 'MEDIUM' | 'LOW';
+    confidencePct: number;
+    warnings: string[];
+    model: string | null;
+    fromCache: boolean;
+    needsConfirmation: boolean;
+    matchedHomeId: number | null;
+    matchedAwayId: number | null;
+    matchedFixtureId: number | null;
+  } | null>(null);
+
   // Stockage manuel admin
   const [manualTeams, setManualTeams] = useState<ManualTeamRecord[]>([]);
   const [manualH2H, setManualH2H] = useState<ManualH2HRecord[]>([]);
@@ -742,6 +769,209 @@ export const TeamIntelligencePanel: React.FC<TeamIntelligencePanelProps> = ({
       setComparing(false);
     }
   }, [apiBase, awayId, awayName, baseUrl, competitionCode, homeId, homeName, matchLimit, selectedMatchId]);
+
+  const runComparisonWithOverride = useCallback(async (params: {
+    hId?: string;
+    aId?: string;
+    hName: string;
+    aName: string;
+    comp?: string;
+    mId?: string;
+    refresh?: boolean;
+  }) => {
+    setComparing(true);
+    setCompareError(null);
+    setCompareWarnings([]);
+    try {
+      const qs = new URLSearchParams();
+      if (params.hId) qs.set('homeId', params.hId);
+      if (params.aId) qs.set('awayId', params.aId);
+      if (params.hName.trim()) qs.set('homeName', params.hName.trim());
+      if (params.aName.trim()) qs.set('awayName', params.aName.trim());
+      if (params.comp) qs.set('competition', params.comp);
+      if (params.mId) qs.set('matchId', params.mId);
+      qs.set('limit', String(matchLimit));
+      if (params.refresh) qs.set('refresh', '1');
+      const resp = await fetch(`${baseUrl}/api/team-intel/compare?${qs.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok || !data?.success) {
+        setCompareError(data?.message || `Erreur HTTP ${resp.status} lors de la comparaison.`);
+        return;
+      }
+      setComparison(data.comparison);
+      setCompareWarnings(Array.isArray(data.warnings) ? data.warnings : []);
+    } catch (err: any) {
+      setCompareError(err?.message || 'Erreur réseau lors de la comparaison des équipes.');
+    } finally {
+      setComparing(false);
+    }
+  }, [baseUrl, matchLimit]);
+
+  const compressImageToBase64 = useCallback(async (file: File): Promise<{ base64: string; mimeType: string; dataUrl: string }> => {
+    const allowed = new Set(['image/png', 'image/jpeg', 'image/webp']);
+    if (!allowed.has(file.type)) {
+      throw new Error('Format non pris en charge. Utilisez PNG, JPG ou WebP.');
+    }
+    if (file.size > 6 * 1024 * 1024) {
+      throw new Error('Image trop volumineuse (max 6 Mo).');
+    }
+    const rawDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Impossible de lire le fichier image.'));
+      reader.readAsDataURL(file);
+    });
+    return await new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1400;
+        let w = img.width;
+        let h = img.height;
+        if (w > maxDim || h > maxDim) {
+          const ratio = Math.min(maxDim / w, maxDim / h);
+          w = Math.max(1, Math.round(w * ratio));
+          h = Math.max(1, Math.round(h * ratio));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          const b64 = rawDataUrl.split(',')[1] || '';
+          resolve({ base64: b64, mimeType: file.type, dataUrl: rawDataUrl });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const outUrl = canvas.toDataURL('image/jpeg', 0.85);
+        resolve({ base64: outUrl.split(',')[1] || '', mimeType: 'image/jpeg', dataUrl: outUrl });
+      };
+      img.onerror = () => {
+        const b64 = rawDataUrl.split(',')[1] || '';
+        resolve({ base64: b64, mimeType: file.type, dataUrl: rawDataUrl });
+      };
+      img.src = rawDataUrl;
+    });
+  }, []);
+
+  const executeTeamIntelOcr = useCallback(async (imgB64: string, mime: string, forceRefresh = false) => {
+    setOcrLoading(true);
+    setOcrError(null);
+    setOcrMeta(null);
+    try {
+      const resp = await fetch(`${baseUrl}/api/analyses/screenshot`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: imgB64,
+          mimeType: mime,
+          autoAnalyze: false,
+          forceRefresh,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || data?.success === false) {
+        const retryMsg = data?.retryAfterSeconds ? ` (réessayez dans ${data.retryAfterSeconds}s)` : '';
+        setOcrError((data?.message || `Échec OCR (HTTP ${resp.status}).`) + retryMsg);
+        return;
+      }
+      const ext = data?.extracted || {};
+      const hRaw = String(ext.homeTeam || '').trim();
+      const aRaw = String(ext.awayTeam || '').trim();
+      if (!hRaw || !aRaw) {
+        setOcrError('Les deux équipes ne sont pas lisibles avec certitude sur cette capture. Saisissez-les manuellement ou importez une image plus nette.');
+        return;
+      }
+
+      const certainty: 'HIGH' | 'MEDIUM' | 'LOW' =
+        ext.homeAwayCertainty === 'HIGH' || ext.homeAwayCertainty === 'MEDIUM' ? ext.homeAwayCertainty : 'LOW';
+      const confidencePct = typeof ext.extractionConfidencePct === 'number' ? ext.extractionConfidencePct : 0;
+
+      // Recherche automatique des IDs réels sur football-data.org v4
+      const [hSearch, aSearch] = await Promise.all([
+        fetch(`${baseUrl}/api/team-intel/search?q=${encodeURIComponent(hRaw)}&limit=5`).then((r) => r.json()).catch(() => null),
+        fetch(`${baseUrl}/api/team-intel/search?q=${encodeURIComponent(aRaw)}&limit=5`).then((r) => r.json()).catch(() => null),
+      ]);
+      const hAuto = Array.isArray(hSearch?.teams) ? hSearch.teams[0] : null;
+      const aAuto = Array.isArray(aSearch?.teams) ? aSearch.teams[0] : null;
+
+      const resolvedHomeName = hAuto?.name || hRaw;
+      const resolvedAwayName = aAuto?.name || aRaw;
+      const resolvedHomeId: number | null = typeof hAuto?.id === 'number' ? hAuto.id : null;
+      const resolvedAwayId: number | null = typeof aAuto?.id === 'number' ? aAuto.id : null;
+      const resolvedComp = String(ext.competitionCodeHint || hAuto?.competitionCode || aAuto?.competitionCode || '').toUpperCase();
+
+      // Match officiel correspondant si présent dans les matchs chargés
+      const hNorm = resolvedHomeName.toLowerCase();
+      const aNorm = resolvedAwayName.toLowerCase();
+      const matchedFixture = selectableMatches.find((m) => {
+        const mh = m.homeTeamName.toLowerCase();
+        const ma = m.awayTeamName.toLowerCase();
+        return (mh.includes(hRaw.toLowerCase()) || hNorm.includes(mh)) &&
+               (ma.includes(aRaw.toLowerCase()) || aNorm.includes(ma));
+      }) || null;
+
+      const finalHomeId = matchedFixture?.homeTeamId ?? resolvedHomeId;
+      const finalAwayId = matchedFixture?.awayTeamId ?? resolvedAwayId;
+      const finalComp = matchedFixture?.competitionCode || resolvedComp || '';
+      const needsConfirmation = certainty !== 'HIGH' || confidencePct < 80 || !finalHomeId || !finalAwayId;
+
+      setHomeName(resolvedHomeName);
+      setAwayName(resolvedAwayName);
+      setHomeId(finalHomeId ? String(finalHomeId) : '');
+      setAwayId(finalAwayId ? String(finalAwayId) : '');
+      if (finalComp) setCompetitionCode(finalComp);
+      if (matchedFixture?.id) setSelectedMatchId(String(matchedFixture.id));
+
+      setOcrMeta({
+        homeTeam: resolvedHomeName,
+        awayTeam: resolvedAwayName,
+        competition: ext.competition || matchedFixture?.competitionName || null,
+        competitionCodeHint: finalComp || null,
+        matchDate: ext.matchDate || null,
+        visibleScore: ext.visibleScore || null,
+        certainty,
+        confidencePct,
+        warnings: Array.isArray(ext.warnings) ? ext.warnings : [],
+        model: data?.model || null,
+        fromCache: Boolean(data?.fromCache),
+        needsConfirmation,
+        matchedHomeId: finalHomeId,
+        matchedAwayId: finalAwayId,
+        matchedFixtureId: matchedFixture?.id ?? null,
+      });
+
+      if (!needsConfirmation) {
+        await runComparisonWithOverride({
+          hId: finalHomeId ? String(finalHomeId) : undefined,
+          aId: finalAwayId ? String(finalAwayId) : undefined,
+          hName: resolvedHomeName,
+          aName: resolvedAwayName,
+          comp: finalComp || undefined,
+          mId: matchedFixture?.id ? String(matchedFixture.id) : undefined,
+        });
+      }
+    } catch (err: any) {
+      setOcrError(err?.message || 'Erreur réseau lors de la lecture OCR.');
+    } finally {
+      setOcrLoading(false);
+    }
+  }, [baseUrl, runComparisonWithOverride, selectableMatches]);
+
+  const handleScreenshotSelected = useCallback(async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setOcrError(null);
+    try {
+      const { base64, mimeType, dataUrl } = await compressImageToBase64(file);
+      setOcrPreviewUrl(dataUrl);
+      setOcrBase64(base64);
+      setOcrMimeType(mimeType);
+      await executeTeamIntelOcr(base64, mimeType, false);
+    } catch (err: any) {
+      setOcrError(err?.message || 'Impossible de préparer la capture.');
+    }
+  }, [compressImageToBase64, executeTeamIntelOcr]);
 
   const handleSearchTeams = useCallback(async () => {
     const q = searchQuery.trim();
@@ -1020,6 +1250,116 @@ export const TeamIntelligencePanel: React.FC<TeamIntelligencePanelProps> = ({
         <>
           {/* Sélection des deux équipes */}
           <div className="rounded-2xl border border-[#D4AF37]/25 bg-zinc-950/90 p-4 space-y-4">
+            {/* ANALYSE PAR CAPTURE D'ÉCRAN (OCR Render réutilisé) */}
+            <div className="rounded-xl border border-[#D4AF37]/35 bg-gradient-to-br from-[#17130a] to-black p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] font-black uppercase tracking-wider text-[#F5D061] flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5" />
+                    Analyse par capture d’écran (OCR)
+                  </div>
+                  <p className="text-[10px] text-zinc-400">
+                    Importez une capture d’écran de match pour identifier automatiquement les 2 équipes et charger leurs données réelles (sinon NON DISPONIBLES).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={screenshotInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={handleScreenshotSelected}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={ocrLoading}
+                    onClick={() => screenshotInputRef.current?.click()}
+                    className="px-3.5 py-2 rounded-xl bg-[#D4AF37] hover:bg-[#F5D061] text-black text-[11px] font-black uppercase tracking-wide flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {ocrLoading ? 'Lecture OCR…' : 'Importer une capture'}
+                  </button>
+                  {ocrBase64 && (
+                    <button
+                      type="button"
+                      disabled={ocrLoading}
+                      onClick={() => executeTeamIntelOcr(ocrBase64, ocrMimeType, true)}
+                      className="px-2.5 py-2 rounded-xl bg-zinc-900 border border-zinc-700 text-zinc-200 text-[10px] font-bold hover:border-[#D4AF37]/50 cursor-pointer"
+                    >
+                      Relancer OCR
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {ocrPreviewUrl && (
+                <div className="flex items-center gap-3 pt-1">
+                  <img
+                    src={ocrPreviewUrl}
+                    alt="Aperçu capture"
+                    className="w-16 h-16 object-cover rounded-lg border border-[#D4AF37]/40 shrink-0"
+                  />
+                  <div className="flex-1 min-w-0 space-y-1 text-[11px]">
+                    {ocrLoading && <div className="text-[#F5D061] font-semibold">Lecture OCR des équipes sur le serveur Render…</div>}
+                    {ocrMeta && (
+                      <>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-black text-white">
+                            {ocrMeta.homeTeam} vs {ocrMeta.awayTeam}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                              ocrMeta.certainty === 'HIGH' && !ocrMeta.needsConfirmation
+                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                : 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+                            }`}
+                          >
+                            Certitude : {ocrMeta.certainty === 'HIGH' ? 'ÉLEVÉE' : ocrMeta.certainty === 'MEDIUM' ? 'MOYENNE' : 'FAIBLE'} ({ocrMeta.confidencePct}%)
+                          </span>
+                          {ocrMeta.fromCache && <span className="text-[9px] text-zinc-400">cache</span>}
+                        </div>
+                        <div className="text-[10px] text-zinc-400">
+                          Compétition : {ocrMeta.competition || 'NON DISPONIBLES'} • Score visible : {ocrMeta.visibleScore || 'NON DISPONIBLES'}
+                        </div>
+                        {ocrMeta.needsConfirmation && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <span className="text-[10px] text-amber-200">
+                              Vérifiez les noms des équipes ci-dessous avant de confirmer :
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => runComparison(false)}
+                              className="px-2.5 py-1 rounded-lg bg-[#D4AF37] text-black text-[10px] font-black cursor-pointer"
+                            >
+                              Confirmer & Analyser
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOcrPreviewUrl(null);
+                      setOcrBase64(null);
+                      setOcrMeta(null);
+                      setOcrError(null);
+                    }}
+                    className="text-[10px] text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    Effacer
+                  </button>
+                </div>
+              )}
+
+              {ocrError && (
+                <div className="rounded-lg bg-red-500/10 border border-red-500/40 px-3 py-2 text-[11px] text-red-200">
+                  {ocrError}
+                </div>
+              )}
+            </div>
+
             {selectableMatches.length > 0 && (
               <div>
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-[#F5D061] mb-1.5">

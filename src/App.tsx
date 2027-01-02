@@ -28,6 +28,9 @@ const LaboratoireVipPanel = lazy(() =>
 const TeamIntelligencePanel = lazy(() =>
   import('./components/TeamIntelligencePanel').then((m) => ({ default: m.TeamIntelligencePanel })),
 );
+const ExactScoresPanel = lazy(() =>
+  import('./components/ExactScoresPanel').then((m) => ({ default: m.ExactScoresPanel })),
+);
 
 function LazyPanelFallback({ label }: { label: string }) {
   return (
@@ -2064,10 +2067,11 @@ function getMatchStatusMeta(status?: string): {
 
 export default function App() {
   // Navigation principale de l'espace de travail (avec support des routes SPA)
-  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'simulator' | 'fifa_esports' | 'team_intel' | 'render_diagnostic' | 'code' | 'github_render' | 'apk_guide'>(() => {
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'simulator' | 'fifa_esports' | 'team_intel' | 'exact_scores' | 'render_diagnostic' | 'code' | 'github_render' | 'apk_guide'>(() => {
     const p = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
     if (p.startsWith('/fifa')) return 'fifa_esports';
     if (p.startsWith('/renseignements')) return 'team_intel';
+    if (p.startsWith('/scores-exacts')) return 'exact_scores';
     if (p.startsWith('/diagnostic')) return 'render_diagnostic';
     if (p.startsWith('/code')) return 'code';
     if (p.startsWith('/deploy')) return 'github_render';
@@ -4767,6 +4771,18 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveWorkspaceTab('exact_scores')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                activeWorkspaceTab === 'exact_scores'
+                  ? 'bg-gradient-to-r from-[#d4af37] to-[#aa820a] text-black shadow-md'
+                  : 'text-[#f5d77f] hover:text-white'
+              }`}
+            >
+              <Trophy className="w-3.5 h-3.5" />
+              <span>Scores Exacts Réels</span>
+            </button>
+
+            <button
               onClick={() => setActiveWorkspaceTab('render_diagnostic')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
                 activeWorkspaceTab === 'render_diagnostic'
@@ -4787,7 +4803,7 @@ export default function App() {
               }`}
             >
               <Code2 className="w-3.5 h-3.5" />
-              <span>Projet Android (76 fichiers)</span>
+              <span>Projet Android (80 fichiers)</span>
             </button>
 
             <button
@@ -10270,6 +10286,13 @@ export default function App() {
                 navigateToPhoneScreen('lab');
               }}
             />
+          </Suspense>
+        )}
+
+        {/* ================= MODULE : SCORES EXACTS RÉELS ================= */}
+        {activeWorkspaceTab === 'exact_scores' && (
+          <Suspense fallback={<LazyPanelFallback label="Scores Exacts Réels" />}>
+            <ExactScoresPanel apiBase={effectiveBaseUrl} />
           </Suspense>
         )}
       </main>
