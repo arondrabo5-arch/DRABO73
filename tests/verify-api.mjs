@@ -3326,11 +3326,11 @@ print(f"XML_OK:{len(xml_files)}")
     }
     console.log('PASS 27: Poisson cohérent (clean-sheet ~2.53 sans effondrement, O+U=100.0% exact), Smouha vs Pyramids (relais API-Football v3 réel + ACCOUNT_SUSPENDED), alias /api/custom-analysis & /api/health routes');
 
-    // 28. Vérification des archives ZIP V4.0.1 et de /api/health + /api/status version 4.0.7
+    // 28. Vérification des archives ZIP V4.0.1 et de /api/health + /api/status version 4.0.6
     const health28 = await (await fetch(`${BASE_URL}/api/health`)).json();
-    assert.equal(health28.version, '4.0.7', '/api/health doit retourner version 4.0.7');
+    assert.equal(health28.version, '4.0.6', '/api/health doit retourner version 4.0.6');
     const status28 = await (await fetch(`${BASE_URL}/api/status`)).json();
-    assert.equal(status28.version, '4.0.7', '/api/status doit retourner version 4.0.7');
+    assert.equal(status28.version, '4.0.6', '/api/status doit retourner version 4.0.6');
 
     for (const dl28 of [
       '/DRABO73-ANDROID-V4.0.1.zip',
@@ -3418,7 +3418,7 @@ print(f"XML_OK:{len(xml_files)}")
     const strings402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/values/strings.xml'], { encoding: 'utf8' });
     assert.ok(strings402.includes('Version 4.0.2') && strings402.includes('MATCHS DU JOUR') && strings402.includes('PROCHAINS MATCHS'), 'strings.xml V4.0.2 doit inclure version + sections');
     const wf404 = fs.readFileSync(path.join(ROOT_DIR, 'public', 'android-apk.yml'), 'utf8');
-    assert.ok(wf404.includes('versionCode = 17') && wf404.includes('versionName = "4.0.7"') && wf404.includes('v4.0.7-debug-apk'), 'public/android-apk.yml doit cibler v4.0.7 / versionCode 17');
+    assert.ok(wf404.includes('versionCode = 16') && wf404.includes('versionName = "4.0.6"') && wf404.includes('v4.0.6-debug-apk'), 'public/android-apk.yml doit cibler v4.0.6 / versionCode 16');
     const item402 = execFileSync('unzip', ['-p', and402, 'app/src/main/res/layout/item_prono_ticket.xml'], { encoding: 'utf8' });
     const adapter402 = execFileSync('unzip', ['-p', and402, 'app/src/main/java/com/drabo73/vip/pronos/ui/pronos/PronoTicketAdapter.kt'], { encoding: 'utf8' });
     for (const vid of ['ivStadiumBanner', 'ivAreaFlag', 'ivHomeCrest', 'ivAwayCrest', 'tvHalfTimeScore', 'layoutPlayersStrip', 'tvMarket1N2', 'tvMarketDc', 'tvMarketOu', 'tvMarketBtts', 'tvMarketCorners']) {

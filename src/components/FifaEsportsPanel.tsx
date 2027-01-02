@@ -288,8 +288,14 @@ interface FifaDiagnosticPayload {
   lastSuccessSyncAtUtc?: string | null;
   sampleCount?: number;
   counts?: { upcoming: number; running: number; past: number };
-  rateLimit?: { limit: number | null; remaining: number | null; cooldownActive?: boolean };
-  pagination?: { cacheTtlMinutes?: number; lastTotalHeader?: number | null; lastPageHeader?: number | null; lastPerPageHeader?: number | null };
+  rateLimit?: { limit: number | null; remaining: number | null; cooldownActive?: boolean; cooldownRemainingSeconds?: number };
+  pagination?: {
+    cacheTtlMinutes?: number;
+    lastTotalHeader?: number | null;
+    lastPageHeader?: number | null;
+    lastPerPageHeader?: number | null;
+    byEndpoint?: Record<string, { totalHeader: number | null; pageHeader: number | null; perPageHeader: number | null; updatedAtUtc?: string | null }>;
+  };
   requestsCount?: number;
   endpoints?: Record<string, string>;
   dataPolicy?: string;
@@ -568,6 +574,13 @@ export function FifaEsportsPanel({
   const [matches, setMatches] = useState<FifaMatch[]>([]);
   const [matchPage, setMatchPage] = useState(1);
   const [hasMoreMatches, setHasMoreMatches] = useState(false);
+  const [totalAvailableMatches, setTotalAvailableMatches] = useState<number | null>(null);
+  const [effectivePerPage, setEffectivePerPage] = useState(25);
+  const [rateLimitState, setRateLimitState] = useState<{ remaining: number | null; cooldownActive: boolean }>({
+    remaining: null,
+    cooldownActive: false,
+  });
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedMatchId, setSelectedMatchId] = useState<number | null>(null);
   const [players, setPlayers] = useState<FifaEntity[]>([]);
   const [teams, setTeams] = useState<FifaEntity[]>([]);
@@ -575,6 +588,7 @@ export function FifaEsportsPanel({
   const [historyResults, setHistoryResults] = useState<FifaMatch[]>([]);
   const [historyPage, setHistoryPage] = useState(1);
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [historyTotalAvailable, setHistoryTotalAvailable] = useState<number | null>(null);
   const [performances, setPerformances] = useState<FifaTeamPerformance[]>([]);
   const [backtest, setBacktest] = useState<FifaBacktestReport | null>(null);
   const [scoreUnit, setScoreUnit] = useState<'series_wins' | 'goals'>('series_wins');
@@ -623,7 +637,9 @@ export function FifaEsportsPanel({
       const anyHasMore = results.some((r) => {
         const d = r.data;
         if (typeof d?.hasMore === 'boolean') return d.hasMore;
-        return Array.isArray(d?.matches) && d.matches.length >= perPage;
+        if (typeof d?.pagination?.hasMore === 'boolean') return d.pagination.hasMore;
+        const eff = Number(d?.effectivePerPage || d?.perPageHeader || perPage);
+        return Array.isArray(d?.matches) && d.matches.length > 0 && d.matches.length >= eff;
       });
       const seen = new Set<number>();
       const merged: FifaMatch[] = [];
@@ -633,6 +649,10 @@ export function FifaEsportsPanel({
       let lastError: string | null = null;
       let lastScoreUnit: 'series_wins' | 'goals' = 'series_wins';
       let lastMsg = '';
+      let totalAvail: number | null = null;
+      let effPerPage = perPage;
+      let rlRemaining: number | null = null;
+      let rlCooldown = false;
       for (const r of results) {
         const d = r.data;
         if (d?.access) lastAccess = d.access;
@@ -641,6 +661,16 @@ export function FifaEsportsPanel({
         if (d?.scoreUnit === 'goals' || d?.scoreUnit === 'series_wins') lastScoreUnit = d.scoreUnit;
         if (d?.reasonCode || d?.error) lastError = d.reasonCode || d.error;
         if (d?.message && !lastMsg) lastMsg = String(d.message);
+        if (typeof d?.totalAvailable === 'number' && (totalAvail === null || d.totalAvailable > totalAvail)) {
+          totalAvail = d.totalAvailable;
+        }
+        if (typeof d?.effectivePerPage === 'number' && d.effectivePerPage > 0) {
+          effPerPage = d.effectivePerPage;
+        }
+        if (d?.rateLimit) {
+          if (typeof d.rateLimit.remaining === 'number') rlRemaining = d.rateLimit.remaining;
+          if (d.rateLimit.cooldownActive) rlCooldown = true;
+        }
         const list = Array.isArray(d?.matches) ? d.matches : [];
         for (const raw of list) {
           const norm = normalizeAnyFifaMatch(raw);
@@ -650,31 +680,78 @@ export function FifaEsportsPanel({
           }
         }
       }
-      return { anyOk, anyHasMore, merged, lastAccess, lastUpdated, lastSlug, lastScoreUnit, lastError, lastMsg };
+      return {
+        anyOk,
+        anyHasMore,
+        merged,
+        lastAccess,
+        lastUpdated,
+        lastSlug,
+        lastScoreUnit,
+        lastError,
+        lastMsg,
+        totalAvail,
+        effPerPage,
+        rlRemaining,
+        rlCooldown,
+      };
     },
     [fetchJson],
   );
 
   const loadMatches = useCallback(
-    async (refresh = false) => {
-      setLoading(true);
+    async (refresh = false, options?: { pageOverride?: number; append?: boolean }) => {
+      const targetPage = options?.pageOverride ?? matchPage;
+      const append = Boolean(options?.append);
+      if (append) setLoadingMore(true);
+      else setLoading(true);
       setErrorMsg(null);
       try {
         const modes: Array<'upcoming' | 'running' | 'past'> =
           matchFilter === 'all' ? ['running', 'upcoming', 'past'] : [matchFilter];
-        const res = await loadMatchesByModes(modes, refresh, matchPage, 25);
+        const res = await loadMatchesByModes(modes, refresh, targetPage, 25);
         setAvailable(res.anyOk);
         setHasMoreMatches(res.anyHasMore);
+        setTotalAvailableMatches(res.totalAvail);
+        setEffectivePerPage(res.effPerPage);
+        setRateLimitState({ remaining: res.rlRemaining, cooldownActive: res.rlCooldown });
         setGameSlugUsed(res.lastSlug);
         setScoreUnit(res.lastScoreUnit);
         setUpdatedAtUtc(res.lastUpdated);
         if (res.lastAccess) setAccess(res.lastAccess);
+
+        if (append && !res.anyOk) {
+          // Préserver les matchs déjà chargés si la page suivante échoue (quota/réseau)
+          setErrorMsg(res.lastMsg || 'Impossible de charger la page suivante PandaScore. Les résultats déjà affichés sont conservés.');
+          return;
+        }
+
+        if (append) {
+          setMatches((prev) => {
+            const seen = new Set(prev.map((m) => m.id));
+            const next = [...prev];
+            for (const item of res.merged) {
+              if (!seen.has(item.id)) {
+                seen.add(item.id);
+                next.push(item);
+              }
+            }
+            return next;
+          });
+          setMatchPage(targetPage);
+          setStatusLabel('DONNÉES RÉELLES');
+          setStatusMessage(`Page ${targetPage} ajoutée sans doublon (${res.effPerPage}/page${res.totalAvail !== null ? ` • ${res.totalAvail.toLocaleString('fr-FR')} disponibles` : ''}).`);
+          return;
+        }
+
         setMatches(res.merged);
         if (res.anyOk) {
           setReasonCode(null);
           if (res.merged.length > 0) {
             setStatusLabel('DONNÉES RÉELLES');
-            setStatusMessage(`${res.merged.length} rencontre(s) officielle(s) EA SPORTS FC / FIFA (page ${matchPage}).`);
+            setStatusMessage(
+              `${res.merged.length} rencontre(s) officielle(s) EA SPORTS FC / FIFA (page ${targetPage}${res.totalAvail !== null ? ` • ${res.totalAvail.toLocaleString('fr-FR')} au total` : ''}).`,
+            );
           } else {
             setStatusLabel('AUCUN MATCH ACTUELLEMENT');
             setStatusMessage(
@@ -696,9 +773,14 @@ export function FifaEsportsPanel({
           setSelectedMatchId(null);
         }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Erreur réseau FIFA ESPORTS.');
+        if (append) {
+          setErrorMsg(err instanceof Error ? `${err.message} — résultats déjà chargés conservés.` : 'Erreur réseau — résultats conservés.');
+        } else {
+          setErrorMsg(err instanceof Error ? err.message : 'Erreur réseau FIFA ESPORTS.');
+        }
       } finally {
-        setLoading(false);
+        if (append) setLoadingMore(false);
+        else setLoading(false);
       }
     },
     [loadMatchesByModes, matchFilter, matchPage],
@@ -798,6 +880,7 @@ export function FifaEsportsPanel({
             ? data.results.map(normalizeAnyFifaMatch).filter((m: FifaMatch | null): m is FifaMatch => m !== null)
             : [];
           setHistoryResults(normResults);
+          setHistoryTotalAvailable(typeof data?.totalAvailable === 'number' ? data.totalAvailable : null);
           setHasMoreHistory(typeof data?.hasMore === 'boolean' ? data.hasMore : normResults.length >= 50);
           setPerformances(Array.isArray(data?.performances) ? data.performances : []);
           setBacktest(data?.backtest || null);
@@ -808,6 +891,7 @@ export function FifaEsportsPanel({
         setAvailable(past.anyOk);
         setReasonCode(past.anyOk ? null : past.lastError);
         setHistoryResults(scored);
+        setHistoryTotalAvailable(past.totalAvail);
         setHasMoreHistory(past.anyHasMore);
         setPerformances(deriveRealPerformancesFromMatches(scored));
         setStatusLabel(past.anyOk ? 'DONNÉES RÉELLES' : 'DONNÉES INDISPONIBLES');
@@ -868,13 +952,14 @@ export function FifaEsportsPanel({
     if (!autoRefresh) return undefined;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (rateLimitState.cooldownActive || (rateLimitState.remaining !== null && rateLimitState.remaining <= 5)) return;
       if (subTab === 'matches') void loadMatches(false);
       else if (subTab === 'competitions') void loadCompetitions(false);
       else if (subTab === 'history') void loadHistory(false);
       else if (subTab === 'diagnostic') void runDiagnostic(false);
     }, 180_000);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, subTab, loadMatches, loadCompetitions, loadHistory, runDiagnostic]);
+  }, [autoRefresh, rateLimitState, subTab, loadMatches, loadCompetitions, loadHistory, runDiagnostic]);
 
   const filteredMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1141,24 +1226,41 @@ export function FifaEsportsPanel({
 
             {/* Pagination réelle PandaScore */}
             {available && (matchPage > 1 || hasMoreMatches) && (
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#262115] text-[11px]">
-                <button
-                  type="button"
-                  disabled={loading || matchPage <= 1}
-                  onClick={() => setMatchPage((p) => Math.max(1, p - 1))}
-                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
-                >
-                  ← Précédent
-                </button>
-                <span className="text-gray-400 font-mono">Page {matchPage}</span>
-                <button
-                  type="button"
-                  disabled={loading || !hasMoreMatches}
-                  onClick={() => setMatchPage((p) => p + 1)}
-                  className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
-                >
-                  Suivant →
-                </button>
+              <div className="space-y-2 pt-2 border-t border-[#262115] text-[11px]">
+                {hasMoreMatches && (
+                  <button
+                    type="button"
+                    disabled={loading || loadingMore}
+                    onClick={() => void loadMatches(false, { pageOverride: matchPage + 1, append: true })}
+                    className="w-full py-2 rounded-lg bg-[#1d180c] hover:bg-[#2a2210] border border-[#d4af37]/50 text-[#f5d77f] font-bold disabled:opacity-40 transition-all"
+                  >
+                    {loadingMore
+                      ? 'Chargement de la suite...'
+                      : `Charger les ${effectivePerPage} rencontre(s) suivante(s)`}
+                  </button>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={loading || loadingMore || matchPage <= 1}
+                    onClick={() => setMatchPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                  >
+                    ← Précédent
+                  </button>
+                  <span className="text-gray-400 font-mono text-[10px]">
+                    Page {matchPage}
+                    {totalAvailableMatches !== null ? ` • ${totalAvailableMatches.toLocaleString('fr-FR')} total` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loading || loadingMore || !hasMoreMatches}
+                    onClick={() => setMatchPage((p) => p + 1)}
+                    className="px-2.5 py-1 rounded-lg bg-[#181820] border border-[#2f291c] text-gray-200 disabled:opacity-40"
+                  >
+                    Suivant →
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -1694,7 +1796,10 @@ export function FifaEsportsPanel({
                   >
                     ← Précédent
                   </button>
-                  <span className="text-gray-400 font-mono">Page {historyPage}</span>
+                  <span className="text-gray-400 font-mono text-[10px]">
+                    Page {historyPage}
+                    {historyTotalAvailable !== null ? ` • ${historyTotalAvailable.toLocaleString('fr-FR')} total` : ''}
+                  </span>
                   <button
                     type="button"
                     disabled={loading || !hasMoreHistory}
@@ -1823,9 +1928,15 @@ export function FifaEsportsPanel({
             <div className="bg-[#15151d] border border-[#2b2518] rounded-xl p-3">
               <div className="text-[10px] text-gray-400">Pagination / Cache</div>
               <div className="font-mono font-bold text-white mt-0.5">
-                {diagnostic?.pagination?.lastTotalHeader !== null && diagnostic?.pagination?.lastTotalHeader !== undefined
-                  ? `${diagnostic.pagination.lastTotalHeader} total • cache ${diagnostic.pagination.cacheTtlMinutes ?? 15} min`
-                  : `Cache ${diagnostic?.pagination?.cacheTtlMinutes ?? 15} min`}
+                {(() => {
+                  const pastTotal = diagnostic?.pagination?.byEndpoint?.past?.totalHeader ?? diagnostic?.pagination?.lastTotalHeader;
+                  const perPageHdr = diagnostic?.pagination?.byEndpoint?.past?.perPageHeader ?? diagnostic?.pagination?.lastPerPageHeader;
+                  const ttl = diagnostic?.pagination?.cacheTtlMinutes ?? 15;
+                  if (pastTotal !== null && pastTotal !== undefined) {
+                    return `${pastTotal.toLocaleString('fr-FR')} terminés${perPageHdr ? ` (${perPageHdr}/p)` : ''} • cache ${ttl} min`;
+                  }
+                  return `Cache ${ttl} min`;
+                })()}
               </div>
             </div>
           </div>

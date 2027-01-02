@@ -3,15 +3,36 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { GitHubConnectPanel } from './components/GitHubConnectPanel';
+import React, { Suspense, lazy, useState, useEffect, useMemo, useRef } from 'react';
 import { CornersPoissonCard, type MostOutcomePoisson, type SecondaryPoissonStat } from './components/CornersPoissonCard';
 import { PromoCodesBar } from './components/PromoCodesBar';
-import { CustomMatchAnalysisPanel } from './components/CustomMatchAnalysisPanel';
-import { ScreenshotMatchAnalysisPanel } from './components/ScreenshotMatchAnalysisPanel';
-import { FifaEsportsPanel } from './components/FifaEsportsPanel';
-import { BacktestComparisonPanel } from './components/BacktestComparisonPanel';
-import { LaboratoireVipPanel } from './components/LaboratoireVipPanel';
+
+const GitHubConnectPanel = lazy(() =>
+  import('./components/GitHubConnectPanel').then((m) => ({ default: m.GitHubConnectPanel })),
+);
+const CustomMatchAnalysisPanel = lazy(() =>
+  import('./components/CustomMatchAnalysisPanel').then((m) => ({ default: m.CustomMatchAnalysisPanel })),
+);
+const ScreenshotMatchAnalysisPanel = lazy(() =>
+  import('./components/ScreenshotMatchAnalysisPanel').then((m) => ({ default: m.ScreenshotMatchAnalysisPanel })),
+);
+const FifaEsportsPanel = lazy(() =>
+  import('./components/FifaEsportsPanel').then((m) => ({ default: m.FifaEsportsPanel })),
+);
+const BacktestComparisonPanel = lazy(() =>
+  import('./components/BacktestComparisonPanel').then((m) => ({ default: m.BacktestComparisonPanel })),
+);
+const LaboratoireVipPanel = lazy(() =>
+  import('./components/LaboratoireVipPanel').then((m) => ({ default: m.LaboratoireVipPanel })),
+);
+
+function LazyPanelFallback({ label }: { label: string }) {
+  return (
+    <div className="bg-[#101015] border border-[#2d2719] rounded-2xl p-6 text-center text-xs text-gray-300">
+      Chargement du module {label}...
+    </div>
+  );
+}
 import {
   Download,
   Smartphone,
@@ -50,7 +71,14 @@ import {
   X
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { ANDROID_FILES } from './androidFilesData';
+import type { AndroidFile } from './androidFilesData';
+let cachedAndroidFiles: Record<string, AndroidFile> | null = null;
+async function loadAndroidFiles(): Promise<Record<string, AndroidFile>> {
+  if (cachedAndroidFiles) return cachedAndroidFiles;
+  const mod = await import('./androidFilesData');
+  cachedAndroidFiles = mod.ANDROID_FILES;
+  return cachedAndroidFiles;
+}
 
 // Types pour les matchs réels football-data.org v4
 interface RealMatch {
@@ -2389,6 +2417,17 @@ export default function App() {
 
   // Code Explorer State
   const [selectedFilePath, setSelectedFilePath] = useState<string>('app/src/main/java/com/drabo73/vip/pronos/ui/MainActivity.kt');
+  const [androidFilesMap, setAndroidFilesMap] = useState<Record<string, AndroidFile> | null>(() => cachedAndroidFiles);
+  useEffect(() => {
+    if (activeWorkspaceTab !== 'code' || androidFilesMap) return;
+    let alive = true;
+    void loadAndroidFiles().then((files) => {
+      if (alive) setAndroidFilesMap(files);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeWorkspaceTab, androidFilesMap]);
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [searchFilter, setSearchFilter] = useState<string>('');
 
@@ -3832,8 +3871,8 @@ export default function App() {
               });
               setSelectedAnalysisError(
                 isMissingRouteOnOldDeploy
-                  ? `Render exécute encore l'ancienne version sans /api/analyses/:matchId (HTTP 404 Route introuvable). Déployez DRABO73-SERVEUR-V4.0.1.zip pour charger les 5 derniers matchs réels de ${match.homeTeam.name} (ID ${match.homeTeam.id}) et ${match.awayTeam.name} (ID ${match.awayTeam.id}).`
-                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Déployez la version V4.0.6 (repli HTTPS IPv4) sur Render puis réessayez.`
+                  ? `Render exécute encore l'ancienne version sans /api/analyses/:matchId (HTTP 404 Route introuvable). Synchronisez le backend V4.0.7 sur GitHub/Render pour charger les 5 derniers matchs réels de ${match.homeTeam.name} (ID ${match.homeTeam.id}) et ${match.awayTeam.name} (ID ${match.awayTeam.id}).`
+                  : `Erreur serveur Render HTTP ${res.status} (« ${apiMsg} ») lors de l'appel /api/analyses/${match.id}. Vérifiez le déploiement V4.0.7 sur Render puis réessayez.`
               );
             }
           } else {
@@ -4278,7 +4317,7 @@ export default function App() {
         void fetchServerCoupons(null, undefined, undefined, normalizedCode);
       } else if (res?.status === 404) {
         setVipCodeError(
-          'Service de validation VIP (/api/vip/activate-code) introuvable sur Render (HTTP 404). Déployez DRABO73-SERVEUR-V4.0.1.zip sur GitHub/Render.'
+          'Service de validation VIP (/api/vip/activate-code) introuvable sur Render (HTTP 404). Synchronisez le backend V4.0.7 sur GitHub/Render.'
         );
       } else {
         setVipCodeError(
@@ -4598,9 +4637,10 @@ export default function App() {
       try {
         const JSZipModule = await import('jszip');
         const JSZip = JSZipModule.default || JSZipModule;
+        const filesMap = await loadAndroidFiles();
         const zip = new JSZip();
 
-        Object.values(ANDROID_FILES).forEach(file => {
+        Object.values(filesMap).forEach(file => {
           zip.file(file.path, file.content);
         });
 
@@ -4627,9 +4667,9 @@ export default function App() {
     document.body.removeChild(a);
   };
 
-  // Téléchargement ZIP Android V4.0.6 (versionCode 16)
+  // Téléchargement ZIP Android V4.0.7 (versionCode 17)
   const handleDownloadZip = async () =>
-    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.6.zip', 'DRABO73-ANDROID-V4.0.6.zip', true);
+    triggerArchiveDownload('/DRABO73-ANDROID-V4.0.7.zip', 'DRABO73-ANDROID-V4.0.7.zip', true);
 
   const handleDownloadBackendFixZip = async () =>
     triggerArchiveDownload('/DRABO73-SERVEUR-V4.0.1.zip', 'DRABO73-SERVEUR-V4.0.1.zip', false);
@@ -4638,7 +4678,7 @@ export default function App() {
     triggerArchiveDownload('/DRABO73-VIP-PRONOS-v4.0.0.apk', 'DRABO73-VIP-PRONOS-v4.0.0.apk', true);
 
   const handleCopyCode = () => {
-    const file = ANDROID_FILES[selectedFilePath];
+    const file = androidFilesMap?.[selectedFilePath];
     if (file) {
       navigator.clipboard.writeText(file.content);
       setCopiedCode(true);
@@ -4647,12 +4687,12 @@ export default function App() {
   };
 
   const fileList = useMemo(() => {
-    const all = Object.values(ANDROID_FILES);
+    const all = androidFilesMap ? Object.values(androidFilesMap) : [];
     if (!searchFilter.trim()) return all;
     return all.filter(f => f.path.toLowerCase().includes(searchFilter.toLowerCase()));
-  }, [searchFilter]);
+  }, [androidFilesMap, searchFilter]);
 
-  const selectedFile = ANDROID_FILES[selectedFilePath] || fileList[0];
+  const selectedFile = androidFilesMap?.[selectedFilePath] || fileList[0];
 
   return (
     <div className="min-h-screen bg-[#070709] text-gray-100 flex flex-col font-sans selection:bg-[#d4af37] selection:text-black">
@@ -4775,18 +4815,19 @@ export default function App() {
               href="https://github.com/arondrabo5-arch/DRABO73-ANDROID/actions"
               target="_blank"
               rel="noopener noreferrer"
-              title="Builds GitHub Actions pour DRABO73 VIP PRONOS V4.0.6 (versionCode 16)"
+              title="Builds GitHub Actions pour DRABO73 VIP PRONOS V4.0.7 (versionCode 17)"
               className="flex items-center gap-1.5 bg-[#1b1810] hover:bg-[#2a2414] text-[#f5d77f] px-3.5 py-2 rounded-xl text-xs font-bold border border-[#d4af37]/50 transition-all"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>APK V4.0.6 (v16)</span>
+              <span>APK V4.0.7 (v17)</span>
             </a>
+
             <button
               onClick={handleDownloadZip}
               className="flex items-center gap-2 bg-gradient-to-r from-[#f5d77f] via-[#d4af37] to-[#aa820a] hover:brightness-110 active:scale-95 text-black px-4 py-2 rounded-xl text-xs font-bold shadow-lg shadow-[#d4af37]/20 transition-all border border-[#fff2be]/40"
             >
               <Download className="w-4 h-4 text-black" />
-              <span>DRABO73-ANDROID-V4.0.6.zip</span>
+              <span>DRABO73-ANDROID-V4.0.7.zip</span>
             </button>
           </div>
         </div>
@@ -6622,21 +6663,24 @@ export default function App() {
                         </div>
 
                         {(analysisTabMode === 'ALL' || analysisTabMode === 'SCREENSHOT') && (
-                          <ScreenshotMatchAnalysisPanel
-                            apiBaseUrl={effectiveBaseUrl}
-                            cooldownSecondsLeft={cooldownSecondsLeft}
-                            onRateLimit={registerRateLimit}
-                            targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
-                          />
+                          <Suspense fallback={<LazyPanelFallback label="Analyse par capture" />}>
+                            <ScreenshotMatchAnalysisPanel
+                              apiBaseUrl={effectiveBaseUrl}
+                              cooldownSecondsLeft={cooldownSecondsLeft}
+                              onRateLimit={registerRateLimit}
+                              targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                            />
+                          </Suspense>
                         )}
-
                         {(analysisTabMode === 'ALL' || analysisTabMode === 'CUSTOM') && (
-                          <CustomMatchAnalysisPanel
-                            apiBaseUrl={effectiveBaseUrl}
-                            cooldownSecondsLeft={cooldownSecondsLeft}
-                            onRateLimit={registerRateLimit}
-                            targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
-                          />
+                          <Suspense fallback={<LazyPanelFallback label="Analyse personnalisée" />}>
+                            <CustomMatchAnalysisPanel
+                              apiBaseUrl={effectiveBaseUrl}
+                              cooldownSecondsLeft={cooldownSecondsLeft}
+                              onRateLimit={registerRateLimit}
+                              targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                            />
+                          </Suspense>
                         )}
 
                         {/* Carte spéciale CORNERS VIP (API-Football v3 — zéro donnée inventée) */}
@@ -8179,9 +8223,11 @@ export default function App() {
                                 )}
 
                                 {/* Audit Backtest Comparatif & Calibration (V1 vs V2 Dixon-Coles MLE) */}
-                                <BacktestComparisonPanel
-                                  apiBaseUrl={IS_HOSTED_ON_RENDER ? '' : (apiTargetRef.current === 'render' ? activeRenderUrlRef.current : '')}
-                                />
+                                <Suspense fallback={<LazyPanelFallback label="Backtest comparatif" />}>
+                                  <BacktestComparisonPanel
+                                    apiBaseUrl={IS_HOSTED_ON_RENDER ? '' : (apiTargetRef.current === 'render' ? activeRenderUrlRef.current : '')}
+                                  />
+                                </Suspense>
 
                                 {/* Sélections écartées par transparence */}
                                 {rej?.counts && (
@@ -9336,7 +9382,7 @@ export default function App() {
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Version :</span>
-                            <span className="text-white">4.0.6 VIP (Dixon-Coles Unifié • 1+N+2=100,0% • PASSER)</span>
+                            <span className="text-white">4.0.7 VIP (Laboratoire VIP V2.2 • Dixon-Coles Unifié • PASSER)</span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-gray-400">Package Android :</span>
@@ -9413,12 +9459,14 @@ export default function App() {
                     )}
 
                     {phoneScreen === 'lab' && (
-                      <LaboratoireVipPanel
-                        apiBaseUrl={effectiveBaseUrl}
-                        selectableMatches={matches.length > 0 ? matches : historyMatches}
-                        initialMatchId={selectedAnalysisMatchId}
-                        targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
-                      />
+                      <Suspense fallback={<LazyPanelFallback label="Laboratoire VIP 7 moteurs" />}>
+                        <LaboratoireVipPanel
+                          apiBaseUrl={effectiveBaseUrl}
+                          selectableMatches={matches.length > 0 ? matches : historyMatches}
+                          initialMatchId={selectedAnalysisMatchId}
+                          targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                        />
+                      </Suspense>
                     )}
                   </div>
 
@@ -9807,12 +9855,12 @@ export default function App() {
 
               <div className="md:col-span-8 bg-[#09090c] flex flex-col overflow-hidden">
                 <div className="px-4 py-2 border-b border-[#262115] bg-[#101015] flex items-center justify-between text-xs font-mono text-gray-400">
-                  <span className="text-[#f5d77f] truncate">{selectedFile.path}</span>
-                  <span>{selectedFile.content.split('\n').length} lignes</span>
+                  <span className="text-[#f5d77f] truncate">{selectedFile ? selectedFile.path : 'Chargement des sources Android...'}</span>
+                  <span>{selectedFile ? `${selectedFile.content.split('\n').length} lignes` : '—'}</span>
                 </div>
 
                 <div className="flex-1 overflow-auto p-4 font-mono text-xs text-gray-200 leading-relaxed bg-[#07070a]">
-                  <pre className="whitespace-pre">{selectedFile.content}</pre>
+                  <pre className="whitespace-pre">{selectedFile ? selectedFile.content : 'Chargement des fichiers sources Android V4.0.7...'}</pre>
                 </div>
               </div>
             </div>
@@ -9845,7 +9893,9 @@ export default function App() {
 
               {/* PANNEAU OFFICIEL GITHUB OAUTH 2.0 & SYNCHRONISATION RÉELLE */}
               <div className="mb-5">
-                <GitHubConnectPanel onStatusChange={handleGithubStatusChange} />
+                <Suspense fallback={<LazyPanelFallback label="Connexion GitHub OAuth" />}>
+                  <GitHubConnectPanel onStatusChange={handleGithubStatusChange} />
+                </Suspense>
               </div>
 
               {/* RAPPEL DE TRANSPARENCE TECHNIQUE */}
@@ -9904,7 +9954,7 @@ export default function App() {
                   <div>
                     <div className="font-semibold text-white">Synchronisation GitHub (branche main) &amp; Render</div>
                     <div className="text-[11px] text-gray-300">
-                      Tous les fichiers corrigés sont prêts dans <strong className="text-white">DRABO73-SERVEUR-V4.0.1.zip</strong> pour votre dépôt <code className="text-white">arondrabo5-arch/DRABO73</code>.
+                      Utilisez la synchronisation OAuth GitHub ci-dessus pour publier la version <strong className="text-white">V4.0.7</strong> sur <code className="text-white">arondrabo5-arch/DRABO73</code> (archive serveur héritée <code className="text-gray-400">DRABO73-SERVEUR-V4.0.1.zip</code> conservée ci-dessous).
                     </div>
                   </div>
                 </div>
@@ -10107,7 +10157,7 @@ export default function App() {
                     className="bg-[#1b1810] hover:bg-[#2a2414] border border-[#d4af37]/50 text-[#f5d77f] font-semibold text-xs px-4 py-2.5 rounded-xl flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    <span>DRABO73-SERVEUR-V4.0.1.zip</span>
+                    <span>Archive héritée SERVEUR V4.0.1</span>
                   </button>
                   <button
                     onClick={handleDownloadApk}
@@ -10124,17 +10174,19 @@ export default function App() {
 
         {/* ================= RUBRIQUE INDÉPENDANTE : FIFA ESPORTS ================= */}
         {activeWorkspaceTab === 'fifa_esports' && (
-          <FifaEsportsPanel
-            apiBase={effectiveBaseUrl}
-            ownerToken={ownerToken}
-            vipCode={vipCodeInput}
-            isOwnerAdmin={isOwnerAdmin}
-            isVipActive={hasVipAccess}
-            onOpenVip={() => {
-              setActiveWorkspaceTab('simulator');
-              navigateToPhoneScreen('vip');
-            }}
-          />
+          <Suspense fallback={<LazyPanelFallback label="FIFA ESPORTS" />}>
+            <FifaEsportsPanel
+              apiBase={effectiveBaseUrl}
+              ownerToken={ownerToken}
+              vipCode={vipCodeInput}
+              isOwnerAdmin={isOwnerAdmin}
+              isVipActive={hasVipAccess}
+              onOpenVip={() => {
+                setActiveWorkspaceTab('simulator');
+                navigateToPhoneScreen('vip');
+              }}
+            />
+          </Suspense>
         )}
       </main>
 

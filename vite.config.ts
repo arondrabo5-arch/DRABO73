@@ -14,6 +14,29 @@ export default defineConfig(() => {
       outDir: 'dist',
       emptyOutDir: true,
       assetsDir: 'assets',
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'react-vendor',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'ui-vendor',
+                test: /node_modules[\\/](lucide-react|canvas-confetti|motion)[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'zip-vendor',
+                test: /node_modules[\\/](jszip|pako|lie|readable-stream|setimmediate)[\\/]/,
+                priority: 20,
+              },
+            ],
+          },
+        },
+      },
     },
     resolve: {
       alias: {

@@ -12,27 +12,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract and verify Android V4.0.7 sources
+      - name: Extract and verify Android V4.0.1 sources (64 files)
         run: |
-          set -euo pipefail
           rm -rf android_build
           mkdir -p android_build
-          ZIP_FILE="public/DRABO73-ANDROID-V4.0.7.zip"
-          test -f "$ZIP_FILE" || { echo "ERREUR: $ZIP_FILE introuvable."; exit 1; }
+          ZIP_FILE=$(ls -1t public/DRABO73-ANDROID-V4.0.1*.zip DRABO73-ANDROID-V4.0.1*.zip public/DRABO73-ANDROID-V4.0.0*.zip DRABO73-ANDROID-V4.0.0*.zip 2>/dev/null | head -n 1 || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERREUR: Aucune archive DRABO73-ANDROID-V4.0.1*.zip / V4.0.0*.zip trouvée."
+            exit 1
+          fi
           echo "Extraction de $ZIP_FILE..."
           python3 -m zipfile -e "$ZIP_FILE" android_build
-          BUILD_FILE=$(find android_build -path '*/app/build.gradle.kts' -print -quit)
-          test -n "$BUILD_FILE" || { echo "ERREUR: app/build.gradle.kts introuvable."; exit 1; }
-          ANDROID_ROOT=$(dirname "$(dirname "$BUILD_FILE")")
-          grep -q 'applicationId = "com.drabo73.vip.pronos"' "$BUILD_FILE"
-          grep -q 'versionCode = 17' "$BUILD_FILE"
-          grep -q 'versionName = "4.0.7"' "$BUILD_FILE"
-          grep -q 'SafeJson' "$ANDROID_ROOT/app/src/main/java/com/drabo73/vip/pronos/util/SafeJson.kt"
-          grep -q 'exactScoresTop10' "$ANDROID_ROOT/app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt"
-          grep -q 'https://drabo73-we6c.onrender.com' "$ANDROID_ROOT/app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt"
-          grep -q 'signature_motto' "$ANDROID_ROOT/app/src/main/res/values/strings.xml"
-          echo "Sources Android V4.0.7 (versionCode 17) vérifiées."
-          echo "ANDROID_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          grep -q 'applicationId = "com.drabo73.vip.pronos"' android_build/app/build.gradle.kts
+          grep -q 'versionCode = 11' android_build/app/build.gradle.kts
+          grep -q 'versionName = "4.0.1"' android_build/app/build.gradle.kts
+          grep -q 'https://drabo73-we6c.onrender.com' android_build/app/src/main/java/com/drabo73/vip/pronos/util/Constants.kt
+          grep -q 'MatchAnalysisCalculator' android_build/app/src/main/java/com/drabo73/vip/pronos/data/model/MatchAnalysis.kt
+          grep -q 'var autoMatchAnalysis: MatchAnalysis? = null' android_build/app/src/main/java/com/drabo73/vip/pronos/data/repository/PronoRepository.kt
+          grep -q 'signature_motto' android_build/app/src/main/res/values/strings.xml
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -109,7 +106,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: gradle-build-log-v4.0.7
+          name: gradle-build-log-v4.0.1
           path: /tmp/gradle_build.log
           if-no-files-found: ignore
 
@@ -136,6 +133,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.signing.outputs.has_release_key == 'true' && 'DRABO73-VIP-PRONOS-v4.0.7-release-signed-apk' || 'DRABO73-VIP-PRONOS-v4.0.7-debug-apk' }}
+          name: ${{ steps.signing.outputs.has_release_key == 'true' && 'DRABO73-VIP-PRONOS-v4.0.1-release-signed-apk' || 'DRABO73-VIP-PRONOS-v4.0.1-debug-apk' }}
           path: ${{ env.APK_PATH }}
           if-no-files-found: error

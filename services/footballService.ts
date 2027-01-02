@@ -164,13 +164,9 @@ function getStaleCached(key: string, maxStaleMs = MAX_STALE_FALLBACK_MS) {
 }
 
 // Limitation stricte de débit (football-data.org : max 10 req/min -> plafond interne à 9 req/60s + file séquentielle)
-// Le mock local des tests ne consomme pas le quota réel football-data.org.
-// En production, la protection reste strictement limitée à 9 requêtes/minute et 450 ms d'espacement.
-const IS_LOCAL_FOOTBALL_TEST = process.env.NODE_ENV === 'test' &&
-  String(process.env.DRABO_TEST_FOOTBALL_BASE_URL || '').startsWith('http://127.0.0.1:');
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const MAX_OUTBOUND_PER_WINDOW = IS_LOCAL_FOOTBALL_TEST ? 100 : 9;
-const MIN_REQUEST_SPACING_MS = IS_LOCAL_FOOTBALL_TEST ? 0 : 450;
+const MAX_OUTBOUND_PER_WINDOW = 9;
+const MIN_REQUEST_SPACING_MS = 450;
 const outboundTimestamps: number[] = [];
 let lastOutboundCallMs = 0;
 let upstreamCooldownUntilMs = 0;

@@ -3196,7 +3196,7 @@ async function handleFifaMatchesRequest(
     const rawLimit = Number(req.query.per_page || req.query.limit) || 50;
     const limit = Math.min(100, Math.max(1, Math.floor(rawLimit)));
     const rawPage = Number(req.query.page) || 1;
-    const page = Math.min(100, Math.max(1, Math.floor(rawPage)));
+    const page = Math.min(1000, Math.max(1, Math.floor(rawPage)));
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
 
     const matchesRes = await fifaEsportsService.getFifaMatches({ type: mode, limit, page, bypassCache });
@@ -3212,6 +3212,8 @@ async function handleFifaMatchesRequest(
         mode,
         page,
         perPage: limit,
+        effectivePerPage: limit,
+        totalAvailable: null,
         hasMore: false,
         matches: [],
         total: 0,
@@ -3244,6 +3246,12 @@ async function handleFifaMatchesRequest(
             : 'Aucun match EA SPORTS FC / FIFA retourné par PandaScore pour ce filtre.')
       : matchesRes.message;
 
+    const paginationMeta = matchesRes.paginationMeta;
+    const effectivePerPage = paginationMeta?.effectivePerPage || limit;
+    const honestHasMore = typeof paginationMeta?.hasMore === 'boolean'
+      ? paginationMeta.hasMore
+      : (enriched.length > 0 && enriched.length >= effectivePerPage);
+
     return res.json({
       ...matchesRes,
       message: emptyMessage,
@@ -3258,7 +3266,12 @@ async function handleFifaMatchesRequest(
       mode,
       page,
       perPage: limit,
-      hasMore: enriched.length === limit,
+      effectivePerPage,
+      pageHeader: paginationMeta?.pageHeader ?? page,
+      perPageHeader: paginationMeta?.perPageHeader ?? effectivePerPage,
+      totalAvailable: paginationMeta?.totalHeader ?? null,
+      pagination: paginationMeta || null,
+      hasMore: honestHasMore,
       total: enriched.length,
       count: enriched.length,
       matches: enriched,
@@ -3445,7 +3458,8 @@ app.get('/api/fifa/history', async (req, res) => {
   try {
     const access = resolveFifaAccess(req);
     const limit = Math.min(100, Math.max(1, Number(req.query.per_page || req.query.limit) || 60));
-    const page = Math.min(100, Math.max(1, Math.floor(Number(req.query.page) || 1)));
+    const rawPage = Number(req.query.page) || 1;
+    const page = Math.min(1000, Math.max(1, Math.floor(rawPage)));
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const [pastRes, backtestPoolRes] = await Promise.all([
       fifaEsportsService.getFifaMatches({ type: 'past', limit, page, bypassCache }),
@@ -3472,6 +3486,11 @@ app.get('/api/fifa/history', async (req, res) => {
       .sort((a, b) => (b.eloRating ?? 1500) - (a.eloRating ?? 1500) || (b.winRatePct ?? -1) - (a.winRatePct ?? -1))
       .slice(0, 40);
     const backtest = fifaEsportsService.runFifaBacktest(backtestSource);
+    const pastPagination = pastRes.paginationMeta;
+    const effectivePerPage = pastPagination?.effectivePerPage || limit;
+    const honestHasMore = typeof pastPagination?.hasMore === 'boolean'
+      ? pastPagination.hasMore
+      : (pastRes.data.length > 0 && pastRes.data.length >= effectivePerPage);
 
     return res.json({
       status: pastRes.status,
@@ -3493,7 +3512,11 @@ app.get('/api/fifa/history', async (req, res) => {
       access,
       page,
       perPage: limit,
-      hasMore: pastRes.data.length === limit,
+      effectivePerPage,
+      totalAvailable: pastPagination?.totalHeader ?? null,
+      pagination: pastPagination || null,
+      rateLimit: pastRes.rateLimit || null,
+      hasMore: honestHasMore,
       resultsCount: scored.length,
       results: scored,
       performances,

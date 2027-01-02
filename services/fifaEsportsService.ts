@@ -289,6 +289,20 @@ export interface FifaProviderStatus {
   note: string;
 }
 
+export interface FifaPaginationMeta {
+  endpoint: FifaEndpointKey;
+  totalHeader: number | null;
+  pageHeader: number | null;
+  perPageHeader: number | null;
+  requestedPage: number;
+  requestedPerPage: number;
+  effectivePerPage: number;
+  returnedCount: number;
+  hasMore: boolean;
+}
+
+export type FifaEndpointKey = 'upcoming' | 'running' | 'past' | 'players' | 'teams' | 'other';
+
 export interface FifaFetchResult<T> {
   status: 'OK' | 'UNAVAILABLE';
   success: boolean;
@@ -301,6 +315,13 @@ export interface FifaFetchResult<T> {
   cached: boolean;
   updatedAtUtc: string;
   data: T;
+  paginationMeta?: FifaPaginationMeta;
+  rateLimit?: {
+    limit: number | null;
+    remaining: number | null;
+    cooldownActive: boolean;
+    cooldownRemainingSeconds: number;
+  };
   upcomingDiagnostics?: {
     primaryEndpointChecked: boolean;
     secondaryFilterChecked: boolean;
@@ -335,10 +356,28 @@ interface CacheEntry<T> {
   expiresAt: number;
   updatedAtUtc: string;
   gameSlugUsed: string | null;
+  paginationMeta?: FifaPaginationMeta;
 }
 
 const apiCache = new Map<string, CacheEntry<unknown>>();
 let rateLimitCooldownUntil = 0;
+
+function getPandaScoreBaseUrl(): string {
+  const custom = process.env.PANDASCORE_BASE_URL;
+  if (typeof custom === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)?$/i.test(custom.trim())) {
+    return custom.trim().replace(/\/+$/, '');
+  }
+  return PANDASCORE_BASE_URL;
+}
+
+function emptyEndpointPagination() {
+  return {
+    totalHeader: null as number | null,
+    pageHeader: null as number | null,
+    perPageHeader: null as number | null,
+    updatedAtUtc: null as string | null,
+  };
+}
 
 const fifaRuntimeStats = {
   lastSuccessSyncAtUtc: null as string | null,
@@ -350,9 +389,48 @@ const fifaRuntimeStats = {
   lastTotalHeader: null as number | null,
   lastPageHeader: null as number | null,
   lastPerPageHeader: null as number | null,
+  paginationByEndpoint: {
+    upcoming: emptyEndpointPagination(),
+    running: emptyEndpointPagination(),
+    past: emptyEndpointPagination(),
+    players: emptyEndpointPagination(),
+    teams: emptyEndpointPagination(),
+  } as Record<Exclude<FifaEndpointKey, 'other'>, ReturnType<typeof emptyEndpointPagination>>,
   requestsCount: 0,
   lastOfficialFinishedAt: null as string | null,
 };
+
+function getRateLimitSnapshot() {
+  const cooldownMs = Math.max(0, rateLimitCooldownUntil - Date.now());
+  return {
+    limit: fifaRuntimeStats.rateLimitLimit,
+    remaining: fifaRuntimeStats.rateLimitRemaining,
+    cooldownActive: cooldownMs > 0,
+    cooldownRemainingSeconds: Math.ceil(cooldownMs / 1000),
+  };
+}
+
+function isQuotaConstrained(): boolean {
+  if (Date.now() < rateLimitCooldownUntil) return true;
+  if (fifaRuntimeStats.rateLimitRemaining !== null && fifaRuntimeStats.rateLimitRemaining <= 5) {
+    return true;
+  }
+  return false;
+}
+
+export function getFifaRuntimeDiagnostics() {
+  return {
+    ...fifaRuntimeStats,
+    paginationByEndpoint: {
+      upcoming: { ...fifaRuntimeStats.paginationByEndpoint.upcoming },
+      running: { ...fifaRuntimeStats.paginationByEndpoint.running },
+      past: { ...fifaRuntimeStats.paginationByEndpoint.past },
+      players: { ...fifaRuntimeStats.paginationByEndpoint.players },
+      teams: { ...fifaRuntimeStats.paginationByEndpoint.teams },
+    },
+    rateLimit: getRateLimitSnapshot(),
+  };
+}
 
 function round1(val: number): number {
   return Math.round(val * 10) / 10;
@@ -1427,12 +1505,74 @@ export function runFifaBacktest(rawMatches: FifaMatchRecord[]): FifaBacktestRepo
   };
 }
 
+interface PandaScoreHttpResult {
+  ok: boolean;
+  status: number;
+  data: unknown;
+  errorCode: string | null;
+  message: string;
+  totalHeader: number | null;
+  pageHeader: number | null;
+  perPageHeader: number | null;
+}
+
+function parseRetryAfterMs(raw: string | null): number {
+  if (!raw) return 60_000;
+  const trimmed = raw.trim();
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    return clamp(Math.round(Number(trimmed) * 1000), 15_000, 300_000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return clamp(dateMs - Date.now(), 15_000, 300_000);
+  }
+  return 60_000;
+}
+
+function buildPaginationMeta(
+  endpoint: FifaEndpointKey,
+  requestedPage: number,
+  requestedPerPage: number,
+  returnedCount: number,
+  headers: { totalHeader: number | null; pageHeader: number | null; perPageHeader: number | null },
+): FifaPaginationMeta {
+  const effectivePerPage =
+    headers.perPageHeader !== null && headers.perPageHeader > 0
+      ? Math.min(requestedPerPage, headers.perPageHeader)
+      : requestedPerPage;
+  const hasMore =
+    headers.totalHeader !== null
+      ? requestedPage * (headers.perPageHeader && headers.perPageHeader > 0 ? headers.perPageHeader : effectivePerPage) < headers.totalHeader
+      : returnedCount > 0 && returnedCount >= effectivePerPage;
+  return {
+    endpoint,
+    totalHeader: headers.totalHeader,
+    pageHeader: headers.pageHeader,
+    perPageHeader: headers.perPageHeader,
+    requestedPage,
+    requestedPerPage,
+    effectivePerPage,
+    returnedCount,
+    hasMore,
+  };
+}
+
 async function fetchPandaScoreJson(
   apiPath: string,
   token: string,
-): Promise<{ ok: boolean; status: number; data: unknown; errorCode: string | null; message: string }> {
+  endpointKey: FifaEndpointKey = 'other',
+): Promise<PandaScoreHttpResult> {
   if (!apiPath.startsWith('/')) {
-    return { ok: false, status: 400, data: null, errorCode: 'INVALID_PATH', message: 'Chemin API invalide.' };
+    return {
+      ok: false,
+      status: 400,
+      data: null,
+      errorCode: 'INVALID_PATH',
+      message: 'Chemin API invalide.',
+      totalHeader: null,
+      pageHeader: null,
+      perPageHeader: null,
+    };
   }
   if (Date.now() < rateLimitCooldownUntil) {
     const waitSec = Math.ceil((rateLimitCooldownUntil - Date.now()) / 1000);
@@ -1442,6 +1582,9 @@ async function fetchPandaScoreJson(
       data: null,
       errorCode: 'RATE_LIMIT_EXCEEDED',
       message: `Limite PandaScore active. Réessayez dans ${waitSec}s.`,
+      totalHeader: null,
+      pageHeader: null,
+      perPageHeader: null,
     };
   }
 
@@ -1449,12 +1592,12 @@ async function fetchPandaScoreJson(
   const timeout = setTimeout(() => controller.abort(), 12000);
   fifaRuntimeStats.requestsCount += 1;
   try {
-    const resp = await fetch(`${PANDASCORE_BASE_URL}${apiPath}`, {
+    const resp = await fetch(`${getPandaScoreBaseUrl()}${apiPath}`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
-        'User-Agent': 'DRABO73-VIP-PRONOS/4.0.4',
+        'User-Agent': 'DRABO73-VIP-PRONOS/4.0.7',
       },
       signal: controller.signal,
     });
@@ -1472,21 +1615,43 @@ async function fetchPandaScoreJson(
     const xPage = parseHeaderInt('x-page');
     const xPerPage = parseHeaderInt('x-per-page');
     if (rlLimit !== null) fifaRuntimeStats.rateLimitLimit = rlLimit;
-    if (rlRem !== null) fifaRuntimeStats.rateLimitRemaining = rlRem;
-    if (xTotal !== null) fifaRuntimeStats.lastTotalHeader = xTotal;
-    if (xPage !== null) fifaRuntimeStats.lastPageHeader = xPage;
-    if (xPerPage !== null) fifaRuntimeStats.lastPerPageHeader = xPerPage;
+    if (rlRem !== null) {
+      fifaRuntimeStats.rateLimitRemaining = rlRem;
+      if (rlRem <= 0) {
+        rateLimitCooldownUntil = Math.max(rateLimitCooldownUntil, Date.now() + parseRetryAfterMs(resp.headers.get('retry-after')));
+      }
+    }
+    if (endpointKey !== 'other') {
+      const slot = fifaRuntimeStats.paginationByEndpoint[endpointKey];
+      if (xTotal !== null) slot.totalHeader = xTotal;
+      if (xPage !== null) slot.pageHeader = xPage;
+      if (xPerPage !== null) slot.perPageHeader = xPerPage;
+      slot.updatedAtUtc = new Date().toISOString();
+    }
+    // Conserve les en-têtes globaux sans jamais écraser un total > 0 par un 0 d'un endpoint vide en parallèle
+    if (xTotal !== null && (endpointKey === 'past' || xTotal > 0 || fifaRuntimeStats.lastTotalHeader === null)) {
+      fifaRuntimeStats.lastTotalHeader = xTotal;
+      if (xPage !== null) fifaRuntimeStats.lastPageHeader = xPage;
+      if (xPerPage !== null) fifaRuntimeStats.lastPerPageHeader = xPerPage;
+    } else if (fifaRuntimeStats.lastTotalHeader === null) {
+      if (xPage !== null) fifaRuntimeStats.lastPageHeader = xPage;
+      if (xPerPage !== null) fifaRuntimeStats.lastPerPageHeader = xPerPage;
+    }
 
     if (resp.status === 429) {
-      rateLimitCooldownUntil = Date.now() + 60_000;
+      const waitMs = parseRetryAfterMs(resp.headers.get('retry-after'));
+      rateLimitCooldownUntil = Date.now() + waitMs;
       fifaRuntimeStats.lastErrorCode = 'RATE_LIMIT_EXCEEDED';
-      fifaRuntimeStats.lastErrorMessage = 'Limite de requêtes PandaScore atteinte (HTTP 429).';
+      fifaRuntimeStats.lastErrorMessage = `Limite de requêtes PandaScore atteinte (HTTP 429). Pause ${Math.ceil(waitMs / 1000)}s.`;
       return {
         ok: false,
         status: 429,
         data: null,
         errorCode: 'RATE_LIMIT_EXCEEDED',
-        message: 'Limite de requêtes PandaScore atteinte (HTTP 429). Cache et délai de protection activés.',
+        message: `Limite de requêtes PandaScore atteinte (HTTP 429). Cache et pause de ${Math.ceil(waitMs / 1000)}s activés.`,
+        totalHeader: xTotal,
+        pageHeader: xPage,
+        perPageHeader: xPerPage,
       };
     }
 
@@ -1502,27 +1667,63 @@ async function fetchPandaScoreJson(
       const msg = parsed?.error || 'Clé PandaScore invalide ou non autorisée pour cet endpoint.';
       fifaRuntimeStats.lastErrorCode = 'INVALID_API_KEY';
       fifaRuntimeStats.lastErrorMessage = msg;
-      return { ok: false, status: resp.status, data: parsed, errorCode: 'INVALID_API_KEY', message: msg };
+      return {
+        ok: false,
+        status: resp.status,
+        data: parsed,
+        errorCode: 'INVALID_API_KEY',
+        message: msg,
+        totalHeader: xTotal,
+        pageHeader: xPage,
+        perPageHeader: xPerPage,
+      };
     }
 
     if (resp.status === 404) {
       const msg = `Endpoint PandaScore introuvable (${apiPath}).`;
       fifaRuntimeStats.lastErrorCode = 'ENDPOINT_NOT_FOUND';
       fifaRuntimeStats.lastErrorMessage = msg;
-      return { ok: false, status: 404, data: parsed, errorCode: 'ENDPOINT_NOT_FOUND', message: msg };
+      return {
+        ok: false,
+        status: 404,
+        data: parsed,
+        errorCode: 'ENDPOINT_NOT_FOUND',
+        message: msg,
+        totalHeader: xTotal,
+        pageHeader: xPage,
+        perPageHeader: xPerPage,
+      };
     }
 
     if (!resp.ok) {
       const msg = parsed?.error || `Erreur PandaScore HTTP ${resp.status}.`;
       fifaRuntimeStats.lastErrorCode = `HTTP_${resp.status}`;
       fifaRuntimeStats.lastErrorMessage = msg;
-      return { ok: false, status: resp.status, data: parsed, errorCode: `HTTP_${resp.status}`, message: msg };
+      return {
+        ok: false,
+        status: resp.status,
+        data: parsed,
+        errorCode: `HTTP_${resp.status}`,
+        message: msg,
+        totalHeader: xTotal,
+        pageHeader: xPage,
+        perPageHeader: xPerPage,
+      };
     }
 
     fifaRuntimeStats.lastSuccessSyncAtUtc = new Date().toISOString();
     fifaRuntimeStats.lastErrorCode = null;
     fifaRuntimeStats.lastErrorMessage = null;
-    return { ok: true, status: resp.status, data: parsed, errorCode: null, message: 'OK' };
+    return {
+      ok: true,
+      status: resp.status,
+      data: parsed,
+      errorCode: null,
+      message: 'OK',
+      totalHeader: xTotal,
+      pageHeader: xPage,
+      perPageHeader: xPerPage,
+    };
   } catch (err: any) {
     const isAbort = err?.name === 'AbortError';
     const errCode = isAbort ? 'UPSTREAM_TIMEOUT' : 'NETWORK_ERROR';
@@ -1531,7 +1732,16 @@ async function fetchPandaScoreJson(
       : 'Impossible de joindre PandaScore API actuellement.';
     fifaRuntimeStats.lastErrorCode = errCode;
     fifaRuntimeStats.lastErrorMessage = msg;
-    return { ok: false, status: isAbort ? 504 : 502, data: null, errorCode: errCode, message: msg };
+    return {
+      ok: false,
+      status: isAbort ? 504 : 502,
+      data: null,
+      errorCode: errCode,
+      message: msg,
+      totalHeader: null,
+      pageHeader: null,
+      perPageHeader: null,
+    };
   } finally {
     clearTimeout(timeout);
   }
@@ -1542,7 +1752,11 @@ async function fetchWithGameFallback<T>(
   subPath: string,
   bypassCache: boolean,
   transform: (raw: unknown, gameSlug: string) => T,
+  metaOpts: { endpointKey?: FifaEndpointKey; page?: number; perPage?: number } = {},
 ): Promise<FifaFetchResult<T | null>> {
+  const endpointKey = metaOpts.endpointKey || 'other';
+  const reqPage = metaOpts.page || 1;
+  const reqPerPage = metaOpts.perPage || 50;
   const keyInfo = sanitizePandaScoreKey();
   const nowIso = new Date().toISOString();
 
@@ -1560,6 +1774,7 @@ async function fetchWithGameFallback<T>(
       cached: false,
       updatedAtUtc: nowIso,
       data: null,
+      rateLimit: getRateLimitSnapshot(),
       disclaimer: DEFAULT_DISCLAIMER,
     };
   }
@@ -1579,6 +1794,31 @@ async function fetchWithGameFallback<T>(
         cached: true,
         updatedAtUtc: cached.updatedAtUtc,
         data: cached.value as T,
+        paginationMeta: cached.paginationMeta,
+        rateLimit: getRateLimitSnapshot(),
+        disclaimer: DEFAULT_DISCLAIMER,
+      };
+    }
+  }
+
+  // Si en pause 429, retourner le cache existant (même expiré) si disponible avant d'échouer honnêtement
+  if (Date.now() < rateLimitCooldownUntil) {
+    const stale = apiCache.get(cacheKey);
+    if (stale) {
+      return {
+        status: 'OK',
+        success: true,
+        available: true,
+        statusLabel: 'DONNÉES RÉELLES (CACHE SECOURS 429)',
+        reasonCode: 'RATE_LIMIT_EXCEEDED',
+        message: `Pause quota PandaScore active (${Math.ceil((rateLimitCooldownUntil - Date.now()) / 1000)}s). Dernières données réelles en cache conservées.`,
+        gameSlugUsed: stale.gameSlugUsed,
+        source: 'PandaScore REST API',
+        cached: true,
+        updatedAtUtc: stale.updatedAtUtc,
+        data: stale.value as T,
+        paginationMeta: stale.paginationMeta,
+        rateLimit: getRateLimitSnapshot(),
         disclaimer: DEFAULT_DISCLAIMER,
       };
     }
@@ -1589,14 +1829,19 @@ async function fetchWithGameFallback<T>(
     message: 'Aucun endpoint FIFA / EA SPORTS FC n’a répondu.',
     status: 503,
   };
-  let emptyFallback: { value: T; slug: string } | null = null;
+  let emptyFallback: { value: T; slug: string; paginationMeta: FifaPaginationMeta } | null = null;
 
   for (const slug of [FIFA_FALLBACK_GAME_SLUG, FIFA_PRIMARY_GAME_SLUG]) {
-    const res = await fetchPandaScoreJson(`/${slug}${subPath}`, keyInfo.key);
+    if (emptyFallback && isQuotaConstrained()) {
+      break;
+    }
+    const res = await fetchPandaScoreJson(`/${slug}${subPath}`, keyInfo.key, endpointKey);
     if (res.ok) {
       const value = transform(res.data, slug);
+      const count = Array.isArray(value) ? value.length : (value ? 1 : 0);
+      const paginationMeta = buildPaginationMeta(endpointKey, reqPage, reqPerPage, count, res);
       if (Array.isArray(value) && value.length === 0) {
-        if (!emptyFallback) emptyFallback = { value, slug };
+        if (!emptyFallback) emptyFallback = { value, slug, paginationMeta };
         continue;
       }
       apiCache.set(cacheKey, {
@@ -1604,6 +1849,7 @@ async function fetchWithGameFallback<T>(
         expiresAt: Date.now() + FIFA_CACHE_TTL_MS,
         updatedAtUtc: nowIso,
         gameSlugUsed: slug,
+        paginationMeta,
       });
       return {
         status: 'OK',
@@ -1617,6 +1863,8 @@ async function fetchWithGameFallback<T>(
         cached: false,
         updatedAtUtc: nowIso,
         data: value,
+        paginationMeta,
+        rateLimit: getRateLimitSnapshot(),
         disclaimer: DEFAULT_DISCLAIMER,
       };
     }
@@ -1633,6 +1881,7 @@ async function fetchWithGameFallback<T>(
       expiresAt: Date.now() + FIFA_CACHE_TTL_MS,
       updatedAtUtc: nowIso,
       gameSlugUsed: emptyFallback.slug,
+      paginationMeta: emptyFallback.paginationMeta,
     });
     return {
       status: 'OK',
@@ -1646,6 +1895,8 @@ async function fetchWithGameFallback<T>(
       cached: false,
       updatedAtUtc: nowIso,
       data: emptyFallback.value,
+      paginationMeta: emptyFallback.paginationMeta,
+      rateLimit: getRateLimitSnapshot(),
       disclaimer: DEFAULT_DISCLAIMER,
     };
   }
@@ -1662,6 +1913,7 @@ async function fetchWithGameFallback<T>(
     cached: false,
     updatedAtUtc: nowIso,
     data: null,
+    rateLimit: getRateLimitSnapshot(),
     disclaimer: DEFAULT_DISCLAIMER,
   };
 }
@@ -1674,7 +1926,7 @@ export async function getFifaMatches(options: {
 } = {}): Promise<FifaFetchResult<FifaMatchRecord[]>> {
   const type = options.type || 'all';
   const limit = clamp(Math.floor(Number(options.limit) || 40), 1, 100);
-  const page = clamp(Math.floor(Number(options.page) || 1), 1, 100);
+  const page = clamp(Math.floor(Number(options.page) || 1), 1, 1000);
 
   if (type === 'all') {
     const [runningRes, upcomingRes, pastRes] = await Promise.all([
@@ -1701,6 +1953,12 @@ export async function getFifaMatches(options: {
       const tb = parseTs(b.beginAt);
       return a.status === 'not_started' ? ta - tb : tb - ta;
     });
+    const combinedHasMore = Boolean(
+      runningRes.paginationMeta?.hasMore ||
+      upcomingRes.paginationMeta?.hasMore ||
+      pastRes.paginationMeta?.hasMore,
+    );
+    const pastMeta = pastRes.paginationMeta;
     return {
       ...baseRes,
       status: anyAvailable ? 'OK' : 'UNAVAILABLE',
@@ -1713,6 +1971,20 @@ export async function getFifaMatches(options: {
       message: anyAvailable
         ? `Données réelles fusionnées PandaScore (/${baseRes.gameSlugUsed || FIFA_FALLBACK_GAME_SLUG}) : ${runningRes.data.length} en cours, ${upcomingRes.data.length} à venir, ${pastRes.data.length} terminé(s) (page ${page}).`
         : (pastRes.message || upcomingRes.message),
+      paginationMeta: pastMeta
+        ? { ...pastMeta, returnedCount: merged.length, hasMore: combinedHasMore }
+        : {
+            endpoint: 'other',
+            totalHeader: null,
+            pageHeader: page,
+            perPageHeader: limit,
+            requestedPage: page,
+            requestedPerPage: limit,
+            effectivePerPage: limit,
+            returnedCount: merged.length,
+            hasMore: combinedHasMore,
+          },
+      rateLimit: getRateLimitSnapshot(),
       upcomingDiagnostics: upcomingRes.upcomingDiagnostics,
       data: merged,
     };
@@ -1743,6 +2015,7 @@ export async function getFifaMatches(options: {
       }
       return normalized;
     },
+    { endpointKey: type, page, perPage: limit },
   );
 
   const list = result.data || [];
@@ -1760,8 +2033,8 @@ export async function getFifaMatches(options: {
     }
   }
 
-  // Si /matches/upcoming renvoie 0 match, sonder aussi /matches?filter[status]=not_started&sort=begin_at
-  if (type === 'upcoming' && result.available && list.length === 0) {
+  // Si /matches/upcoming renvoie 0 match (et quota disponible), sonder aussi /matches?filter[status]=not_started&sort=begin_at
+  if (type === 'upcoming' && result.available && list.length === 0 && !isQuotaConstrained()) {
     const secondary = await fetchWithGameFallback<FifaMatchRecord[]>(
       `matches:upcoming_filter:${limit}:${page}`,
       `/matches?filter[status]=not_started&sort=begin_at&page[number]=${page}&page[size]=${limit}`,
@@ -1774,6 +2047,7 @@ export async function getFifaMatches(options: {
             .filter((m): m is FifaMatchRecord => m !== null),
         );
       },
+      { endpointKey: 'upcoming', page, perPage: limit },
     );
     const secList = secondary.data || [];
     const explanation = secList.length > 0
@@ -1784,6 +2058,7 @@ export async function getFifaMatches(options: {
       ...(secList.length > 0 ? secondary : result),
       data: secList.length > 0 ? secList : list,
       message: explanation,
+      rateLimit: getRateLimitSnapshot(),
       upcomingDiagnostics: {
         primaryEndpointChecked: true,
         secondaryFilterChecked: true,
@@ -1800,6 +2075,7 @@ export async function getFifaMatches(options: {
     return {
       ...result,
       data: list,
+      rateLimit: getRateLimitSnapshot(),
       upcomingDiagnostics: {
         primaryEndpointChecked: true,
         secondaryFilterChecked: false,
@@ -1807,13 +2083,16 @@ export async function getFifaMatches(options: {
         primaryCount: list.length,
         secondaryCount: 0,
         lastOfficialFinishedAt: fifaRuntimeStats.lastOfficialFinishedAt,
-        explanation: `${list.length} match(s) officiel(s) programmé(s) récupéré(s) via PandaScore (/${result.gameSlugUsed || FIFA_FALLBACK_GAME_SLUG}).`,
+        explanation: list.length > 0
+          ? `${list.length} match(s) officiel(s) programmé(s) récupéré(s) via PandaScore (/${result.gameSlugUsed || FIFA_FALLBACK_GAME_SLUG}).`
+          : 'Aucun match à venir actuellement (vérification secondaire différée pour préserver le quota PandaScore).',
       },
     };
   }
 
   return {
     ...result,
+    rateLimit: getRateLimitSnapshot(),
     data: list,
   };
 }
@@ -1821,6 +2100,7 @@ export async function getFifaMatches(options: {
 /**
  * Charge jusqu'à `maxPages` (défaut 2, soit 200 matchs max) de l'historique officiel terminé,
  * dédupliqué et mis en cache 15 minutes pour alimenter les analyses et le backtest FIFA.
+ * S'arrête immédiatement si X-Total est atteint ou si le quota PandaScore devient faible.
  */
 export async function getFifaHistoryPool(options: {
   perPage?: number;
@@ -1830,12 +2110,21 @@ export async function getFifaHistoryPool(options: {
   const perPage = clamp(Math.floor(Number(options.perPage) || 100), 10, 100);
   const maxPages = clamp(Math.floor(Number(options.maxPages) || 2), 1, 3);
   const page1 = await getFifaMatches({ type: 'past', limit: perPage, page: 1, bypassCache: options.bypassCache });
-  if (!page1.available || page1.data.length < Math.max(10, Math.floor(perPage * 0.5)) || maxPages < 2) {
-    const finished1 = (page1.data || []).filter((m) => m.status === 'finished');
-    return { ...page1, data: finished1 };
+  const totalKnown = page1.paginationMeta?.totalHeader ?? null;
+  const page1HasMore = page1.paginationMeta?.hasMore ?? (page1.data.length >= Math.max(10, Math.floor(perPage * 0.5)));
+  if (
+    !page1.available ||
+    !page1HasMore ||
+    (totalKnown !== null && page1.data.length >= totalKnown) ||
+    maxPages < 2 ||
+    isQuotaConstrained()
+  ) {
+    const finished1 = deduplicateFifaMatches((page1.data || []).filter((m) => m.status === 'finished'));
+    return { ...page1, data: finished1, rateLimit: getRateLimitSnapshot() };
   }
   const extraPromises: Array<Promise<FifaFetchResult<FifaMatchRecord[]>>> = [];
   for (let p = 2; p <= maxPages; p += 1) {
+    if (totalKnown !== null && (p - 1) * perPage >= totalKnown) break;
     extraPromises.push(getFifaMatches({ type: 'past', limit: perPage, page: p, bypassCache: options.bypassCache }));
   }
   const extras = await Promise.all(extraPromises);
@@ -1846,6 +2135,7 @@ export async function getFifaHistoryPool(options: {
   return {
     ...page1,
     message: `${combined.length} match(s) officiel(s) terminé(s) dédupliqué(s) (${1 + extras.filter((e) => e.data.length > 0).length} page(s) PandaScore).`,
+    rateLimit: getRateLimitSnapshot(),
     data: combined,
   };
 }
@@ -1856,7 +2146,7 @@ export async function getFifaPlayers(options: {
   bypassCache?: boolean;
 } = {}): Promise<FifaFetchResult<FifaEntity[]>> {
   const limit = clamp(Math.floor(Number(options.limit) || 50), 1, 100);
-  const page = clamp(Math.floor(Number(options.page) || 1), 1, 100);
+  const page = clamp(Math.floor(Number(options.page) || 1), 1, 1000);
   const result = await fetchWithGameFallback<FifaEntity[]>(
     `players:${limit}:${page}`,
     `/players?page[number]=${page}&page[size]=${limit}`,
@@ -1876,9 +2166,10 @@ export async function getFifaPlayers(options: {
         }))
         .filter((p) => p.id > 0 && p.name.length > 0);
     },
+    { endpointKey: 'players', page, perPage: limit },
   );
 
-  return { ...result, data: result.data || [] };
+  return { ...result, rateLimit: getRateLimitSnapshot(), data: result.data || [] };
 }
 
 export async function getFifaTeams(options: {
@@ -1887,7 +2178,7 @@ export async function getFifaTeams(options: {
   bypassCache?: boolean;
 } = {}): Promise<FifaFetchResult<FifaEntity[]>> {
   const limit = clamp(Math.floor(Number(options.limit) || 50), 1, 100);
-  const page = clamp(Math.floor(Number(options.page) || 1), 1, 100);
+  const page = clamp(Math.floor(Number(options.page) || 1), 1, 1000);
   const result = await fetchWithGameFallback<FifaEntity[]>(
     `teams:${limit}:${page}`,
     `/teams?page[number]=${page}&page[size]=${limit}`,
@@ -1907,9 +2198,10 @@ export async function getFifaTeams(options: {
         }))
         .filter((t) => t.id > 0 && t.name.length > 0);
     },
+    { endpointKey: 'teams', page, perPage: limit },
   );
 
-  return { ...result, data: result.data || [] };
+  return { ...result, rateLimit: getRateLimitSnapshot(), data: result.data || [] };
 }
 
 export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = {}) {
@@ -1928,6 +2220,23 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
     overview: '/api/fifa/overview',
   };
   const dataPolicy = 'Données officielles PandaScore uniquement. Aucune rencontre, statistique ou prédiction inventée.';
+
+  const buildPaginationPayload = () => {
+    const pastSlot = fifaRuntimeStats.paginationByEndpoint.past;
+    return {
+      cacheTtlMinutes: status.cacheTtlMinutes,
+      lastTotalHeader: pastSlot.totalHeader ?? fifaRuntimeStats.lastTotalHeader,
+      lastPageHeader: pastSlot.pageHeader ?? fifaRuntimeStats.lastPageHeader,
+      lastPerPageHeader: pastSlot.perPageHeader ?? fifaRuntimeStats.lastPerPageHeader,
+      byEndpoint: {
+        upcoming: { ...fifaRuntimeStats.paginationByEndpoint.upcoming },
+        running: { ...fifaRuntimeStats.paginationByEndpoint.running },
+        past: { ...fifaRuntimeStats.paginationByEndpoint.past },
+        players: { ...fifaRuntimeStats.paginationByEndpoint.players },
+        teams: { ...fifaRuntimeStats.paginationByEndpoint.teams },
+      },
+    };
+  };
 
   if (!status.configured) {
     return {
@@ -1948,17 +2257,8 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
       goalsStatsAvailable: false,
       lastSuccessSyncAtUtc: fifaRuntimeStats.lastSuccessSyncAtUtc,
       lastOfficialFinishedAt: fifaRuntimeStats.lastOfficialFinishedAt,
-      rateLimit: {
-        limit: fifaRuntimeStats.rateLimitLimit,
-        remaining: fifaRuntimeStats.rateLimitRemaining,
-        cooldownActive: Date.now() < rateLimitCooldownUntil,
-      },
-      pagination: {
-        cacheTtlMinutes: status.cacheTtlMinutes,
-        lastTotalHeader: fifaRuntimeStats.lastTotalHeader,
-        lastPageHeader: fifaRuntimeStats.lastPageHeader,
-        lastPerPageHeader: fifaRuntimeStats.lastPerPageHeader,
-      },
+      rateLimit: getRateLimitSnapshot(),
+      pagination: buildPaginationPayload(),
       requestsCount: fifaRuntimeStats.requestsCount,
       endpoints,
       dataPolicy,
@@ -2011,19 +2311,10 @@ export async function diagnoseFifaProvider(options: { bypassCache?: boolean } = 
     upcomingDiagnostics: upcomingProbe.upcomingDiagnostics || null,
     lastSuccessSyncAtUtc: fifaRuntimeStats.lastSuccessSyncAtUtc,
     lastOfficialFinishedAt: fifaRuntimeStats.lastOfficialFinishedAt,
-    rateLimit: {
-      limit: fifaRuntimeStats.rateLimitLimit,
-      remaining: fifaRuntimeStats.rateLimitRemaining,
-      cooldownActive: Date.now() < rateLimitCooldownUntil,
-    },
-    pagination: {
-      cacheTtlMinutes: status.cacheTtlMinutes,
-      lastTotalHeader: fifaRuntimeStats.lastTotalHeader,
-      lastPageHeader: fifaRuntimeStats.lastPageHeader,
-      lastPerPageHeader: fifaRuntimeStats.lastPerPageHeader,
-    },
+    rateLimit: getRateLimitSnapshot(),
+    pagination: buildPaginationPayload(),
     requestsCount: fifaRuntimeStats.requestsCount,
-    cached: Boolean(pastProbe.cached && upcomingProbe.cached),
+    cached: Boolean(pastProbe.cached && runningProbe.cached && upcomingProbe.cached),
     endpoints,
     dataPolicy,
     checkedAtUtc,
