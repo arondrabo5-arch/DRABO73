@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import * as footballService from './services/footballService.ts';
 import * as fifaEsportsService from './services/fifaEsportsService.ts';
 import * as burkinaFasoService from './services/burkinaFasoService.ts';
+import * as teamIntelService from './services/teamIntelligenceService.ts';
 import { extractMatchFromScreenshot, getScreenshotOcrStatus } from './server/screenshotAnalyzer.ts';
 import {
   LAB_ENGINE_VERSION,
@@ -36,14 +37,20 @@ import {
 import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
+  appendNonceToCookie,
   consumeOAuthState,
   createOAuthState,
   deleteSessionToken,
+  getAppUrlMeta,
   getLastOAuthCallbackError,
+  getOAuthCookieOptions,
+  getPendingStatesCount,
   getRedirectUri,
   getSession,
   isAllowedRequestOrigin,
+  markOAuthStateCompleted,
   recordOAuthCallbackError,
+  removeNonceFromCookie,
   renderOAuthCallbackHtml,
   sanitizeOAuthEnvValue,
   saveSessionToken,
@@ -915,6 +922,11 @@ app.get('/api/health', (_req, res) => {
       '/api/corners/status',
       '/api/corners/diagnostic',
       '/api/standings',
+      '/api/team-intel/search',
+      '/api/team-intel/manual',
+      '/api/team-intel/manual/h2h',
+      '/api/team-intel/team/:teamId',
+      '/api/team-intel/compare',
       '/api/owner/access',
       '/api/owner/verify',
       '/api/vip/owner-status',
@@ -1900,12 +1912,22 @@ app.get('/api/lab/match/:matchId', async (req, res) => {
       odds: oddsStatus,
     };
 
+    const teamIntelligenceSummary = buildLabTeamIntelligenceSummary(
+      match.homeTeam?.id ? Number(match.homeTeam.id) : null,
+      match.homeTeam?.name || '',
+      match.awayTeam?.id ? Number(match.awayTeam.id) : null,
+      match.awayTeam?.name || '',
+      match.competition?.code || null,
+      h2hSourceSummary.officialMatchesAdded > 0 || officialH2hMatches.length > 0
+    );
+
     return res.json({
       status: 'OK',
       success: true,
       dataSource: 'football-data.org v4',
       finishedHistoryUsedCount: hist.matches.length,
       dataSourcesStatus,
+      teamIntelligenceSummary,
       lab,
     });
   } catch (err: any) {
@@ -2156,12 +2178,22 @@ app.post('/api/lab/analyze', async (req, res) => {
       odds: oddsStatus,
     };
 
+    const teamIntelligenceSummary = buildLabTeamIntelligenceSummary(
+      matchPayload.homeTeam.id ?? null,
+      matchPayload.homeTeam.name,
+      matchPayload.awayTeam.id ?? null,
+      matchPayload.awayTeam.name,
+      matchPayload.competition?.code || null,
+      h2hSourceSummary.officialMatchesAdded > 0 || officialH2hMatches.length > 0
+    );
+
     return res.json({
       status: 'OK',
       success: true,
       dataSource: 'football-data.org v4',
       finishedHistoryUsedCount: hist.matches.length,
       dataSourcesStatus,
+      teamIntelligenceSummary,
       lab,
     });
   } catch (err: any) {
@@ -3643,6 +3675,525 @@ app.get('/api/standings', async (req, res) => {
   }
 });
 
+// ================= MODULE « RENSEIGNEMENTS ÉQUIPES » (AUTO + MANUEL ADMIN + COMPARAISON) =================
+
+const TEAM_INTEL_MATCHES_CACHE_TTL_MS = 15 * 60 * 1000;
+const teamIntelMatchesCache = new Map<number, { fetchedAtMs: number; fetchedAtUtc: string; matches: any[] }>();
+
+function buildLabTeamIntelligenceSummary(
+  homeId: number | null,
+  homeName: string,
+  awayId: number | null,
+  awayName: string,
+  competitionCode: string | null,
+  hasAutoH2H: boolean,
+) {
+  const homeManual = teamIntelService.findManualTeamOverride(homeId, homeName);
+  const awayManual = teamIntelService.findManualTeamOverride(awayId, awayName);
+  const manualH2H = teamIntelService.findManualH2HOverride(homeId, homeName, awayId, awayName);
+  const hasManual = Boolean(homeManual || awayManual || manualH2H);
+  return {
+    connected: true,
+    moduleTitle: 'RENSEIGNEMENTS ÉQUIPES',
+    competitionCode: competitionCode || homeManual?.competitionCode || awayManual?.competitionCode || null,
+    homeManualPresent: Boolean(homeManual),
+    awayManualPresent: Boolean(awayManual),
+    manualH2HPresent: Boolean(manualH2H),
+    manualH2HMatchesCount: manualH2H ? manualH2H.matches.length : 0,
+    autoH2HPresent: hasAutoH2H,
+    dataMix: hasManual ? 'AUTO_PLUS_MANUAL' : 'AUTO_ONLY',
+    updatedAtUtc: homeManual?.updatedAtUtc || awayManual?.updatedAtUtc || manualH2H?.updatedAtUtc || null,
+  };
+}
+
+async function fetchTeamFinishedMatchesUpTo10(
+  teamId: number | null,
+  limit = 10,
+  bypassCache = false,
+): Promise<{ matches: any[]; fetchedAtUtc: string | null; sourceLabel: string; warning: string | null }> {
+  if (!teamId || !Number.isFinite(teamId) || teamId <= 0) {
+    return { matches: [], fetchedAtUtc: null, sourceLabel: 'INDISPONIBLE', warning: 'Identifiant équipe football-data.org absent.' };
+  }
+  const safeLimit = Math.min(10, Math.max(5, Math.floor(limit || 10)));
+  const cached = teamIntelMatchesCache.get(teamId);
+  if (!bypassCache && cached && Date.now() - cached.fetchedAtMs < TEAM_INTEL_MATCHES_CACHE_TTL_MS) {
+    return {
+      matches: cached.matches.slice(0, safeLimit),
+      fetchedAtUtc: cached.fetchedAtUtc,
+      sourceLabel: 'football-data.org v4 (cache)',
+      warning: null,
+    };
+  }
+
+  const keyMeta = footballService.resolveFootballApiKeyMeta();
+  if (!keyMeta.key) {
+    return {
+      matches: [],
+      fetchedAtUtc: null,
+      sourceLabel: 'INDISPONIBLE',
+      warning: 'Clé FOOTBALL_DATA_API_KEY non configurée sur le serveur.',
+    };
+  }
+
+  const rlSnap = footballService.getRateLimitSnapshot();
+  if (!rlSnap.cooldownActive) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 9000);
+      try {
+        const url = `https://api.football-data.org/v4/teams/${encodeURIComponent(String(teamId))}/matches?status=FINISHED&limit=${safeLimit}`;
+        const resp = await fetch(url, {
+          headers: { 'X-Auth-Token': keyMeta.key },
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const data: any = await resp.json();
+          const list = Array.isArray(data?.matches) ? data.matches : [];
+          const fetchedAtUtc = new Date().toISOString();
+          teamIntelMatchesCache.set(teamId, { fetchedAtMs: Date.now(), fetchedAtUtc, matches: list });
+          return {
+            matches: list.slice(0, safeLimit),
+            fetchedAtUtc,
+            sourceLabel: 'football-data.org v4 (/teams/matches)',
+            warning: null,
+          };
+        }
+        if (resp.status === 429) {
+          if (cached) {
+            return {
+              matches: cached.matches.slice(0, safeLimit),
+              fetchedAtUtc: cached.fetchedAtUtc,
+              sourceLabel: 'football-data.org v4 (cache secours 429)',
+              warning: 'Limite football-data.org atteinte (HTTP 429), cache récent conservé.',
+            };
+          }
+          return {
+            matches: [],
+            fetchedAtUtc: null,
+            sourceLabel: 'INDISPONIBLE',
+            warning: 'Limite de requêtes football-data.org atteinte (HTTP 429).',
+          };
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      // Fallback below via fetchTeamLast5FinishedMatches
+    }
+  }
+
+  const fallback = await footballService.fetchTeamLast5FinishedMatches(teamId, { bypassCache });
+  if (fallback && fallback.status === 'OK' && Array.isArray(fallback.matches)) {
+    const fetchedAtUtc = new Date().toISOString();
+    return {
+      matches: fallback.matches.slice(0, safeLimit),
+      fetchedAtUtc,
+      sourceLabel: 'football-data.org v4 (repli 5 derniers matchs)',
+      warning: fallback.matches.length < safeLimit ? 'Repli automatique limité aux 5 derniers matchs officiels.' : null,
+    };
+  }
+  return {
+    matches: [],
+    fetchedAtUtc: null,
+    sourceLabel: 'INDISPONIBLE',
+    warning: (fallback as any)?.message || 'Historique des matchs officiels indisponible.',
+  };
+}
+
+function normalizeTextForStandingMatch(name: string): string {
+  return String(name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+async function resolveAutoTeamIntelData(params: {
+  teamId: number | null;
+  teamName: string;
+  competitionCode: string | null;
+  limit: number;
+  bypassCache: boolean;
+}): Promise<{
+  standingRow: any | null;
+  competitionCode: string | null;
+  competitionName: string | null;
+  autoMatches: any[];
+  fetchedAtUtc: string | null;
+  crestUrl: string | null;
+  shortName: string | null;
+  warnings: string[];
+}> {
+  const warnings: string[] = [];
+  let standingRow: any | null = null;
+  let compCode = params.competitionCode ? params.competitionCode.trim().toUpperCase() : null;
+  let compName: string | null = null;
+  let crestUrl: string | null = null;
+  let shortName: string | null = null;
+  let fetchedAtUtc: string | null = null;
+
+  const keyMeta = footballService.resolveFootballApiKeyMeta();
+  const [matchesRes, standingsRes] = await Promise.all([
+    fetchTeamFinishedMatchesUpTo10(params.teamId, params.limit, params.bypassCache),
+    compCode && keyMeta.key
+      ? footballService.getCompetitionStandings(compCode, { bypassCache: params.bypassCache }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (matchesRes.warning) warnings.push(matchesRes.warning);
+  if (matchesRes.fetchedAtUtc) fetchedAtUtc = matchesRes.fetchedAtUtc;
+
+  if (standingsRes && (standingsRes as any).status === 'OK' && Array.isArray((standingsRes as any).table)) {
+    const sAny = standingsRes as any;
+    compCode = sAny.competition?.code || compCode;
+    compName = sAny.competition?.name || null;
+    const normTarget = normalizeTextForStandingMatch(params.teamName);
+    const found = sAny.table.find((row: any) => {
+      if (params.teamId && Number(row?.teamId) === params.teamId) return true;
+      const rn = normalizeTextForStandingMatch(row?.teamName || '');
+      const sn = normalizeTextForStandingMatch(row?.shortName || '');
+      return Boolean(normTarget && (rn === normTarget || sn === normTarget || (normTarget.length >= 4 && rn.includes(normTarget))));
+    });
+    if (found) {
+      standingRow = found;
+      crestUrl = found.crest || null;
+      shortName = found.shortName || null;
+      fetchedAtUtc = sAny.updatedAtUtc || fetchedAtUtc;
+    } else if (params.teamName) {
+      warnings.push(`Équipe introuvable dans le classement ${compCode || ''}.`.trim());
+    }
+  } else if (compCode && !keyMeta.key) {
+    warnings.push('Classement automatique indisponible (FOOTBALL_DATA_API_KEY absente).');
+  }
+
+  return {
+    standingRow,
+    competitionCode: compCode,
+    competitionName: compName,
+    autoMatches: matchesRes.matches,
+    fetchedAtUtc,
+    crestUrl,
+    shortName,
+    warnings,
+  };
+}
+
+function parseOptionalTeamId(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const s = String(raw).trim();
+  if (!s || s.startsWith('manual:')) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+}
+
+app.get('/api/team-intel/search', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) {
+      return res.json({ status: 'OK', success: true, teams: [], manualMatches: [] });
+    }
+    const qNorm = normalizeTextForStandingMatch(q);
+    const manualMatches = teamIntelService
+      .listManualTeamOverrides()
+      .filter((rec) => normalizeTextForStandingMatch(rec.teamName).includes(qNorm))
+      .slice(0, 10)
+      .map((rec) => ({
+        id: rec.teamId,
+        key: rec.key,
+        name: rec.teamName,
+        competitionCode: rec.competitionCode,
+        competitionName: rec.competitionName,
+        sourceKind: 'MANUAL',
+        updatedAtUtc: rec.updatedAtUtc,
+      }));
+
+    const limit = Math.min(20, Math.max(1, Number(req.query.limit) || 12));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const result: any = await footballService.searchTeams(q, { limit, bypassCache });
+    if (result?.status === 'ERROR') {
+      return res.json({
+        status: 'PARTIAL',
+        success: true,
+        teams: [],
+        manualMatches,
+        warning: result.message || 'Recherche automatique football-data.org indisponible.',
+      });
+    }
+    return res.json({
+      ...result,
+      manualMatches,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'TEAM_INTEL_SEARCH_ERROR',
+      message: err?.message || 'Erreur lors de la recherche Renseignements Équipes.',
+      teams: [],
+      manualMatches: [],
+    });
+  }
+});
+
+app.get('/api/team-intel/manual', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const isAdmin = Boolean(verifyOwnerBearerToken(req));
+  return res.json({
+    status: 'OK',
+    success: true,
+    isAdmin,
+    teams: teamIntelService.listManualTeamOverrides(),
+    h2h: teamIntelService.listManualH2HOverrides(),
+    updatedAtUtc: new Date().toISOString(),
+  });
+});
+
+app.post('/api/team-intel/manual', requireOwner, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const session = (req as any).ownerSession;
+  const saved = teamIntelService.saveManualTeamOverride(
+    req.body && typeof req.body === 'object' ? req.body : {},
+    session?.alias ? `ADMIN ${session.alias}` : 'ADMIN ARON73',
+  );
+  if (!saved.ok) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      error: 'INVALID_MANUAL_INTEL',
+      message: saved.error,
+    });
+  }
+  return res.json({
+    status: 'OK',
+    success: true,
+    record: saved.record,
+    message: `Renseignements manuels enregistrés pour ${saved.record.teamName}.`,
+  });
+});
+
+app.post('/api/team-intel/manual/h2h', requireOwner, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const session = (req as any).ownerSession;
+  const saved = teamIntelService.saveManualH2HOverride(
+    req.body && typeof req.body === 'object' ? req.body : {},
+    session?.alias ? `ADMIN ${session.alias}` : 'ADMIN ARON73',
+  );
+  if (!saved.ok) {
+    return res.status(400).json({
+      status: 'ERROR',
+      success: false,
+      error: 'INVALID_MANUAL_H2H',
+      message: saved.error,
+    });
+  }
+  return res.json({
+    status: 'OK',
+    success: true,
+    record: saved.record,
+    message: `Confrontations H2H manuelles enregistrées (${saved.record.matches.length} match(s)).`,
+  });
+});
+
+app.delete('/api/team-intel/manual/h2h/:pairKey', requireOwner, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const pairKey = decodeURIComponent(String(req.params.pairKey || '')).trim();
+  const removed = teamIntelService.deleteManualH2HOverride(pairKey);
+  if (!removed) {
+    return res.status(404).json({
+      status: 'ERROR',
+      success: false,
+      error: 'NOT_FOUND',
+      message: 'Entrée H2H manuelle introuvable.',
+    });
+  }
+  return res.json({ status: 'OK', success: true, deletedPairKey: pairKey });
+});
+
+app.delete('/api/team-intel/manual/:key', requireOwner, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const key = decodeURIComponent(String(req.params.key || '')).trim();
+  const removed = teamIntelService.deleteManualTeamOverride(key);
+  if (!removed) {
+    return res.status(404).json({
+      status: 'ERROR',
+      success: false,
+      error: 'NOT_FOUND',
+      message: 'Fiche manuelle équipe introuvable.',
+    });
+  }
+  return res.json({ status: 'OK', success: true, deletedKey: key });
+});
+
+app.get('/api/team-intel/team/:teamId', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const rawParam = String(req.params.teamId || '').trim();
+    const teamId = parseOptionalTeamId(rawParam);
+    const manualByKey = rawParam.startsWith('manual:')
+      ? teamIntelService.listManualTeamOverrides().find((r) => r.key === rawParam.slice(7)) || null
+      : null;
+    const teamName = String(req.query.name || manualByKey?.teamName || '').trim();
+    const competitionCode = req.query.competition ? String(req.query.competition).trim().toUpperCase() : null;
+    const limit = Math.min(10, Math.max(5, Number(req.query.limit) || 10));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    if (!teamId && !teamName && !manualByKey) {
+      return res.status(400).json({
+        status: 'ERROR',
+        success: false,
+        error: 'MISSING_TEAM_IDENTIFIER',
+        message: 'Fournissez un identifiant officiel football-data.org ou le nom de l’équipe (?name=).',
+      });
+    }
+
+    const manual = manualByKey || teamIntelService.findManualTeamOverride(teamId, teamName);
+    const effectiveName = teamName || manual?.teamName || `Équipe #${teamId}`;
+    const autoData = await resolveAutoTeamIntelData({
+      teamId,
+      teamName: effectiveName,
+      competitionCode: competitionCode || manual?.competitionCode || null,
+      limit,
+      bypassCache,
+    });
+
+    const profile = teamIntelService.buildTeamIntelProfile({
+      teamId,
+      teamName: autoData.standingRow?.teamName || effectiveName,
+      shortName: autoData.shortName,
+      crestUrl: autoData.crestUrl,
+      competitionCode: autoData.competitionCode,
+      competitionName: autoData.competitionName,
+      autoStandingRow: autoData.standingRow,
+      autoMatches: autoData.autoMatches,
+      autoFetchedAtUtc: autoData.fetchedAtUtc,
+      manualOverride: manual,
+      maxMatches: limit,
+    });
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      profile,
+      warnings: autoData.warnings,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'TEAM_INTEL_PROFILE_ERROR',
+      message: err?.message || 'Erreur lors de la récupération des renseignements équipe.',
+    });
+  }
+});
+
+app.get('/api/team-intel/compare', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const homeId = parseOptionalTeamId(req.query.homeId);
+    const awayId = parseOptionalTeamId(req.query.awayId);
+    const homeName = String(req.query.homeName || '').trim();
+    const awayName = String(req.query.awayName || '').trim();
+    const competitionCode = req.query.competition ? String(req.query.competition).trim().toUpperCase() : null;
+    const matchId = req.query.matchId ? String(req.query.matchId).trim() : null;
+    const limit = Math.min(10, Math.max(5, Number(req.query.limit) || 10));
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    if ((!homeId && !homeName) || (!awayId && !awayName)) {
+      return res.status(400).json({
+        status: 'ERROR',
+        success: false,
+        error: 'MISSING_TEAMS',
+        message: 'Sélectionnez deux équipes (domicile et extérieur) pour lancer la comparaison.',
+      });
+    }
+
+    const homeManual = teamIntelService.findManualTeamOverride(homeId, homeName);
+    const awayManual = teamIntelService.findManualTeamOverride(awayId, awayName);
+    const resolvedHomeName = homeName || homeManual?.teamName || `Équipe #${homeId}`;
+    const resolvedAwayName = awayName || awayManual?.teamName || `Équipe #${awayId}`;
+
+    const [homeAuto, awayAuto, h2hRes] = await Promise.all([
+      resolveAutoTeamIntelData({
+        teamId: homeId,
+        teamName: resolvedHomeName,
+        competitionCode: competitionCode || homeManual?.competitionCode || null,
+        limit,
+        bypassCache,
+      }),
+      resolveAutoTeamIntelData({
+        teamId: awayId,
+        teamName: resolvedAwayName,
+        competitionCode: competitionCode || awayManual?.competitionCode || null,
+        limit,
+        bypassCache,
+      }),
+      matchId && /^\d+$/.test(matchId)
+        ? footballService.getMatchHeadToHead(matchId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const autoH2HMatches: any[] = [];
+    if (h2hRes && (h2hRes as any).status === 'OK') {
+      const h2hObj = (h2hRes as any).head2head;
+      if (Array.isArray(h2hObj?.matches)) {
+        autoH2HMatches.push(...h2hObj.matches);
+      } else if (Array.isArray(h2hObj)) {
+        autoH2HMatches.push(...h2hObj);
+      }
+    }
+
+    const homeProfile = teamIntelService.buildTeamIntelProfile({
+      teamId: homeId,
+      teamName: homeAuto.standingRow?.teamName || resolvedHomeName,
+      shortName: homeAuto.shortName,
+      crestUrl: homeAuto.crestUrl,
+      competitionCode: homeAuto.competitionCode,
+      competitionName: homeAuto.competitionName,
+      autoStandingRow: homeAuto.standingRow,
+      autoMatches: homeAuto.autoMatches,
+      autoFetchedAtUtc: homeAuto.fetchedAtUtc,
+      manualOverride: homeManual,
+      maxMatches: limit,
+    });
+    const awayProfile = teamIntelService.buildTeamIntelProfile({
+      teamId: awayId,
+      teamName: awayAuto.standingRow?.teamName || resolvedAwayName,
+      shortName: awayAuto.shortName,
+      crestUrl: awayAuto.crestUrl,
+      competitionCode: awayAuto.competitionCode,
+      competitionName: awayAuto.competitionName,
+      autoStandingRow: awayAuto.standingRow,
+      autoMatches: awayAuto.autoMatches,
+      autoFetchedAtUtc: awayAuto.fetchedAtUtc,
+      manualOverride: awayManual,
+      maxMatches: limit,
+    });
+
+    const comparison = teamIntelService.compareTeamsIntelligence({
+      homeTeam: homeProfile,
+      awayTeam: awayProfile,
+      autoH2HMatches,
+      manualH2H: teamIntelService.findManualH2HOverride(homeId, homeProfile.teamName, awayId, awayProfile.teamName),
+    });
+
+    return res.json({
+      status: 'OK',
+      success: true,
+      comparison,
+      warnings: [...homeAuto.warnings, ...awayAuto.warnings],
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'ERROR',
+      success: false,
+      error: 'TEAM_INTEL_COMPARE_ERROR',
+      message: err?.message || 'Erreur lors de la comparaison Renseignements Équipes.',
+    });
+  }
+});
+
 /**
  * Validation & activation d'un code VIP personnel émis par l'administrateur (rôle USER uniquement)
  * Aucun code VIP universel ou codé en dur n'est accepté.
@@ -4426,40 +4977,30 @@ const GITHUB_OAUTH_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
 const GITHUB_OAUTH_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 const GITHUB_OAUTH_SCOPE = 'read:user repo workflow';
 
-const OAUTH_SESSION_COOKIE_BASE = {
-  httpOnly: true,
-  secure: true,
-  sameSite: 'none' as const,
-  path: '/',
-};
-
-const OAUTH_STATE_COOKIE_BASE = {
-  httpOnly: true,
-  secure: true,
-  sameSite: 'none' as const,
-  path: '/auth/callback',
-};
-
 function prepareGitHubAuthUrl(
+  req: express.Request,
   res: express.Response,
   options: { targetOwner?: boolean; switchAccount?: boolean } = {},
-): { ok: true; url: string; targetOwnerLogin: string | null } | { ok: false } {
+): { ok: true; url: string; targetOwnerLogin: string | null; redirectUri: string } | { ok: false } {
   const clientId = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_ID']).value;
+  const redirectUri = getRedirectUri('/auth/callback');
   if (!clientId) {
     res.status(500).json({
       error: 'GITHUB_CLIENT_ID n’est pas encore configuré dans Settings > Secrets.',
-      redirectUri: getRedirectUri('/auth/callback'),
+      redirectUri,
     });
     return { ok: false };
   }
   const { state, nonce } = createOAuthState();
-  res.cookie(STATE_COOKIE_NAME, nonce, {
-    ...OAUTH_STATE_COOKIE_BASE,
+  const existingNonceCookie = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+  const nextNonceCookie = appendNonceToCookie(existingNonceCookie, nonce);
+  res.cookie(STATE_COOKIE_NAME, nextNonceCookie, {
+    ...getOAuthCookieOptions(),
     maxAge: 10 * 60 * 1000,
   });
   const params = new URLSearchParams({
     client_id: clientId,
-    redirect_uri: getRedirectUri('/auth/callback'),
+    redirect_uri: redirectUri,
     scope: GITHUB_OAUTH_SCOPE,
     state,
     allow_signup: 'false',
@@ -4476,19 +5017,22 @@ function prepareGitHubAuthUrl(
     ok: true,
     url: `${GITHUB_OAUTH_AUTHORIZE_URL}?${params.toString()}`,
     targetOwnerLogin,
+    redirectUri,
   };
 }
 
 app.get('/api/auth/url', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const targetOwner =
     req.query['target'] === 'owner' ||
     req.query['login'] === DEFAULT_GITHUB_OWNER ||
     req.query['owner'] === '1';
   const switchAccount = req.query['switch'] === '1' || req.query['prompt'] === 'select_account';
-  const prepared = prepareGitHubAuthUrl(res, { targetOwner, switchAccount });
+  const prepared = prepareGitHubAuthUrl(req, res, { targetOwner, switchAccount });
   if (!prepared.ok) return;
   res.json({
     url: prepared.url,
+    redirectUri: prepared.redirectUri,
     expectedOwner: DEFAULT_GITHUB_OWNER,
     targetOwnerLogin: prepared.targetOwnerLogin,
     githubLogoutUrl: 'https://github.com/logout',
@@ -4496,30 +5040,84 @@ app.get('/api/auth/url', (req, res) => {
 });
 
 app.get('/auth/github', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const targetOwner = req.query['target'] === 'owner' || req.query['owner'] === '1';
   const switchAccount = req.query['switch'] === '1';
-  const prepared = prepareGitHubAuthUrl(res, { targetOwner, switchAccount });
+  const prepared = prepareGitHubAuthUrl(req, res, { targetOwner, switchAccount });
   if (!prepared.ok) return;
   res.redirect(302, prepared.url);
 });
 
 app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+  const errorDesc = typeof req.query['error_description'] === 'string' ? req.query['error_description'] : undefined;
   const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
   const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
-  const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+  const stateNonceCookie = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+  const existingSessionId = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const cookieOpts = getOAuthCookieOptions();
 
-  res.clearCookie(STATE_COOKIE_NAME, OAUTH_STATE_COOKIE_BASE);
-
-  if (error || !code || !consumeOAuthState(state, stateNonce)) {
-    const safeStateErr = error
-      ? `Autorisation refusée par GitHub (${error}).`
-      : !code
-        ? 'Code OAuth absent dans la réponse GitHub.'
-        : 'État OAuth invalide ou expiré (autorisez les cookies tiers puis relancez « Connecter GitHub »).';
-    recordOAuthCallbackError(safeStateErr);
-    res.status(400).type('html').send(renderOAuthCallbackHtml(false, safeStateErr));
+  if (error) {
+    res.clearCookie(STATE_COOKIE_NAME, cookieOpts);
+    const deniedMsg = errorDesc
+      ? `Autorisation refusée par GitHub (${error}) : ${errorDesc.slice(0, 140)}`
+      : `Autorisation refusée par GitHub (${error}).`;
+    recordOAuthCallbackError(deniedMsg, 'ACCESS_DENIED');
+    res.status(400).type('html').send(renderOAuthCallbackHtml(false, deniedMsg, 'ACCESS_DENIED'));
     return;
+  }
+
+  if (!code) {
+    res.clearCookie(STATE_COOKIE_NAME, cookieOpts);
+    const noCodeMsg = 'Code OAuth absent dans la réponse GitHub. Relancez la connexion.';
+    recordOAuthCallbackError(noCodeMsg, 'MISSING_CODE');
+    res.status(400).type('html').send(renderOAuthCallbackHtml(false, noCodeMsg, 'MISSING_CODE'));
+    return;
+  }
+
+  const stateCheck = consumeOAuthState(state, stateNonceCookie, existingSessionId);
+  if (!stateCheck.ok) {
+    if (stateCheck.reason === 'ALREADY_COMPLETED_SAME_SESSION') {
+      // Double callback / prefetch Android Chrome après une connexion déjà réussie :
+      // répondre 200 idempotent sans rééchanger le code ni écraser le statut.
+      res.status(200).type('html').send(renderOAuthCallbackHtml(true));
+      return;
+    }
+    if (stateCheck.reason === 'IN_PROGRESS') {
+      res
+        .status(200)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, stateCheck.message, 'IN_PROGRESS'));
+      return;
+    }
+    if (stateCheck.reason === 'ALREADY_COMPLETED') {
+      // Ne pas écraser lastCallbackError si un premier callback avait déjà réussi
+      res
+        .status(409)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, stateCheck.message, 'ALREADY_COMPLETED'));
+      return;
+    }
+    // Note : ne pas effacer le cookie nonce en cas de MISSING_NONCE_COOKIE / NONCE_MISMATCH
+    // afin de préserver tout flux concurrent légitime dans un autre onglet.
+    if (stateCheck.reason === 'EXPIRED' || stateCheck.reason === 'INVALID_FORMAT') {
+      res.clearCookie(STATE_COOKIE_NAME, cookieOpts);
+    }
+    recordOAuthCallbackError(stateCheck.message, stateCheck.reason);
+    res
+      .status(400)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, stateCheck.message, stateCheck.reason));
+    return;
+  }
+
+  // Consomme uniquement le nonce utilisé (préserve d'éventuels autres onglets actifs)
+  const remainingNonces = removeNonceFromCookie(stateNonceCookie, stateCheck.matchedNonce);
+  if (remainingNonces) {
+    res.cookie(STATE_COOKIE_NAME, remainingNonces, { ...cookieOpts, maxAge: 10 * 60 * 1000 });
+  } else {
+    res.clearCookie(STATE_COOKIE_NAME, cookieOpts);
   }
 
   const clientIdMeta = sanitizeOAuthEnvValue(process.env['GITHUB_CLIENT_ID']);
@@ -4528,11 +5126,13 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
   const clientSecret = clientSecretMeta.value;
   if (!clientId || !clientSecret) {
     const missingMsg = 'Identifiants OAuth GitHub manquants côté serveur (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET).';
-    recordOAuthCallbackError(missingMsg);
-    res.status(500).type('html').send(renderOAuthCallbackHtml(false, missingMsg));
+    markOAuthStateCompleted(stateCheck.state, { status: 'error' });
+    recordOAuthCallbackError(missingMsg, 'MISSING_CREDENTIALS');
+    res.status(500).type('html').send(renderOAuthCallbackHtml(false, missingMsg, 'MISSING_CREDENTIALS'));
     return;
   }
 
+  const redirectUri = getRedirectUri('/auth/callback');
   try {
     const tokenResp = await fetch(GITHUB_OAUTH_TOKEN_URL, {
       method: 'POST',
@@ -4545,7 +5145,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
         client_id: clientId,
         client_secret: clientSecret,
         code,
-        redirect_uri: getRedirectUri('/auth/callback'),
+        redirect_uri: redirectUri,
       }),
       signal: AbortSignal.timeout(15000),
     });
@@ -4556,8 +5156,9 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
       tokenData = tokenRaw ? JSON.parse(tokenRaw) : {};
     } catch {
       const parseMsg = `Réponse GitHub non-JSON lors de l’échange OAuth (HTTP ${tokenResp.status}).`;
-      recordOAuthCallbackError(parseMsg);
-      res.status(500).type('html').send(renderOAuthCallbackHtml(false, parseMsg));
+      markOAuthStateCompleted(stateCheck.state, { status: 'error' });
+      recordOAuthCallbackError(parseMsg, 'TOKEN_EXCHANGE_FAILED');
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, parseMsg, 'TOKEN_EXCHANGE_FAILED'));
       return;
     }
 
@@ -4565,22 +5166,28 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
       const ghErr = String(tokenData.error || '').trim();
       const ghDesc = String(tokenData.error_description || '').trim();
       let friendlyMsg: string;
+      let errCode: Parameters<typeof recordOAuthCallbackError>[1] = 'TOKEN_EXCHANGE_FAILED';
       if (tokenResp.status === 404 || ghErr.toLowerCase() === 'not found') {
         friendlyMsg = `Échec échange OAuth GitHub (HTTP ${tokenResp.status}) : GITHUB_CLIENT_ID et GITHUB_CLIENT_SECRET ne correspondent pas à la même OAuth App ou le secret est invalide.`;
+        errCode = 'INVALID_CREDENTIALS';
       } else if (ghErr === 'incorrect_client_credentials') {
         friendlyMsg = 'Identifiants OAuth refusés par GitHub (incorrect_client_credentials) : vérifiez GITHUB_CLIENT_SECRET dans Settings > Secrets.';
+        errCode = 'INVALID_CREDENTIALS';
       } else if (ghErr === 'redirect_uri_mismatch') {
-        friendlyMsg = `URL de callback refusée par GitHub (redirect_uri_mismatch). Attendu : ${getRedirectUri('/auth/callback')}`;
+        friendlyMsg = `URL de callback refusée par GitHub (redirect_uri_mismatch). Attendu exactement : ${redirectUri}`;
+        errCode = 'REDIRECT_URI_MISMATCH';
       } else if (ghErr === 'bad_verification_code') {
         friendlyMsg = 'Code OAuth expiré ou déjà utilisé (bad_verification_code). Relancez « Connecter GitHub ».';
+        errCode = 'BAD_VERIFICATION_CODE';
       } else if (ghErr === 'unverified_user_email') {
         friendlyMsg = 'Adresse e-mail GitHub non vérifiée.';
       } else {
         friendlyMsg = `Erreur échange OAuth GitHub (HTTP ${tokenResp.status}${ghErr ? ` • ${ghErr}` : ''})${ghDesc ? ` : ${ghDesc}` : ''}.`;
       }
-      recordOAuthCallbackError(friendlyMsg);
+      markOAuthStateCompleted(stateCheck.state, { status: 'error' });
+      recordOAuthCallbackError(friendlyMsg, errCode);
       console.error('[GitHub OAuth] Token exchange failed:', { httpStatus: tokenResp.status, ghErr: ghErr || 'unknown' });
-      res.status(500).type('html').send(renderOAuthCallbackHtml(false, friendlyMsg));
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, friendlyMsg, errCode));
       return;
     }
 
@@ -4593,9 +5200,14 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 
     const sessionId = crypto.randomBytes(32).toString('hex');
     saveSessionToken(sessionId, tokenData.access_token, userProfile);
+    markOAuthStateCompleted(stateCheck.state, {
+      status: 'success',
+      sessionId,
+      userLogin: userProfile?.login ?? null,
+    });
     recordOAuthCallbackError(null);
     res.cookie(SESSION_COOKIE_NAME, sessionId, {
-      ...OAUTH_SESSION_COOKIE_BASE,
+      ...cookieOpts,
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
     res.type('html').send(renderOAuthCallbackHtml(true));
@@ -4603,13 +5215,15 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
     const netMsg = err instanceof Error ? err.message : 'Erreur réseau inconnue';
     const causeCode = (err as { cause?: { code?: string } } | null)?.cause?.code;
     const safeMsg = `Erreur réseau lors de l’échange OAuth GitHub (${causeCode || netMsg.slice(0, 80)}).`;
-    recordOAuthCallbackError(safeMsg);
+    markOAuthStateCompleted(stateCheck.state, { status: 'error' });
+    recordOAuthCallbackError(safeMsg, 'NETWORK_ERROR');
     console.error('[GitHub OAuth] Callback error:', causeCode || netMsg);
-    res.status(500).type('html').send(renderOAuthCallbackHtml(false, safeMsg));
+    res.status(500).type('html').send(renderOAuthCallbackHtml(false, safeMsg, 'NETWORK_ERROR'));
   }
 });
 
 app.get('/api/auth/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   let session = getSession(sid);
   let tokenRevoked = false;
@@ -4621,7 +5235,7 @@ app.get('/api/auth/status', async (req, res) => {
       const diag = await fetchGitHubAuthDiagnostics(session.accessToken);
       if (diag.httpStatus === 401) {
         deleteSessionToken(sid);
-        res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_BASE);
+        res.clearCookie(SESSION_COOKIE_NAME, getOAuthCookieOptions());
         session = null;
         tokenRevoked = true;
       } else if (diag.tokenValid && diag.login) {
@@ -4647,6 +5261,8 @@ app.get('/api/auth/status', async (req, res) => {
   const accountMatchesOwner = Boolean(
     connectedLogin && connectedLogin.toLowerCase() === DEFAULT_GITHUB_OWNER.toLowerCase(),
   );
+  const appUrlMeta = getAppUrlMeta();
+  const cookieOpts = getOAuthCookieOptions();
 
   res.json({
     configured,
@@ -4672,23 +5288,30 @@ app.get('/api/auth/status', async (req, res) => {
       clientSecretPresent: Boolean(clientSecretMeta.value),
       clientSecretLength: clientSecretMeta.value.length,
       clientSecretHadNoise: clientSecretMeta.hadNoise,
+      redirectUriSource: appUrlMeta.source,
+      secureCookies: cookieOpts.secure,
+      sameSite: cookieOpts.sameSite,
+      stateCookiePath: cookieOpts.path,
+      pendingStatesCount: getPendingStatesCount(),
       lastCallbackError: getLastOAuthCallbackError(),
     },
   });
 });
 
 app.post('/api/auth/logout', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   if (!isAllowedRequestOrigin(req.headers.origin)) {
     res.status(403).json({ error: 'Origine non autorisée.' });
     return;
   }
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   deleteSessionToken(sid);
-  res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_BASE);
+  res.clearCookie(SESSION_COOKIE_NAME, getOAuthCookieOptions());
   res.json({ ok: true });
 });
 
 app.get('/api/github/repo', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const session = getSession(sid);
   if (!session?.accessToken) {
@@ -4714,7 +5337,7 @@ app.get('/api/github/repo', async (req, res) => {
 
     if (permissions.httpStatus === 401 || !permissions.tokenValid) {
       deleteSessionToken(sid);
-      res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_BASE);
+      res.clearCookie(SESSION_COOKIE_NAME, getOAuthCookieOptions());
       res.status(401).json({
         error: permissions.error || 'Jeton OAuth GitHub révoqué ou expiré. Reconnectez @arondrabo5-arch.',
         tokenRevoked: true,

@@ -25,6 +25,9 @@ const BacktestComparisonPanel = lazy(() =>
 const LaboratoireVipPanel = lazy(() =>
   import('./components/LaboratoireVipPanel').then((m) => ({ default: m.LaboratoireVipPanel })),
 );
+const TeamIntelligencePanel = lazy(() =>
+  import('./components/TeamIntelligencePanel').then((m) => ({ default: m.TeamIntelligencePanel })),
+);
 
 function LazyPanelFallback({ label }: { label: string }) {
   return (
@@ -2061,15 +2064,22 @@ function getMatchStatusMeta(status?: string): {
 
 export default function App() {
   // Navigation principale de l'espace de travail (avec support des routes SPA)
-  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'simulator' | 'fifa_esports' | 'render_diagnostic' | 'code' | 'github_render' | 'apk_guide'>(() => {
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'simulator' | 'fifa_esports' | 'team_intel' | 'render_diagnostic' | 'code' | 'github_render' | 'apk_guide'>(() => {
     const p = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
     if (p.startsWith('/fifa')) return 'fifa_esports';
+    if (p.startsWith('/renseignements')) return 'team_intel';
     if (p.startsWith('/diagnostic')) return 'render_diagnostic';
     if (p.startsWith('/code')) return 'code';
     if (p.startsWith('/deploy')) return 'github_render';
     if (p.startsWith('/apk')) return 'apk_guide';
     return 'simulator';
   });
+  const [teamIntelSeed, setTeamIntelSeed] = useState<{
+    matchId?: number | null;
+    homeTeam?: { id?: number | null; name: string } | null;
+    awayTeam?: { id?: number | null; name: string } | null;
+    competitionCode?: string | null;
+  } | null>(null);
 
   const [githubHeaderState, setGithubHeaderState] = useState<{ connected: boolean; login: string | null }>({
     connected: false,
@@ -4742,6 +4752,18 @@ export default function App() {
             >
               <Gamepad2 className="w-3.5 h-3.5" />
               <span>FIFA ESPORTS</span>
+            </button>
+
+            <button
+              onClick={() => setActiveWorkspaceTab('team_intel')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                activeWorkspaceTab === 'team_intel'
+                  ? 'bg-gradient-to-r from-[#d4af37] to-[#aa820a] text-black shadow-md'
+                  : 'text-[#f5d77f] hover:text-white'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>Renseignements Équipes</span>
             </button>
 
             <button
@@ -9459,14 +9481,44 @@ export default function App() {
                     )}
 
                     {phoneScreen === 'lab' && (
-                      <Suspense fallback={<LazyPanelFallback label="Laboratoire VIP 7 moteurs" />}>
-                        <LaboratoireVipPanel
-                          apiBaseUrl={effectiveBaseUrl}
-                          selectableMatches={matches.length > 0 ? matches : historyMatches}
-                          initialMatchId={selectedAnalysisMatchId}
-                          targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
-                        />
-                      </Suspense>
+                      <div className="space-y-2">
+                        {(() => {
+                          const pool = matches.length > 0 ? matches : historyMatches;
+                          const active = selectedAnalysisMatchId
+                            ? pool.find((m) => m.id === selectedAnalysisMatchId) || null
+                            : null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTeamIntelSeed(
+                                  active
+                                    ? {
+                                        matchId: active.id,
+                                        homeTeam: { id: active.homeTeam?.id ?? null, name: active.homeTeam?.name || '' },
+                                        awayTeam: { id: active.awayTeam?.id ?? null, name: active.awayTeam?.name || '' },
+                                        competitionCode: active.competition?.code || null,
+                                      }
+                                    : null,
+                                );
+                                setActiveWorkspaceTab('team_intel');
+                              }}
+                              className="w-full py-1.5 px-3 rounded-xl bg-[#18160f] border border-[#d4af37]/40 text-[#f5d77f] text-[10px] font-bold flex items-center justify-center gap-1.5 hover:bg-[#231f13] transition"
+                            >
+                              <Users className="w-3.5 h-3.5" />
+                              <span>Ouvrir dans Renseignements Équipes</span>
+                            </button>
+                          );
+                        })()}
+                        <Suspense fallback={<LazyPanelFallback label="Laboratoire VIP 7 moteurs" />}>
+                          <LaboratoireVipPanel
+                            apiBaseUrl={effectiveBaseUrl}
+                            selectableMatches={matches.length > 0 ? matches : historyMatches}
+                            initialMatchId={selectedAnalysisMatchId}
+                            targetLabel={IS_HOSTED_ON_RENDER || effectiveTarget === 'render' ? 'RENDER V4' : 'LOCAL /api'}
+                          />
+                        </Suspense>
+                      </div>
                     )}
                   </div>
 
@@ -10184,6 +10236,38 @@ export default function App() {
               onOpenVip={() => {
                 setActiveWorkspaceTab('simulator');
                 navigateToPhoneScreen('vip');
+              }}
+            />
+          </Suspense>
+        )}
+
+        {/* ================= MODULE : RENSEIGNEMENTS ÉQUIPES ================= */}
+        {activeWorkspaceTab === 'team_intel' && (
+          <Suspense fallback={<LazyPanelFallback label="Renseignements Équipes" />}>
+            <TeamIntelligencePanel
+              apiBase={effectiveBaseUrl}
+              ownerToken={ownerToken}
+              isOwnerAdmin={isOwnerAdmin}
+              selectableMatches={(matches.length > 0 ? matches : historyMatches).map((m) => ({
+                id: m.id,
+                homeTeamName: m.homeTeam?.name || '',
+                homeTeamId: m.homeTeam?.id ?? null,
+                awayTeamName: m.awayTeam?.name || '',
+                awayTeamId: m.awayTeam?.id ?? null,
+                competitionCode: m.competition?.code || null,
+                competitionName: m.competition?.name || null,
+                utcDate: m.utcDate || null,
+              }))}
+              initialHomeTeam={teamIntelSeed?.homeTeam || null}
+              initialAwayTeam={teamIntelSeed?.awayTeam || null}
+              initialCompetitionCode={teamIntelSeed?.competitionCode || null}
+              initialMatchId={teamIntelSeed?.matchId || null}
+              onOpenInLab={({ matchId }) => {
+                if (matchId && Number.isFinite(matchId)) {
+                  setSelectedAnalysisMatchId(matchId);
+                }
+                setActiveWorkspaceTab('simulator');
+                navigateToPhoneScreen('lab');
               }}
             />
           </Suspense>

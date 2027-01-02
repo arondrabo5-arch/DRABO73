@@ -39,6 +39,8 @@ services:
         value: https://api.the-odds-api.com
       - key: GEMINI_API_KEY
         sync: false
+      - key: APP_URL
+        value: https://drabo73-we6c.onrender.com
       - key: GITHUB_CLIENT_ID
         sync: false
       - key: GITHUB_CLIENT_SECRET

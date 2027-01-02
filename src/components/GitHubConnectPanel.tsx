@@ -28,7 +28,12 @@ interface GitHubOAuthDiagnostics {
   clientSecretPresent: boolean;
   clientSecretLength: number;
   clientSecretHadNoise: boolean;
-  lastCallbackError: { message: string; at: string } | null;
+  redirectUriSource?: 'APP_URL' | 'RENDER_EXTERNAL_URL' | 'LOCAL_FALLBACK';
+  secureCookies?: boolean;
+  sameSite?: 'none' | 'lax';
+  stateCookiePath?: string;
+  pendingStatesCount?: number;
+  lastCallbackError: { message: string; code?: string | null; at: string } | null;
 }
 
 interface GitHubStatus {
@@ -150,9 +155,22 @@ export function GitHubConnectPanel({
   const [checkingRender, setCheckingRender] = useState(false);
   const [syncingRepo, setSyncingRepo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const connectingRef = useRef(false);
+
+  const isEmbeddedInIframe = (() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
+  const isAndroidBrowser =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
 
   const clientCallbackUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '';
@@ -253,6 +271,40 @@ export function GitHubConnectPanel({
   );
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const oauthResult = params.get('oauth');
+      const oauthErrCode = params.get('oauth_error');
+      if (oauthResult === 'success') {
+        setError(null);
+        setErrorCode(null);
+        params.delete('oauth');
+        const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      } else if (oauthErrCode) {
+        const friendlyByCode: Record<string, string> = {
+          MISSING_NONCE_COOKIE:
+            'Cookie de sécurité OAuth absent (souvent bloqué par Android Chrome dans l’aperçu intégré). Ouvrez cette page dans un nouvel onglet puis relancez « Connecter GitHub ».',
+          NONCE_MISMATCH:
+            'État OAuth ne correspondant pas à ce navigateur (autre onglet ou cookies réinitialisés). Relancez la connexion.',
+          EXPIRED:
+            'La demande d’autorisation GitHub a expiré (plus de 10 minutes). Relancez la connexion.',
+          ALREADY_COMPLETED:
+            'Ce lien d’autorisation GitHub a déjà été utilisé. Vérifiez si votre compte est déjà connecté ou relancez.',
+          UNKNOWN_OR_RESTARTED:
+            'Session OAuth introuvable (redémarrage serveur ou changement d’URL). Relancez la connexion.',
+          REDIRECT_URI_MISMATCH:
+            'URL de callback refusée par GitHub (redirect_uri_mismatch). Vérifiez l’URL exacte ci-dessous.',
+          ACCESS_DENIED:
+            'Autorisation GitHub refusée par l’utilisateur.',
+        };
+        setErrorCode(oauthErrCode);
+        setError(friendlyByCode[oauthErrCode] || 'Échec de l’autorisation GitHub. Relancez la connexion.');
+        params.delete('oauth_error');
+        const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    }
     void fetchStatus(true);
     void fetchRenderStatus();
   }, [fetchStatus, fetchRenderStatus]);
@@ -264,13 +316,17 @@ export function GitHubConnectPanel({
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         stopPolling();
         popupRef.current = null;
+        connectingRef.current = false;
         setConnecting(false);
         setError(null);
+        setErrorCode(null);
         void fetchStatus(true);
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
+        connectingRef.current = false;
         setConnecting(false);
+        setErrorCode(typeof event.data.errorCode === 'string' ? event.data.errorCode : null);
         setError(event.data.error || 'Autorisation GitHub refusée ou invalide.');
       }
     };
@@ -282,8 +338,12 @@ export function GitHubConnectPanel({
   }, [fetchStatus]);
 
   const handleConnect = async (options: { targetOwner?: boolean; clearFirst?: boolean } = {}) => {
+    // Protection anti double-clic (fréquent sur Android Chrome tactile)
+    if (connectingRef.current) return;
+    connectingRef.current = true;
     const targetOwner = Boolean(options.targetOwner);
     setError(null);
+    setErrorCode(null);
     setSyncResult(null);
     setConnecting(true);
     try {
@@ -293,6 +353,7 @@ export function GitHubConnectPanel({
           credentials: 'include',
         });
         if (!logoutRes.ok) {
+          connectingRef.current = false;
           setConnecting(false);
           setError('Impossible de réinitialiser la session GitHub avant reconnexion.');
           return;
@@ -303,12 +364,26 @@ export function GitHubConnectPanel({
         onStatusChange?.(false, null);
       }
 
+      // Hors iframe (onglet direct Android Chrome / Render) : redirection top-level 1st-party
+      // pour garantir le stockage fiable de oauth_state_nonce et oauth_session sans bloqueur de popup.
+      if (!isEmbeddedInIframe) {
+        const directPath = targetOwner
+          ? '/auth/github?target=owner&switch=1'
+          : '/auth/github';
+        window.location.assign(directPath);
+        return;
+      }
+
       const authUrlEndpoint = targetOwner
         ? '/api/auth/url?target=owner&switch=1'
         : '/api/auth/url';
-      const response = await fetch(authUrlEndpoint, { credentials: 'include' });
+      const response = await fetch(authUrlEndpoint, {
+        credentials: 'include',
+        cache: 'no-store',
+      });
       const payload = (await response.json()) as { url?: string; error?: string };
       if (!response.ok || !payload.url) {
+        connectingRef.current = false;
         setConnecting(false);
         setError(payload.error || 'OAuth GitHub non configuré (GITHUB_CLIENT_ID manquant).');
         return;
@@ -316,8 +391,13 @@ export function GitHubConnectPanel({
 
       const popup = window.open(payload.url, 'github_oauth_popup', 'width=620,height=720');
       if (!popup) {
+        connectingRef.current = false;
         setConnecting(false);
-        setError('Popup bloquée par le navigateur. Autorisez les popups pour lancer l’autorisation GitHub.');
+        setError(
+          isAndroidBrowser
+            ? 'Popup bloquée par Android Chrome. Ouvrez DRABO73 dans un nouvel onglet (bouton ci-dessous) ou autorisez les popups.'
+            : 'Popup bloquée par le navigateur. Autorisez les popups pour lancer l’autorisation GitHub.',
+        );
         return;
       }
 
@@ -327,14 +407,20 @@ export function GitHubConnectPanel({
         if (!popup.closed) return;
         stopPolling();
         popupRef.current = null;
+        connectingRef.current = false;
         setConnecting(false);
         try {
-          const checkRes = await fetch('/api/auth/status?refresh=1', { credentials: 'include' });
+          const checkRes = await fetch('/api/auth/status?refresh=1', {
+            credentials: 'include',
+            cache: 'no-store',
+          });
           if (checkRes.ok) {
             const checkJson = (await checkRes.json()) as GitHubStatus;
             setStatus(checkJson);
             onStatusChange?.(Boolean(checkJson.connected), checkJson.user?.login ?? null);
             if (checkJson.connected) {
+              setError(null);
+              setErrorCode(null);
               await fetchRepoInfo();
             }
           }
@@ -343,6 +429,7 @@ export function GitHubConnectPanel({
         }
       }, 500);
     } catch (err) {
+      connectingRef.current = false;
       setConnecting(false);
       setError(err instanceof Error ? err.message : 'Erreur lors du lancement OAuth GitHub.');
     }
@@ -716,18 +803,43 @@ export function GitHubConnectPanel({
           </div>
         )}
 
-      {/* Erreur réelle affichée sans masquer */}
+      {/* Erreur réelle affichée sans masquer + bouton mode direct Android Chrome */}
       {(error || (!status?.connected && status?.oauthDiagnostics?.lastCallbackError?.message)) && (
-        <div role="alert" className="bg-[#2a1515] border border-red-500/45 rounded-xl p-3 text-[11px] text-red-200 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-          <div className="space-y-0.5">
-            <span>{error || status?.oauthDiagnostics?.lastCallbackError?.message}</span>
-            {!error && status?.oauthDiagnostics?.lastCallbackError?.at && (
-              <div className="text-[10px] text-red-300/75 font-mono">
-                Dernier retour OAuth : {status.oauthDiagnostics.lastCallbackError.at.replace('T', ' ').slice(0, 19)} UTC
+        <div role="alert" className="bg-[#2a1515] border border-red-500/45 rounded-xl p-3 text-[11px] text-red-200 space-y-2">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <span>{error || status?.oauthDiagnostics?.lastCallbackError?.message}</span>
+              {(errorCode || status?.oauthDiagnostics?.lastCallbackError?.code) && (
+                <div className="text-[10px] text-red-300/80 font-mono">
+                  Code : {errorCode || status?.oauthDiagnostics?.lastCallbackError?.code}
+                  {!error && status?.oauthDiagnostics?.lastCallbackError?.at
+                    ? ` • ${status.oauthDiagnostics.lastCallbackError.at.replace('T', ' ').slice(0, 19)} UTC`
+                    : ''}
+                </div>
+              )}
+            </div>
+          </div>
+          {isEmbeddedInIframe &&
+            (errorCode === 'MISSING_NONCE_COOKIE' ||
+              errorCode === 'NONCE_MISMATCH' ||
+              status?.oauthDiagnostics?.lastCallbackError?.code === 'MISSING_NONCE_COOKIE' ||
+              /cookie|popup/i.test(error || '')) && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <a
+                  href={typeof window !== 'undefined' ? `${window.location.origin}/deploy` : '/deploy'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#d4af37] text-black font-bold text-[10px] hover:brightness-110 transition"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>Ouvrir dans un nouvel onglet (mode Android recommandé)</span>
+                </a>
+                <span className="text-[10px] text-gray-300">
+                  Dans un onglet direct, les cookies GitHub deviennent 1re partie et ne sont plus bloqués par Android Chrome.
+                </span>
               </div>
             )}
-          </div>
         </div>
       )}
 
